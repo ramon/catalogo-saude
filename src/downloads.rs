@@ -20,6 +20,8 @@ pub const CANNABIS: &str =
     "https://dados.anvisa.gov.br/dados/CONSULTAS/PRODUTOS/TA_CONSULTA_PRODUTOS_CANNABIS.CSV";
 pub const PORTARIA: &str = "https://anvisalegis.datalegis.net/action/ActionDatalegis.php?acao=abrirTextoAto&cod_menu=8542&cod_modulo=310&link=S&numeroAto=00000344&orgao=SVS%2FMS&seqAto=000&tipo=POR&valorAno=1998";
 pub const SIGTAP: &str = "https://api.github.com/repos/RenatoKR/SIGTAP/contents/tabelas?ref=main";
+pub const DCB_COLLECTION: &str =
+    "https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933";
 pub const ANS: &str = "https://www.gov.br/ans/pt-br/arquivos/assuntos/prestadores/padrao-para-troca-de-informacao-de-saude-suplementar-tiss/padrao-tiss-tabelas-relacionadas/padraotiss_mapeamento_tuss_sigtap.zip";
 
 #[derive(Serialize)]
@@ -75,6 +77,50 @@ pub fn latest_sigtap_url(
         .ok_or_else(|| format!("GitHub não informou URL para {}", latest.name))?;
     eprintln!("ZIP SIGTAP mais recente: {}", latest.name);
     Ok(url)
+}
+
+pub fn latest_dcb_url(
+    client: &reqwest::blocking::Client,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let collection_url = reqwest::Url::parse(DCB_COLLECTION)?;
+    let collection_html = client
+        .get(collection_url.clone())
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let document = scraper::Html::parse_document(&collection_html);
+    let item_selector = scraper::Selector::parse("a[href*='/handle/anvisa/']")?;
+    let item_url = document
+        .select(&item_selector)
+        .find_map(|link| {
+            let title = link.text().collect::<String>().to_uppercase();
+            if !title.contains("VIGENTE") {
+                return None;
+            }
+            link.value()
+                .attr("href")
+                .and_then(|href| collection_url.join(href).ok())
+        })
+        .ok_or("A coleção DCB não apresentou item marcado como vigente")?;
+    let item_html = client
+        .get(item_url.clone())
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let document = scraper::Html::parse_document(&item_html);
+    let file_selector = scraper::Selector::parse("a[href*='/bitstream/anvisa/']")?;
+    let file_url = document
+        .select(&file_selector)
+        .find_map(|link| {
+            let href = link.value().attr("href")?;
+            let label = format!("{} {href}", link.text().collect::<String>()).to_lowercase();
+            (label.contains(".xlsx") || label.contains(".xls"))
+                .then(|| item_url.join(href).ok())
+                .flatten()
+        })
+        .ok_or("O item vigente da coleção DCB não apresentou planilha XLSX")?;
+    eprintln!("Planilha DCB vigente: {file_url}");
+    Ok(file_url.into())
 }
 
 pub fn fetch(
@@ -149,6 +195,7 @@ pub fn fetch_file(
     let extension = match name {
         "portaria_344" => "html",
         "sigtap" | "ans_tuss_sigtap" => "zip",
+        "dcb" => "xlsx",
         _ => "csv",
     };
     let filename = format!(
