@@ -310,12 +310,21 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         assert!(logs.contains("Portaria 344: obtenção das listas para"));
     }
     // Without the Portaria 344 source, the isolated consumer fails as a whole.
-    for (catalog, message) in [
+    for (catalog, own_sources, message) in [
         (
             "medicines",
+            &[
+                "medicines_open",
+                "medicines_consultation",
+                "medicines_prices",
+            ][..],
             "Listas da Portaria 344 indisponíveis para os medicamentos",
         ),
-        ("dcb", "Listas da Portaria 344 indisponíveis para o DCB"),
+        (
+            "dcb",
+            &["dcb"][..],
+            "Listas da Portaria 344 indisponíveis para o DCB",
+        ),
     ] {
         let fixture = fixture(Some("portaria_344"));
         let output = run(&fixture, &["--catalog", catalog]);
@@ -326,7 +335,9 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         assert_eq!(errors.keys().collect::<Vec<_>>(), [catalog], "{logs}");
         assert!(errors[catalog].as_str().unwrap().contains(message));
         // The dependency is checked before the consumer's own download.
-        assert!(manifest["sources"].get(catalog).is_none(), "{catalog}");
+        for source in own_sources {
+            assert!(manifest["sources"].get(source).is_none(), "{source}");
+        }
         assert!(manifest["counts"].get(catalog).is_none(), "{catalog}");
         assert!(!fixture.0.join(catalog).exists(), "{catalog}");
         assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
