@@ -256,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
-    if let Some(error) = manifest.catalog_errors.get("portaria_344") {
+    if let Some(error) = manifest.catalog_errors.get(Catalog::Portaria344.name()) {
         portaria = StageData::Failed(error.clone());
     }
     run_catalog(
@@ -373,6 +373,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         record_phase(manifest, "normalize_and_write.dcb", phase_started);
         Ok(())
     });
+    // DCB is the last consumer of the Portaria 344 lists (ADR 0001).
+    drop(portaria);
     run_catalog(
         Catalog::Cosmetics,
         args.catalog,

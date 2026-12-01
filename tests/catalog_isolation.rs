@@ -309,18 +309,26 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
         assert!(logs.contains("Portaria 344: obtenção das listas para"));
     }
-    let fixture = fixture(Some("portaria_344"));
-    let output = run(&fixture, &["--catalog", "medicines"]);
-    assert!(!output.status.success());
-    let logs = String::from_utf8_lossy(&output.stderr);
-    let manifest = manifest_of(&fixture, &logs);
-    let errors = manifest["catalog_errors"].as_object().unwrap();
-    assert_eq!(errors.keys().collect::<Vec<_>>(), ["medicines"]);
-    assert!(
-        errors["medicines"]
-            .as_str()
-            .unwrap()
-            .contains("Listas da Portaria 344 indisponíveis para os medicamentos")
-    );
-    assert!(!fixture.0.join("portaria-344").exists());
+    // Without the Portaria 344 source, the isolated consumer fails as a whole.
+    for (catalog, message) in [
+        (
+            "medicines",
+            "Listas da Portaria 344 indisponíveis para os medicamentos",
+        ),
+        ("dcb", "Listas da Portaria 344 indisponíveis para o DCB"),
+    ] {
+        let fixture = fixture(Some("portaria_344"));
+        let output = run(&fixture, &["--catalog", catalog]);
+        assert!(!output.status.success(), "{catalog}");
+        let logs = String::from_utf8_lossy(&output.stderr);
+        let manifest = manifest_of(&fixture, &logs);
+        let errors = manifest["catalog_errors"].as_object().unwrap();
+        assert_eq!(errors.keys().collect::<Vec<_>>(), [catalog], "{logs}");
+        assert!(errors[catalog].as_str().unwrap().contains(message));
+        // The dependency is checked before the consumer's own download.
+        assert!(manifest["sources"].get(catalog).is_none(), "{catalog}");
+        assert!(manifest["counts"].get(catalog).is_none(), "{catalog}");
+        assert!(!fixture.0.join(catalog).exists(), "{catalog}");
+        assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
+    }
 }
