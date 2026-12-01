@@ -457,6 +457,24 @@ pub(crate) struct Summary {
     pub(crate) groups_with_divergence: usize,
 }
 
+impl Summary {
+    pub(crate) fn log_line(&self) -> String {
+        let layers = ["exact", "spelling", "qualifier", "ambiguous", "unmatched"]
+            .iter()
+            .map(|layer| format!("{layer} {}", self.mentions.get(layer).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência",
+            self.registrations,
+            self.groups,
+            self.fully_matched_registrations,
+            self.unassigned_presentations,
+            self.groups_with_divergence
+        )
+    }
+}
+
 pub(crate) struct Built {
     pub(crate) groups: Vec<Value>,
     pub(crate) summary: Summary,
@@ -921,16 +939,16 @@ fn finalize_group(
         } else {
             group_rule.clone()
         };
-        if let Some(check) = &suggestion.portaria_check {
-            if check.result == "differs" {
-                differs.push(serde_json::json!({
-                    "registration": registration.id,
-                    "indicated": types_to_json(own),
-                    "expected": types_to_json(&check.expected),
-                    "candidate_types": types_to_json(&check.candidate_types),
-                    "rules": check.rules,
-                }));
-            }
+        if let Some(check) = &suggestion.portaria_check
+            && check.result == "differs"
+        {
+            differs.push(serde_json::json!({
+                "registration": registration.id,
+                "indicated": types_to_json(own),
+                "expected": types_to_json(&check.expected),
+                "candidate_types": types_to_json(&check.candidate_types),
+                "rules": check.rules,
+            }));
         }
         let own_lists = string_set(&registration.row["portaria_344_lists"]);
         if !own_lists.is_empty() && own_lists != lists {

@@ -68,7 +68,9 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
     let sources: Vec<(&str, Vec<u8>)> = vec![
         (
             "medicines_open",
-            text("NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO\n1;Example;Ativo\n"),
+            text(
+                "NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO;PRINCIPIO_ATIVO\n1;Example;Ativo;Morfina\n",
+            ),
         ),
         (
             "medicines_consultation",
@@ -156,8 +158,36 @@ fn assert_isolation(corrupt: Option<&str>) {
     if corrupt == Some("medicines_open") {
         assert!(manifest["catalog_errors"]["medicines"].is_string());
         assert!(manifest["counts"].get("medicines").is_none());
+        // The clinical medicines see the failed stage; the DCB does not depend on it.
+        let error = manifest["catalog_errors"]["clinical_medicines"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("etapa medicines falhou"), "{error}");
+        assert!(manifest["counts"].get("clinical_medicines").is_none());
+        assert!(!fixture.0.join("clinical-medicines").exists());
     } else {
         assert_eq!(manifest["counts"]["medicines"], 1);
+        assert!(
+            manifest["catalog_errors"]
+                .get("clinical_medicines")
+                .is_none(),
+            "{logs}"
+        );
+        assert_eq!(manifest["counts"]["clinical_medicines"], 1);
+        let groups = read_json(&fixture.0.join("clinical-medicines/batch-000001.json"));
+        let group = &groups[0];
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        // The medicine of the fixture names morfina, which the fixture DCB lists.
+        assert_eq!(group["substances"][0]["dcb_number"], "1");
+        assert_eq!(group["substances"][0]["match"], "exact");
+        assert_eq!(group["portaria_344_lists"], json!(["A1"]));
+        let suggestion = &group["sncr_suggestion"];
+        assert_eq!(suggestion["status"], "resolved");
+        assert_eq!(suggestion["types"], json!(["NRA"]));
+        assert_eq!(suggestion["basis"], "portaria_344_list");
+        // No restriction: the registration declares no type and only votes the reserve.
+        assert_eq!(suggestion["counts"]["without_type"], 1);
+        assert_eq!(suggestion["counts"]["portaria_fallback"], 1);
     }
     assert!(manifest["catalog_errors"].get("dcb").is_none(), "{logs}");
     assert_eq!(manifest["counts"]["dcb"], 2);
@@ -198,12 +228,15 @@ fn assert_isolation(corrupt: Option<&str>) {
         .collect();
     assert_eq!(
         stages,
-        (1..=8).map(|stage| (stage, 8)).collect::<Vec<_>>(),
+        (1..=9).map(|stage| (stage, 9)).collect::<Vec<_>>(),
         "Stages must run in order of their dependencies"
     );
     assert!(
-        position(&logs, "[1/8] Portaria 344") < position(&logs, "[2/8] Medicamentos")
-            && position(&logs, "[2/8] Medicamentos") < position(&logs, "[3/8] Denominações")
+        position(&logs, "[1/9] Portaria 344") < position(&logs, "[2/9] Medicamentos")
+            && position(&logs, "[2/9] Medicamentos") < position(&logs, "[3/9] Denominações")
+            && position(&logs, "[3/9] Denominações")
+                < position(&logs, "[4/9] Medicamentos clínicos")
+            && position(&logs, "[4/9] Medicamentos clínicos") < position(&logs, "[5/9] Cosméticos")
     );
     let cosmetics_stage = position(&logs, "Cosméticos");
     let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
@@ -212,17 +245,23 @@ fn assert_isolation(corrupt: Option<&str>) {
         "Later stages must run after the cosmetics failure"
     );
     assert!(
-        position(&logs, "[8/8] Biomarcadores") > sigtap_stage,
+        position(&logs, "[9/9] Biomarcadores") > sigtap_stage,
         "The last stage must run after the failed ones"
     );
-    // The Portaria 344 source is obtained once and shared in memory.
-    assert_eq!(
-        logs.lines()
-            .filter(|line| line.starts_with("Reutilizando portaria_344"))
-            .count(),
-        1,
-        "{logs}"
-    );
+    // Each source is obtained once and shared in memory by its consumers.
+    let mut shared = vec!["portaria_344", "dcb"];
+    if corrupt != Some("medicines_open") {
+        shared.push("medicines_open");
+    }
+    for source in shared {
+        assert_eq!(
+            logs.lines()
+                .filter(|line| line.starts_with(&format!("Reutilizando {source}")))
+                .count(),
+            1,
+            "{source}: {logs}"
+        );
+    }
     assert!(!logs.contains("Portaria 344: obtenção das listas para"));
     assert!(logs.contains("Coleta concluída com falhas"));
     assert_eq!(
@@ -258,7 +297,7 @@ fn portaria_failure_fails_dependents_without_retry() {
     let manifest = manifest_of(&fixture, &logs);
     let errors = &manifest["catalog_errors"];
     assert!(errors["portaria_344"].is_string(), "{logs}");
-    for dependent in ["medicines", "dcb"] {
+    for dependent in ["medicines", "dcb", "clinical_medicines"] {
         let error = errors[dependent].as_str().unwrap_or_default();
         assert!(error.contains("Portaria 344"), "{dependent}: {error}");
         // Proves the dependents saw the failed stage instead of loading again.
@@ -270,6 +309,7 @@ fn portaria_failure_fails_dependents_without_retry() {
     }
     assert!(manifest["counts"].get("portaria_344_lists").is_none());
     assert!(!fixture.0.join("dcb/batch-000001.json").exists());
+    assert!(!fixture.0.join("clinical-medicines").exists());
     assert!(
         !fixture
             .0
@@ -286,6 +326,7 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
     for (catalog, counted) in [
         ("medicines", &["medicines"][..]),
         ("dcb", &["dcb", "dcb_classifications"][..]),
+        ("clinical_medicines", &["clinical_medicines"][..]),
     ] {
         let fixture = fixture(None);
         let output = run(&fixture, &["--catalog", catalog]);
@@ -308,10 +349,40 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         );
         assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
         assert!(logs.contains("Portaria 344: obtenção das listas para"));
+        if catalog == "clinical_medicines" {
+            // Its producers load their sources once, without writing their batches.
+            for source in ["medicines_open", "medicines_consultation", "dcb"] {
+                assert!(manifest["sources"].get(source).is_some(), "{source}");
+            }
+            assert!(
+                manifest["timings_ms"]
+                    .get("load.clinical_medicines_inputs")
+                    .is_some()
+            );
+            assert!(!fixture.0.join("medicines").exists());
+            assert!(!fixture.0.join("dcb").exists());
+            for source in ["portaria_344", "dcb", "medicines_open"] {
+                assert_eq!(
+                    logs.lines()
+                        .filter(|line| line.starts_with(&format!("Reutilizando {source}")))
+                        .count(),
+                    1,
+                    "{source}: {logs}"
+                );
+            }
+            assert_eq!(
+                read_json(&fixture.0.join("clinical-medicines/batch-000001.json"))
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
     // Without the Portaria 344 source, the isolated consumer fails as a whole.
-    for (catalog, own_sources, message) in [
+    for (catalog, directory, own_sources, message) in [
         (
+            "medicines",
             "medicines",
             &[
                 "medicines_open",
@@ -322,8 +393,20 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         ),
         (
             "dcb",
+            "dcb",
             &["dcb"][..],
             "Listas da Portaria 344 indisponíveis para o DCB",
+        ),
+        (
+            "clinical_medicines",
+            "clinical-medicines",
+            &[
+                "medicines_open",
+                "medicines_consultation",
+                "medicines_prices",
+                "dcb",
+            ][..],
+            "Listas da Portaria 344 indisponíveis para os medicamentos clínicos",
         ),
     ] {
         let fixture = fixture(Some("portaria_344"));
@@ -339,7 +422,21 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
             assert!(manifest["sources"].get(source).is_none(), "{source}");
         }
         assert!(manifest["counts"].get(catalog).is_none(), "{catalog}");
-        assert!(!fixture.0.join(catalog).exists(), "{catalog}");
+        assert!(!fixture.0.join(directory).exists(), "{catalog}");
         assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
     }
+}
+
+#[test]
+fn clinical_medicines_of_a_full_run_equal_the_isolated_run() {
+    let full = fixture(None);
+    run(&full, &[]);
+    let isolated = fixture(None);
+    let output = run(&isolated, &["--catalog", "clinical_medicines"]);
+    assert!(output.status.success());
+    let path = "clinical-medicines/batch-000001.json";
+    assert_eq!(
+        fs::read(full.0.join(path)).unwrap(),
+        fs::read(isolated.0.join(path)).unwrap()
+    );
 }

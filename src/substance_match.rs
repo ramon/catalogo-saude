@@ -64,14 +64,13 @@ impl MatchRules {
             }
             index += 1;
         }
-        if let [.., preposition, noun] = out.as_slice() {
-            if preposition == "DE" {
-                if let Some(adjective) = self.salt_forms.get(noun) {
-                    let adjective = adjective.clone();
-                    out.truncate(out.len() - 2);
-                    out.push(adjective);
-                }
-            }
+        if let [.., preposition, noun] = out.as_slice()
+            && preposition == "DE"
+            && let Some(adjective) = self.salt_forms.get(noun)
+        {
+            let adjective = adjective.clone();
+            out.truncate(out.len() - 2);
+            out.push(adjective);
         }
         out.join(" ")
     }
