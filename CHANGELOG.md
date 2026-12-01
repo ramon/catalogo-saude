@@ -4,6 +4,19 @@ As mudanças relevantes do Catálogo Saúde estão registradas neste arquivo.
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/),
 e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Corrigido
+
+- Sinônimos de medicamentos não são mais cortados na vírgula decimal: uma
+  vírgula entre dois dígitos (ex.: "Solução de cloreto de sódio 0,9%") passa a
+  fazer parte do sinônimo. Vírgula fora de número e ponto e vírgula continuam
+  separando valores, e os demais campos multivalorados mantêm o comportamento
+  anterior.
+- Testes de isolamento de catálogos deixam de depender de uma contagem fixa de
+  etapas (`[5/6]`): agora verificam que a execução chegou à última etapa
+  informada no log e que a etapa SIGTAP ocorre após a de cosméticos.
+
 ## [0.5.1] - 2026-10-31
 
 ### Corrigido
@@ -135,6 +148,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Binário para Linux x86_64 com GNU libc.
 
 [0.5.0]: https://github.com/ramon/catalogo-saude/compare/v0.4.0...v0.5.0
+[Unreleased]: https://github.com/ramon/catalogo-saude/compare/v0.7.0...HEAD
+
 [0.5.1]: https://github.com/ramon/catalogo-saude/compare/v0.5.0...v0.5.1
 [0.6.0]: https://github.com/ramon/catalogo-saude/compare/v0.5.1...v0.6.0
 [0.7.0]: https://github.com/ramon/catalogo-saude/compare/v0.6.0...v0.7.0

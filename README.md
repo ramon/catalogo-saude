@@ -10,8 +10,9 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **SIGTAP, TUSS e CID-10:** procedimentos de saúde dos grupos 03 e 04, procedimentos diagnósticos do grupo 02, vínculos com a TUSS e códigos CID-10.
 - **Produtos farmacêuticos veterinários:** catálogo público do MAPA exportado do painel Qlik Sense.
 - **Biomarcadores:** definições, códigos LOINC, unidades, faixas de referência e bibliografia do fhir-brasil.
+- **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS e classificação, a partir da lista vigente da Anvisa.
 
-O catálogo DCB não faz parte desta coleta. Arquivos regulatórios já mantidos em `references/anvisa/` são usados localmente.
+O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download.
 
 ## Executar
 
@@ -24,7 +25,7 @@ mise exec -- cargo run --release -- --output ./runs/minha-coleta
 
 O comando exibe o andamento de cada fonte e etapa. Para escolher outro tamanho de lote, use `--batch-size` (o padrão é `1000`).
 
-Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary` ou `biomarkers`. Por exemplo, `--catalog cosmetics` processa apenas cosméticos.
+Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers` ou `dcb`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB.
 
 Também é possível baixar o executável da [versão v0.7.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.7.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.7.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
 
@@ -39,6 +40,10 @@ O executável recebe as mesmas opções da CLI, por exemplo `--output` e `--batc
 O catálogo `biomarkers` deriva das definições mantidas pelo projeto [fhir-brasil](https://github.com/Precisa-Saude/fhir-brasil), versão 2.0.0. Ele gera `biomarkers/definitions/` com os biomarcadores, aliases, códigos LOINC, nomes em português e inglês, unidades, metadados de seção e faixas de referência com variantes por sexo, idade e gestação. `biomarkers/sources/` contém o registro bibliográfico citado pelas chaves `source` das faixas. Cada registro indica o projeto e a versão de origem.
 
 A cópia de referência fica em `references/biomarkers.json`; o aviso de atribuição e as licenças estão em `references/fhir-brasil-ATTRIBUTION.md` e `references/fhir-brasil-APACHE-2.0.txt`. O catálogo é local e não baixa fontes durante a execução. Para regenerar os lotes com a cópia atual, use `--catalog biomarkers`.
+
+## Denominações Comuns Brasileiras
+
+O catálogo `dcb` descobre o item marcado como vigente na coleção [Farmacopeia: Denominações Comuns Brasileiras](https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933), baixa a planilha XLSX e gera `dcb/batch-000001.json`. Cada registro preserva `dcb_number`, `name`, `cas` e `classification` conforme a planilha. A Anvisa esclarece que a classificação não representa aprovação de finalidade de uso para o insumo. O arquivo baixado é preservado em `sources/` e pode ser reutilizado com `--reuse-sources`.
 
 ## Arquivos gerados
 

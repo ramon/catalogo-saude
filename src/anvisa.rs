@@ -195,6 +195,34 @@ impl PresentationDescriptionExpander {
     }
 }
 
+/// Splits a multivalued source cell on `, ; | +`.
+///
+/// For `SINONIMOS` a comma between two ASCII digits is a decimal comma
+/// (e.g. "cloreto de sódio 0,9%") and does not separate values.
+fn split_multivalued<'a>(field: &str, value: &'a str) -> Vec<&'a str> {
+    const SEPARATORS: [char; 4] = [',', ';', '|', '+'];
+    if field != "SINONIMOS" {
+        return value.split(SEPARATORS).collect();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut prev: Option<char> = None;
+    let mut chars = value.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let decimal_comma = c == ','
+            && prev.is_some_and(|p| p.is_ascii_digit())
+            && next.is_some_and(|n| n.is_ascii_digit());
+        if SEPARATORS.contains(&c) && !decimal_comma {
+            parts.push(&value[start..i]);
+            start = i + c.len_utf8();
+        }
+        prev = Some(c);
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
 fn manufacturer_parts(value: &str) -> (String, String) {
     let Some((candidate, name)) = value.split_once(" - ") else {
         return (String::new(), value.trim().to_string());
@@ -327,8 +355,8 @@ pub fn normalize_medicines(
                 ("SINONIMOS", &mut synonyms),
                 ("SUBSTANCIAS_MEDICAMENTOS", &mut ingredients),
             ] {
-                for code in get(r, field)
-                    .split([',', ';', '|', '+'])
+                for code in split_multivalued(field, &get(r, field))
+                    .into_iter()
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != "-")
                 {
@@ -541,6 +569,43 @@ pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split_synonyms(value: &str) -> Vec<&str> {
+        split_multivalued("SINONIMOS", value)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+            .collect()
+    }
+
+    #[test]
+    fn synonyms_keep_decimal_comma_and_still_split_on_other_separators() {
+        assert_eq!(
+            split_synonyms("Solução de cloreto de sódio 0,9%"),
+            ["Solução de cloreto de sódio 0,9%"]
+        );
+        assert_eq!(
+            split_synonyms("Soro fisiológico, Solução de cloreto de sódio 0,9%"),
+            ["Soro fisiológico", "Solução de cloreto de sódio 0,9%"]
+        );
+        assert_eq!(
+            split_synonyms("Melissa, Erva-cidreira"),
+            ["Melissa", "Erva-cidreira"]
+        );
+        assert_eq!(
+            split_synonyms("Macela; Marcela; Marcela do campo"),
+            ["Macela", "Marcela", "Marcela do campo"]
+        );
+        assert_eq!(split_synonyms("A|B+C"), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn other_multivalued_fields_split_on_every_comma() {
+        assert_eq!(
+            split_multivalued("SUBSTANCIAS_MEDICAMENTOS", "A 0,9, B"),
+            ["A 0", "9", " B"]
+        );
+    }
 
     #[test]
     fn presentations_extract_strength_without_packaging_and_preserve_unknown_codes() {

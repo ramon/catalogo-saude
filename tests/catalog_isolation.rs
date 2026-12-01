@@ -105,7 +105,29 @@ fn assert_isolation(corrupt_medicine_hash: bool) {
             .join("portaria-344/lists/batch-000001.json")
             .is_file()
     );
-    assert!(logs.contains("[5/6]"));
+    // The failures above must not stop the run: the last stage header ("[n/n]")
+    // has to be reached, whatever the number of catalogs is.
+    let stages: Vec<(u32, u32)> = logs
+        .lines()
+        .filter_map(|line| {
+            let (current, total) = line.strip_prefix('[')?.split_once(']')?.0.split_once('/')?;
+            Some((current.parse().ok()?, total.parse().ok()?))
+        })
+        .collect();
+    assert!(
+        stages
+            .last()
+            .is_some_and(|(current, total)| current == total),
+        "The run stopped before its last stage: {stages:?}"
+    );
+    let cosmetics_stage = logs.find("Cosméticos").expect("cosmetics stage logged");
+    let sigtap_stage = logs
+        .find("SIGTAP, TUSS e CID-10")
+        .expect("sigtap stage logged");
+    assert!(
+        cosmetics_stage < sigtap_stage,
+        "Later stages must run after the cosmetics failure"
+    );
     assert!(logs.contains("Coleta concluída com falhas"));
     assert_eq!(
         fs::read_dir(fixture.0.join("sources"))

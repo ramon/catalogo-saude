@@ -1,6 +1,7 @@
 mod anvisa;
 mod biomarkers;
 mod cosmetics;
+mod dcb;
 mod downloads;
 mod mapa;
 mod output;
@@ -56,6 +57,7 @@ enum Catalog {
     #[value(name = "mapa_veterinary")]
     MapaVeterinary,
     Biomarkers,
+    Dcb,
 }
 
 impl Catalog {
@@ -68,6 +70,7 @@ impl Catalog {
             Self::Sigtap => "sigtap",
             Self::MapaVeterinary => "mapa_veterinary",
             Self::Biomarkers => "biomarkers",
+            Self::Dcb => "dcb",
         }
     }
 }
@@ -170,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[1/7] Medicamentos: obtenção e cruzamento das três fontes");
+            eprintln!("[1/8] Medicamentos: obtenção e cruzamento das três fontes");
             let med_open = fetch(
                 &client,
                 "medicines_open",
@@ -245,7 +248,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[2/7] Cosméticos");
+            eprintln!("[2/8] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -263,7 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/7] Produtos de cannabis");
+        eprintln!("[3/8] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -296,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[4/7] Portaria 344: gravação das listas");
+            eprintln!("[4/8] Portaria 344: gravação das listas");
             if portaria_rows.is_none() {
                 let raw = fetch(
                     &client,
@@ -328,7 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[5/7] SIGTAP, TUSS e CID-10");
+        eprintln!("[5/8] SIGTAP, TUSS e CID-10");
         let sigtap_url = latest_sigtap_url(&client)?;
         let sigtap = fetch(
             &client,
@@ -404,7 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[6/7] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[6/8] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -435,7 +438,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[7/7] Biomarcadores e faixas de referência");
+            eprintln!("[7/8] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
@@ -456,6 +459,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
+    run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
+        eprintln!("[8/8] Denominações Comuns Brasileiras da Farmacopeia");
+        let phase_started = Instant::now();
+        let rows = dcb::collect(
+            &client,
+            args.reuse_sources,
+            &args.output,
+            manifest,
+            &mut download_control,
+        )?;
+        manifest.counts.insert(
+            "dcb".into(),
+            write_batches(&args.output, "dcb", rows, args.batch_size)?,
+        );
+        record_phase(manifest, "normalize_and_write.dcb", phase_started);
+        Ok(())
+    });
     manifest.total_elapsed_ms = run_started.elapsed().as_millis();
     eprintln!(
         "Tempo total da coleta: {:.3}s",
