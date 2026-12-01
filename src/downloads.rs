@@ -144,6 +144,18 @@ pub fn fetch(
     Ok(fs::read(path)?)
 }
 
+/// True when `--reuse-sources` would reuse the file for `name`: the latest
+/// control entry with that name exists and its file is still on disk. The
+/// SHA-1 is validated later, by `fetch_file`.
+pub fn has_preserved_source(download_control: &DownloadControl, output: &Path, name: &str) -> bool {
+    download_control
+        .files
+        .iter()
+        .rev()
+        .find(|entry| entry.name == name)
+        .is_some_and(|entry| output.join(&entry.filename).exists())
+}
+
 pub fn fetch_file(
     client: &reqwest::blocking::Client,
     name: &str,
@@ -676,5 +688,30 @@ mod tests {
             b"changed"
         );
         fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn has_preserved_source_requires_entry_and_file() {
+        let directory =
+            std::env::temp_dir().join(format!("catalogo-preserved-{}", std::process::id()));
+        fs::create_dir_all(directory.join("sources")).unwrap();
+        let entry = |name: &str, filename: &str| DownloadedFile {
+            name: name.into(),
+            filename: filename.into(),
+            downloaded_at: String::new(),
+            sha1: String::new(),
+        };
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![entry("dcb", "sources/dcb-old.xlsx")],
+        };
+        assert!(!has_preserved_source(&control, &directory, "dcb"));
+        fs::write(directory.join("sources/dcb-old.xlsx"), b"x").unwrap();
+        assert!(has_preserved_source(&control, &directory, "dcb"));
+        assert!(!has_preserved_source(&control, &directory, "portaria_344"));
+        // Only the latest entry counts, as in `fetch_file`.
+        control.files.push(entry("dcb", "sources/dcb-new.xlsx"));
+        assert!(!has_preserved_source(&control, &directory, "dcb"));
+        let _ = fs::remove_dir_all(&directory);
     }
 }
