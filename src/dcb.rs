@@ -193,7 +193,7 @@ fn locate_list(bytes: &[u8]) -> Result<Candidate, Box<dyn Error>> {
         let range = match workbook.worksheet_range(sheet) {
             Ok(range) => range,
             Err(error) => {
-                eprintln!("DCB: aba {sheet} ignorada: {error}");
+                eprintln!("DCB: aba {} ignorada: {error}", log_text(sheet));
                 continue;
             }
         };
@@ -222,7 +222,11 @@ fn locate_list(bytes: &[u8]) -> Result<Candidate, Box<dyn Error>> {
     if candidates.is_empty() {
         return Err(format!(
             "Planilha DCB sem aba com as colunas Nº DCB, denominação, CAS e classificação (abas: {})",
-            sheet_names.join(", ")
+            sheet_names
+                .iter()
+                .map(|name| log_text(name))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
         .into());
     }
@@ -242,7 +246,7 @@ pub fn normalize_dcb(
     let list = locate_list(bytes)?;
     eprintln!(
         "DCB: lista na aba {}, cabeçalho na linha {}",
-        list.sheet,
+        log_text(&list.sheet),
         list.header_row + 1
     );
     let columns = &list.columns;
@@ -299,14 +303,14 @@ pub fn normalize_dcb(
             .unwrap_or(u32::MAX)
     });
     eprintln!("DCB: {} denominações normalizadas", rows.len());
-    if without_number > 0 {
-        eprintln!("DCB: aviso: {without_number} denominações sem número DCB");
-    }
-    if !duplicated.is_empty() {
-        eprintln!(
-            "DCB: aviso: números DCB repetidos: {}",
-            duplicated.into_iter().collect::<Vec<_>>().join(", ")
-        );
+    let empty_classification = code_counts.remove("").unwrap_or(0);
+    let unknown = code_counts
+        .iter()
+        .filter(|(code, _)| legend.describe(code).is_none())
+        .map(|(code, count)| (code.clone(), *count))
+        .collect::<Vec<_>>();
+    for warning in summary_warnings(without_number, &duplicated, empty_classification, &unknown) {
+        eprintln!("{warning}");
     }
 
     let mut summary = legend
@@ -325,20 +329,6 @@ pub fn normalize_dcb(
             })
         })
         .collect::<Vec<_>>();
-    let unknown = code_counts
-        .into_iter()
-        .filter(|(code, _)| !code.is_empty())
-        .collect::<Vec<_>>();
-    if !unknown.is_empty() {
-        eprintln!(
-            "DCB: siglas sem legenda: {}",
-            unknown
-                .iter()
-                .map(|(code, count)| format!("{code} ({count})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
     summary.extend(unknown.into_iter().map(|(code, count)| {
         json!({
             "code": code,
@@ -348,6 +338,69 @@ pub fn normalize_dcb(
         })
     }));
     Ok((rows, summary))
+}
+
+/// Longest cell text copied into a log line.
+const LOG_TEXT_LIMIT: usize = 80;
+
+/// Makes spreadsheet text safe to print: control characters (such as ESC or
+/// line breaks) are escaped so a cell cannot forge log lines or drive the
+/// terminal, and long values are truncated.
+fn log_text(text: &str) -> String {
+    let mut shown = String::new();
+    for (index, character) in text.chars().enumerate() {
+        if index == LOG_TEXT_LIMIT {
+            shown.push('\u{2026}');
+            break;
+        }
+        if character.is_control() {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
+/// Log lines summarizing data quality problems of the normalized sheet.
+fn summary_warnings(
+    without_number: usize,
+    duplicated: &BTreeSet<String>,
+    empty_classification: usize,
+    unknown: &[(String, usize)],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if without_number > 0 {
+        warnings.push(format!(
+            "DCB: aviso: {without_number} denominações sem número DCB"
+        ));
+    }
+    if !duplicated.is_empty() {
+        warnings.push(format!(
+            "DCB: aviso: números DCB repetidos: {}",
+            duplicated
+                .iter()
+                .map(|number| log_text(number))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if empty_classification > 0 {
+        warnings.push(format!(
+            "DCB: denominações sem classificação: {empty_classification}"
+        ));
+    }
+    if !unknown.is_empty() {
+        warnings.push(format!(
+            "DCB: siglas sem legenda: {}",
+            unknown
+                .iter()
+                .map(|(code, count)| format!("{} ({count})", log_text(code)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    warnings
 }
 
 fn find_column(headers: &[String], candidates: &[&str]) -> Option<usize> {
@@ -697,5 +750,49 @@ mod tests {
     fn rejects_list_without_any_denomination() {
         let bytes = workbook(&[("Planilha1", &[&HEADER])]);
         assert!(normalize(&bytes).is_err());
+    }
+
+    #[test]
+    fn log_text_escapes_control_characters_and_truncates() {
+        assert_eq!(log_text("IFA"), "IFA");
+        assert_eq!(log_text("Ação"), "Ação");
+        assert_eq!(log_text("a\u{1b}[31mb\nc\r"), "a\\u{1b}[31mb\\nc\\r");
+        let long = "x".repeat(200);
+        let shown = log_text(&long);
+        assert_eq!(shown.chars().count(), LOG_TEXT_LIMIT + 1);
+        assert!(shown.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn warnings_report_empty_classification_and_sanitize_cells() {
+        let duplicated = BTreeSet::from(["7\u{1b}[2J".to_string()]);
+        let unknown = vec![("Outro\n".to_string(), 2usize)];
+        let warnings = summary_warnings(1, &duplicated, 3, &unknown);
+        assert_eq!(
+            warnings,
+            [
+                "DCB: aviso: 1 denominações sem número DCB",
+                "DCB: aviso: números DCB repetidos: 7\\u{1b}[2J",
+                "DCB: denominações sem classificação: 3",
+                "DCB: siglas sem legenda: Outro\\n (2)",
+            ]
+        );
+        assert!(summary_warnings(0, &BTreeSet::new(), 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn empty_classification_is_not_counted_in_the_summary() {
+        let bytes = workbook(&[(
+            "Planilha1",
+            &[
+                &TITLE,
+                &HEADER,
+                &row(1.0, "morfina", "IFA", ""),
+                &row(2.0, "ácido x", "", ""),
+            ],
+        )]);
+        let (rows, summary) = normalize(&bytes).unwrap();
+        assert_eq!(rows[1]["classification"], "");
+        assert!(summary.iter().all(|entry| entry["code"] != ""));
     }
 }
