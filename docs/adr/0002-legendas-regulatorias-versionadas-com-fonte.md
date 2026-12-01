@@ -16,8 +16,8 @@ A planilha DCB da Anvisa traz na coluna CLASSIFICAÇÃO siglas como `IFA`, `INF`
    - `sources`: cada fonte com `id`, `kind` (`primary` ou `secondary`), `title`, `url`, `accessed_at` e `cites` (a fonte primária citada, quando a fonte é secundária).
    - `classifications`: cada sigla com `code`, `description` (transcrição literal da fonte, sem escolher entre variantes) e `source` (o `id` de uma das fontes).
 2. O código só lê o arquivo. Trocar a fonte secundária pela primária, corrigir uma descrição ou incluir uma sigla é uma mudança de dados, sem alteração no código.
-3. Sigla ausente da legenda (`Outro`, siglas futuras, valor vazio) **não é erro**. A sigla é preservada como veio da planilha, e `classification_description` e `classification_source` saem `null`. O log registra as siglas sem legenda e suas contagens. Não se infere significado (AGENTS.md: "não infira expansões").
-4. O arquivo é validado ao ser carregado: `schema_version` igual a 1, siglas únicas e todo `source` presente em `sources`. Se o arquivo estiver ausente ou inválido, só o catálogo `dcb` falha. O arquivo não entra na lista de presença obrigatória de `reference_root()`, para não derrubar medicamentos e biomarcadores com um pacote antigo.
+3. Sigla ausente da legenda (`Outro`, siglas futuras, valor vazio) **não é erro**. A sigla é preservada como veio da planilha, e `classification_description` e `classification_source` saem `null`. O log registra as siglas sem legenda e suas contagens, e, à parte, quantas denominações têm a classificação vazia; o valor vazio não gera linha na legenda publicada. O casamento da sigla com a legenda ignora maiúsculas/minúsculas e espaços nas pontas. Não se infere significado (AGENTS.md: "não infira expansões").
+4. O arquivo é validado ao ser carregado: `schema_version` igual a 1, siglas únicas, todo `source` presente em `sources`, `kind` de cada fonte igual a `primary` ou `secondary` e `id` de fonte único. Se o arquivo estiver ausente ou inválido, só o catálogo `dcb` falha. O arquivo não entra na lista de presença obrigatória de `reference_root()`, para não derrubar medicamentos e biomarcadores com um pacote antigo.
 
 ## Consequências
 
