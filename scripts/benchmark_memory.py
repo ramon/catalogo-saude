@@ -68,10 +68,19 @@ def main():
     shutil.copy2(args.binary, archive)
     command = [str(archive), "--output", str(work), "--reuse-sources", "--batch-size", "1000"]
     log_path = output / f"{args.label}.log"
-    phase = "medicines"
+    phase = "portaria"
     phase_rss = Counter()
     peak_rss = 0
-    markers = {"[1/5]": "medicines", "[2/5]": "cosmetics", "[3/5]": "cannabis", "[4/5]": "portaria", "[5/5]": "sigtap"}
+    markers = {
+        "[1/8]": "portaria",
+        "[2/8]": "medicines",
+        "[3/8]": "dcb",
+        "[4/8]": "cosmetics",
+        "[5/8]": "cannabis",
+        "[6/8]": "sigtap",
+        "[7/8]": "mapa_veterinary",
+        "[8/8]": "biomarkers",
+    }
     started = time.monotonic()
     with log_path.open("w") as log, log_path.open() as observed:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
