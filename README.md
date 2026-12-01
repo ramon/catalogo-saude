@@ -11,6 +11,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **Produtos farmacêuticos veterinários:** catálogo público do MAPA exportado do painel Qlik Sense.
 - **Biomarcadores:** definições, códigos LOINC, unidades, faixas de referência e bibliografia do fhir-brasil.
 - **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
+- **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), com as apresentações por concentração, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344; o catálogo de medicamentos não muda.
 
 O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download.
 
@@ -25,9 +26,9 @@ mise exec -- cargo run --release -- --output ./runs/minha-coleta
 
 O comando exibe o andamento de cada fonte e etapa. Para escolher outro tamanho de lote, use `--batch-size` (o padrão é `1000`).
 
-Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers` ou `dcb`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB; como o DCB indica as listas da Portaria 344, essa execução também obtém (ou reutiliza, com `--reuse-sources`) a fonte da Portaria 344, sem gravar `portaria-344/`. O mesmo vale para `--catalog medicines`.
+Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers`, `dcb` ou `clinical_medicines`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB; como o DCB indica as listas da Portaria 344, essa execução também obtém (ou reutiliza, com `--reuse-sources`) a fonte da Portaria 344, sem gravar `portaria-344/`. O mesmo vale para `--catalog medicines`. `--catalog clinical_medicines` obtém uma vez as listas da Portaria 344, as três fontes de medicamentos e a lista DCB, sem gravar `portaria-344/`, `medicines/` nem `dcb/`.
 
-Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/8]` Portaria 344, `[2/8]` Medicamentos, `[3/8]` DCB, `[4/8]` Cosméticos, `[5/8]` Cannabis, `[6/8]` SIGTAP, TUSS e CID-10, `[7/8]` MAPA e `[8/8]` Biomarcadores.
+Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/9]` Portaria 344, `[2/9]` Medicamentos, `[3/9]` DCB, `[4/9]` Medicamentos clínicos, `[5/9]` Cosméticos, `[6/9]` Cannabis, `[7/9]` SIGTAP, TUSS e CID-10, `[8/9]` MAPA e `[9/9]` Biomarcadores.
 
 Também é possível baixar o executável da [versão v0.7.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.7.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.7.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
 
@@ -82,6 +83,111 @@ A legenda completa é publicada em `dcb/classifications/batch-000001.json`, com 
 
 Se a fonte da Portaria 344 não puder ser obtida, o catálogo `dcb` falha inteiro, em vez de gravar `[]`, que significaria "não se enquadra".
 
+## Medicamentos clínicos agrupados
+
+O catálogo `clinical_medicines` agrupa os registros de `medicines` por medicamento clínico: o mesmo medicamento deixa de aparecer uma vez por fabricante. Gera `clinical-medicines/batch-000001.json` (e os lotes seguintes). Na coleta completa é a etapa `[4/9]`: reutiliza em memória as listas da Portaria 344 (etapa 1), os medicamentos (etapa 2) e as linhas DCB (etapa 3), sem obter nenhuma fonte de novo. Com `--catalog clinical_medicines`, essas fontes são obtidas uma vez, sem gravar os lotes dos outros catálogos. Se uma das três etapas falhar, `clinical_medicines` falha com o erro da dependência, sem nova tentativa; os demais catálogos seguem. O catálogo `medicines` não muda (campos, valores e lotes).
+
+A sugestão de tipo de receita é apoio à decisão do médico, que pode alterá-la. Ela não substitui a Portaria 344 nem o texto de restrição do registro, e o catálogo preserva em cada registro os campos de origem para conferência.
+
+### Escopo, chave e identificador
+
+Entram os registros com `regulatory_status` `Ativo` e princípio ativo (`active_ingredients`, dividido por `,`, `;`, `|` e `+`). Um grupo reúne as mesmas substâncias e a mesma forma farmacêutica canônica:
+
+- `key`: `<substâncias ordenadas unidas por +>|<forma canônica>`, por exemplo `dcb:3513|COMPRIMIDO REVESTIDO`. A substância é `dcb:<número DCB>` quando casa com a lista DCB e `nome:<chave>` quando não casa (`dcb_complete: false`).
+- `id`: `cm-` mais os 16 primeiros dígitos hexadecimais do SHA-256 da `key`. É estável entre coletas, mas muda quando a `key` muda: alteração das tabelas de `references/clinical_medicines.json`, nova denominação DCB que passe a casar com uma substância antes sem casamento, ou mudança do conjunto de substâncias. Concilie com a `key` nesses casos. Dois grupos com o mesmo `id` na mesma execução são um erro.
+- Os grupos saem ordenados por `key`.
+
+### Casamento com a DCB
+
+O nome de cada substância do registro é casado com `name` da lista DCB, em três camadas, parando na primeira que encontra candidato: `exact` (texto normalizado igual), `spelling` (grafias de hidratação como `di-hidratado` e `diidratado`, concordância de gênero e `diclofenaco de sódio` × `diclofenaco sódico`) e `qualifier` (a camada anterior sem qualificadores como `anidro` e `micronizado`). Mais de um `dcb_number` na mesma camada dá `ambiguous` (com `candidates`), e sem candidato, `unmatched`. Nenhuma camada reduz um sal ou hidrato à base: `cloridrato de buspirona` e `buspirona` são denominações DCB distintas. Cada substância publicada traz `dcb_number`, `name`, `cas`, `classification`, `match`, `source_names` (o texto da fonte) e `portaria_344_lists`. `dcb_number` vazio na DCB é ignorado, e linhas com o mesmo número contam uma vez.
+
+### Forma e apresentações
+
+A forma de um grupo vem de `physical_forms` do registro, normalizada só para servir de chave: texto sem acentos e em maiúsculas, com os tokens da tabela substituídos (`P` por `PARA`) ou removidos (`SIMPLES`, `GELATINOSA`). Grafias distintas da fonte, como `SOLUCAO` e `SOLUCAO ORAL`, ficam em grupos separados; o texto original fica em `source_forms`. Registro sem forma vai para `NAO INFORMADA`.
+
+As apresentações (preços CMED) de um registro são distribuídas pelos grupos do registro: a forma da apresentação, quando é uma das formas do registro, define o grupo; se for compatível por prefixo com uma única forma do registro (`CAPSULA` e `CAPSULA DURA`), vale a forma do registro; sem forma, vale a forma única do registro. Apresentações que não escolhem entre várias formas ficam fora dos grupos e aparecem em `unassigned_presentations` do registro. Registro sem apresentações entra no grupo com `presentations: []`. Kits (pó e diluente com formas separadas) entram em dois grupos.
+
+Dentro do grupo, as apresentações são agrupadas por concentração: `concentration_key` é o texto da concentração em maiúsculas e sem espaços (`20  MG` e `20 MG` viram `20MG`), e `concentration` mostra o primeiro texto original. A ordem é natural (`5MG` antes de `10MG`), e `SEM CONCENTRACAO` fica por último. Cada apresentação lista os registros que a oferecem (`registrations`) e os itens (EAN, GGREM, preço máximo).
+
+### Estrutura de um grupo
+
+```json
+{
+  "id": "cm-…", "key": "dcb:3513|COMPRIMIDO REVESTIDO", "name": "oxalato de escitalopram",
+  "form": "COMPRIMIDO REVESTIDO", "form_label": "Comprimido Revestido", "source_forms": ["…"],
+  "dcb_complete": true,
+  "substances": [{"dcb_number": "3513", "name": "…", "cas": "…", "classification": "IFA",
+                  "match": "exact", "source_names": ["…"], "portaria_344_lists": ["C1"]}],
+  "portaria_344_lists": ["C1"],
+  "portaria_rule": {"status": "resolved", "types": ["RCE"], "candidate_types": ["RCE"],
+                    "basis": "portaria_344_list", "rules": ["C1"]},
+  "sncr_suggestion": {"status": "resolved", "types": ["RCE"], "basis": "registrations_portaria_tiebreak", "...": "..."},
+  "presentations": [{"concentration": "10 MG", "concentration_key": "10MG", "portaria_rule": {},
+                     "sncr_suggestion": {}, "registrations": ["process:…"], "items": [{}]}],
+  "registrations": [{"source_identifier": "process:…", "name": "…", "manufacturer": "…",
+                     "regulatory_category": "…", "tarja": [], "declared_prescription_types": [],
+                     "sncr_prescription_types": [], "sncr_suggestion": {}, "concentrations": ["10 MG"],
+                     "unassigned_presentations": []}],
+  "divergences": {"has_divergence": true, "sncr_types": {}, "portaria_344_lists": {}}
+}
+```
+
+`registrations[]` permite buscar por marca (`name`), fabricante e categoria (referência, genérico, similar). As listas 344 do grupo são a união, por substância, das listas da linha DCB e do casamento nominal da substância com a Portaria 344; não vêm de `portaria_344_lists` dos registros, que podem ter sido definidas pela receita.
+
+### Sugestão de tipo de receita
+
+O tipo sugerido segue primeiro o que o cadastro de cada registro informa, e a Portaria 344 é desempate e reserva.
+
+**Tipo declarado no cadastro (`declared_prescription_types`).** Só o tipo explícito do texto de restrição do registro conta: `Notificação de Receita A/B/B2` (`NRA`, `NRB`, `NRB2`) e `Receita de Controle Especial` (`RCE`). "Retenção de receita" vale `RET` somente quando o grupo não tem lista 344; em grupo com lista, não é tipo e o registro fica sem tipo declarado. O `sncr_prescription_types` de `medicines`, que sem texto explícito deriva o tipo das listas do próprio registro, aparece em `registrations[]` só para auditoria e não vota. O texto vale mesmo onde `medicines` o ignora (C2, C3, C5 e B1 de fenobarbital), de modo que o declarado pode diferir do publicado em `medicines`.
+
+**Regra da Portaria (`portaria_rule`).** Calculada só pelas substâncias (nunca pelo texto): A1, A2 e A3 dão `NRA`; B1, `NRB` (`RCE` para fenobarbital, metilfenobarbital, barbital, barbexaclona e perampanel); B2, `NRB2`; C1, `RCE`; C5, `RCE` e C2, `NRR` em formas sistêmicas (indeterminado sem evidência de via; nulo em formas tópicas); talidomida, `NRT`. Listas sem tipo SNCR (C4, precursores etc.) resolvem para nenhum tipo (`resolved` com `types: []`), diferente de `none`, que significa que nenhuma lista se aplica. Adendos que dependem de dose ou formulação (tramadol, codeína e análogos, dextropropoxifeno e nalbufina até o limite por unidade; oxicodona de liberação controlada; buprenorfina em adesivo) são resolvidos por apresentação, em substância única e forma unitária, com a concentração `MG`, `G` ou `MCG` por unidade; senão ficam `indeterminate`, com os tipos candidatos. Nesse caso o grupo fica `by_presentation` e cada apresentação traz a sua regra.
+
+**Votação em "qualquer fabricante".** No grupo e na apresentação, cada registro com tipo declarado vota uma vez, e a opção é o conjunto inteiro de tipos (`["NRB","RCE"]` é uma opção própria). O registro sem tipo declarado vota com a reserva da Portaria, isto é, com o tipo que a regra do escopo daria a ele, desde que essa regra resolva um tipo; se não resolve (indeterminada, por apresentação, sem lista ou sem tipo), ele se abstém. `votes[].declared` conta os votos de cadastro e `votes[].portaria_fallback`, os votos pela reserva. Sem nenhum voto declarado, vale a própria regra da Portaria. Com uma única opção, há unanimidade. Com várias, vence a que coincide com a Portaria; sem coincidência, vence a maioria; empate na maior contagem dá `indeterminate`, com as opções empatadas em `candidate_types` (não há desempate arbitrário). Como o registro sem tipo vota com a Portaria, um único cadastro contra a Portaria não decide o grupo: o grupo e as apresentações seguem a Portaria, e o cadastro divergente aparece como aviso no registro.
+
+**Eleitorado por escopo.** O grupo vota com todos os seus registros. Sem regra de dose, a apresentação herda a sugestão do grupo (o tipo do cadastro é do registro, não da concentração, e a cobertura de apresentações é parcial). Com regra de dose, cada apresentação vota só com os registros que a oferecem, usando a regra de dose da apresentação, e a sugestão do grupo é `by_presentation`, com `candidate_types` e, só como informação, os votos declarados de todos os registros. Registros sem apresentações num grupo com regra de dose não votam em nenhuma apresentação; aparecem em `divergences.sncr_types.indicated` e nos `votes` do grupo.
+
+**Marca escolhida.** A sugestão de `registrations[].sncr_suggestion` é o tipo declarado do registro (`basis: "registration"`). Com cadastro vazio, é a reserva da Portaria (a regra do grupo; em grupo com regra de dose, `status: "by_presentation"`: vale a `portaria_rule` da apresentação escolhida).
+
+**Aviso (`portaria_check`).** Toda sugestão baseada no cadastro (registro, grupo e apresentação) compara os tipos sugeridos com a regra da Portaria do escopo, sem mudar a sugestão: `agrees`; `differs` (é o aviso que a interface deve mostrar, por exemplo Ansitec `NRA` contra a lista C1, que indica `RCE`); `compatible` (regra indeterminada que contém o tipo); `not_applicable` (sem lista 344) e `not_comparable` (empate).
+
+| `basis` | Significado, para a interface |
+|---|---|
+| `registration` | Tipo informado no cadastro deste registro. |
+| `registrations_unanimous` | Todos os votos do escopo indicam o mesmo tipo. |
+| `registrations_portaria_tiebreak` | Os votos divergem e vence o tipo que coincide com a Portaria. |
+| `registrations_majority` | Os votos divergem, nenhum coincide com a Portaria e vence o mais votado. |
+| `registrations_tie` | Os votos empatam; o médico escolhe entre `candidate_types`. |
+| `portaria_344_list` | Nenhum registro do escopo declara tipo; vale a lista da Portaria. |
+| `portaria_344_dose` | Vale o adendo de dose ou formulação da Portaria (ou depende da apresentação). |
+| `no_rule` | Nenhum registro declara tipo e nenhuma lista 344 se aplica. |
+
+`status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`, e `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem no grupo e na apresentação, não no registro.
+
+Uso pelo sistema de prescrição: a busca por marca indexa `registrations[].name`. Em "qualquer fabricante", depois de escolhida a apresentação, vale `presentations[].sncr_suggestion` (antes disso, a do grupo é uma prévia). Para uma marca específica, as apresentações são filtradas por `presentations[].registrations` e vale `registrations[].sncr_suggestion`.
+
+### Divergências
+
+As divergências ficam dentro de cada grupo (`divergences`); não há arquivo separado.
+
+- `sncr_types.indicated`: distribuição de `declared_prescription_types` com contagem e registros, incluindo `[]` (cadastro vazio).
+- `sncr_types.registrations_disagree` ("registros divergem entre si"): algum escopo votado tem mais de uma opção entre os votos declarados. Um cadastro contra a reserva da Portaria não é isso.
+- `sncr_types.differs_from_portaria` ("registro difere da Portaria"): registros com `portaria_check.result == "differs"`.
+- `portaria_344_lists.divergent`: registros cujas listas não vazias diferem das do grupo.
+- `has_divergence` é verdadeiro se alguma das três ocorrer. Tipo vazio nunca é divergência.
+
+### Limites
+
+- Associações com regra de dose (tramadol com paracetamol, por exemplo) ficam `indeterminate`: a concentração não é atribuída a uma substância pela posição.
+- "Liberação prolongada" não equivale a "liberação controlada" do adendo da oxicodona; o tipo fica `indeterminate`.
+- O limite de dose é comparado com o valor declarado, sem converter o sal em base.
+- Sal e base são denominações distintas, e hidratos com número DCB próprio ficam em grupos separados.
+- Grafias de forma distintas ficam em grupos separados.
+- A cobertura de apresentações é parcial: muitos registros ativos não têm preços CMED e entram só em `registrations`.
+
+### Regras de referência
+
+`references/clinical_medicines.json` reúne as tabelas revisáveis: substituição e remoção de tokens de forma, prefixos de hidratação, grafias, forma do nome de sais (`de sódio` e `sódico`) e qualificadores ignorados. Cada entrada exige `reason`, e o arquivo é validado ao ser carregado. Ele acompanha o executável no pacote de release; se estiver ausente ou inválido, só `clinical_medicines` falha, sem baixar nenhuma fonte.
+
 ## Arquivos gerados
 
 Cada coleta cria um diretório com os lotes JSON por catálogo, os arquivos brutos usados e dois arquivos de controle:
@@ -109,7 +215,7 @@ O campo `mapa_controlled_substance_lists` é mantido vazio para preservar o form
 
 A pasta `ativo/` recebe medicamentos com situação `Ativo`, cosméticos com `S` e cannabis com `Válido`. A pasta `inativos/` recebe, respectivamente, `Inativo`, `N` e `Caduco/Cancelado`. Os valores de `regulatory_status` são preservados nos registros; situações desconhecidas interrompem a execução.
 
-Cada pasta possui numeração própria, com até mil registros por lote por padrão. As duas pastas são criadas mesmo quando uma delas estiver vazia. Ao reprocessar, são removidos os lotes antigos dessas pastas e, após a gravação, os lotes do formato anterior diretamente na pasta do catálogo. Outros arquivos são preservados. Portaria 344, SIGTAP, MAPA e biomarcadores ficam em `portaria-344/lists/`, `sigtap/`, `mapa-veterinary/products/` e `biomarkers/`, respectivamente. O DCB grava as denominações em `dcb/batch-*.json` e a legenda das classificações em `dcb/classifications/`. O SIGTAP grava os procedimentos de saúde dos grupos 03 e 04 em `sigtap/health-procedures/`, preserva os procedimentos diagnósticos do grupo 02 em `sigtap/procedures/` e publica os vínculos TUSS detalhados para esses grupos em `sigtap/tuss-mappings/`.
+Cada pasta possui numeração própria, com até mil registros por lote por padrão. As duas pastas são criadas mesmo quando uma delas estiver vazia. Ao reprocessar, são removidos os lotes antigos dessas pastas e, após a gravação, os lotes do formato anterior diretamente na pasta do catálogo. Outros arquivos são preservados. Portaria 344, SIGTAP, MAPA e biomarcadores ficam em `portaria-344/lists/`, `sigtap/`, `mapa-veterinary/products/` e `biomarkers/`, respectivamente. O DCB grava as denominações em `dcb/batch-*.json` e a legenda das classificações em `dcb/classifications/`. Os medicamentos clínicos ficam em `clinical-medicines/batch-000001.json`. O SIGTAP grava os procedimentos de saúde dos grupos 03 e 04 em `sigtap/health-procedures/`, preserva os procedimentos diagnósticos do grupo 02 em `sigtap/procedures/` e publica os vínculos TUSS detalhados para esses grupos em `sigtap/tuss-mappings/`.
 
 Guarde o diretório da coleta se quiser manter as fontes usadas. Para normalizar novamente usando esses downloads, informe o mesmo diretório e `--reuse-sources`:
 
@@ -123,7 +229,7 @@ Downloads interrompidos por falhas de conexão, corpo incompleto ou HTTP 408/429
 
 Uma falha de download, normalização ou gravação de um catálogo não interrompe os demais. O `manifest.json` é gravado ao final e inclui `catalog_errors`, um objeto com os erros por catálogo, somente quando houver falhas. As contagens do catálogo que falhou são omitidas; lotes existentes ou parciais desse catálogo não devem ser considerados uma geração concluída. SIGTAP, TUSS e CID-10 são processados como uma etapa conjunta, pois compartilham fontes e cruzamentos.
 
-A execução termina com código diferente de zero **depois de processar todos os catálogos**, se algum falhar. Para retomar aproveitando as fontes completas, execute novamente com o mesmo `--output` e `--reuse-sources`. A Portaria 344 é a primeira etapa: as listas são obtidas uma única vez e reutilizadas em memória por medicamentos e DCB. Se a Portaria 344 falhar (fonte, normalização ou gravação), medicamentos e DCB também falham, cada um com o seu erro em `catalog_errors` e sem nova tentativa na mesma coleta, e os demais catálogos seguem; as falhas transitórias de download já são repetidas pelo próprio download. Com `--catalog medicines` ou `--catalog dcb`, as listas são obtidas sem gravar `portaria-344/`.
+A execução termina com código diferente de zero **depois de processar todos os catálogos**, se algum falhar. Para retomar aproveitando as fontes completas, execute novamente com o mesmo `--output` e `--reuse-sources`. A Portaria 344 é a primeira etapa: as listas são obtidas uma única vez e reutilizadas em memória por medicamentos, DCB e medicamentos clínicos. Se a Portaria 344 falhar (fonte, normalização ou gravação), esses três catálogos também falham, cada um com o seu erro em `catalog_errors` e sem nova tentativa na mesma coleta, e os demais catálogos seguem; as falhas transitórias de download já são repetidas pelo próprio download. Medicamentos clínicos também falha se medicamentos ou DCB falharem. Com `--catalog medicines`, `--catalog dcb` ou `--catalog clinical_medicines`, as dependências são obtidas sem gravar os lotes dos outros catálogos.
 
 ## Listas da Portaria 344 nos medicamentos
 
@@ -144,6 +250,8 @@ O campo `therapeutic_classes` contém as descrições de `CLASSE_TERAPEUTICA` do
 O medicamento inclui `sncr_prescription_types`, um array ordenado com os tipos determinados: `NRA`, `NRB`, `NRB2`, `NRR`, `NRT`, `RCE` e `RET`. Restrições específicas do tipo `P` têm prioridade sobre o enquadramento geral da lista, preservando casos como A2 com RCE. Retenção informada sem vínculo com a Portaria 344 gera `RET`, não `RCE`.
 
 O cruzamento distingue talidomida (`NRT`) dos demais C3 e exige evidência de uso sistêmico para C2 (`NRR`). Formas tópicas de C2/C5 não recebem esses tipos. As exceções nominais de B1, como fenobarbital, usam RCE. Quando a restrição não resolve um adendo dependente de dose ou formulação, o catálogo deixa o tipo indeterminado; não usa o volume da embalagem como dose. C3 fora de talidomida e listas de precursores/proibição não geram um dos sete tipos automaticamente.
+
+O catálogo [Medicamentos clínicos agrupados](#medicamentos-clínicos-agrupados) sugere o tipo por medicamento a partir do cadastro e usa a Portaria 344 como desempate e reserva; a regra acima, de `medicines`, não muda.
 
 `[]` significa que nenhum desses tipos foi determinado; não significa dispensa de prescrição. As listas, restrições e descrições originais continuam disponíveis para conferência. A fundamentação e as exceções estão em [pesquisa sobre o SNCR](docs/research/sncr-prescription-types.md).
 

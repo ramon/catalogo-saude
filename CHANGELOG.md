@@ -8,6 +8,18 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
+  `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
+  de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
+  substância DCB e forma farmacêutica, com apresentações por concentração,
+  registros vinculados (marca, fabricante, categoria), listas da Portaria 344,
+  tipo de receita SNCR sugerido e divergências. A sugestão segue primeiro o
+  tipo explícito do cadastro de cada registro, com a Portaria 344 como
+  desempate e reserva, e registra a base, os votos e o aviso quando o cadastro
+  difere da Portaria. O catálogo `medicines` não muda. As regras de grafia e de
+  forma ficam em `references/clinical_medicines.json`, que deve acompanhar o
+  executável; sem ele, só `clinical_medicines` falha. O `id` de um grupo muda
+  quando muda a sua `key`.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -28,14 +40,19 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado
 
-- Ordem das etapas da coleta completa segue as dependências: `[1/8]` Portaria
-  344, `[2/8]` Medicamentos, `[3/8]` DCB, depois Cosméticos, Cannabis, SIGTAP,
-  MAPA e Biomarcadores.
+- A numeração das etapas da coleta completa passa de `[n/8]` para `[n/9]`. As
+  listas da Portaria 344 ficam em memória até a etapa de medicamentos clínicos,
+  a última consumidora, e a falha de Portaria 344, Medicamentos ou DCB também
+  interrompe `clinical_medicines`.
+- Ordem das etapas da coleta completa segue as dependências: `[1/9]` Portaria
+  344, `[2/9]` Medicamentos, `[3/9]` DCB, `[4/9]` Medicamentos clínicos, depois
+  Cosméticos, Cannabis, SIGTAP, MAPA e Biomarcadores.
 - A fonte da Portaria 344 é obtida e normalizada uma única vez por execução e
   reutilizada em memória pelas etapas que dependem dela. Medicamentos deixa de
   baixá-la novamente.
-- Uma falha na etapa Portaria 344 interrompe `medicines` e `dcb`, com erro que
-  nomeia a dependência; os demais catálogos seguem.
+- Uma falha na etapa Portaria 344 interrompe `medicines`, `dcb` e
+  `clinical_medicines`, com erro que nomeia a dependência; os demais catálogos
+  seguem.
 - A lista DCB é localizada pelo título e pelo cabeçalho da planilha, e não pelo
   nome da aba, porque a Anvisa renomeou as abas para "Planilha1" e "Planilha2".
 
