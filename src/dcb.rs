@@ -693,7 +693,7 @@ mod tests {
         );
         let ifa = &summary[3];
         assert_eq!(ifa["record_count"], 2);
-        assert_eq!(ifa["source"]["kind"], "secondary");
+        assert_eq!(ifa["source"]["kind"], "primary");
         assert_eq!(ifa["description"], "insumos farmacêuticos ativos");
         assert_eq!(summary[0]["record_count"], 0);
         assert_eq!(summary[7]["record_count"], 1);
