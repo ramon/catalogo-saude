@@ -2095,4 +2095,27 @@ mod tests {
         assert_eq!(divergent[0]["expected"], serde_json::json!(["C1"]));
         assert_eq!(tablet["divergences"]["has_divergence"], true);
     }
+
+    #[test]
+    fn one_substance_spelled_two_ways_in_a_registration_is_a_single_substance() {
+        let rows = [medicine(
+            "process:s",
+            "S",
+            "cloridrato de buspirona; CLORIDRATO DE BUSPIRONA",
+            &["COMPRIMIDO"],
+            &[],
+            &["C1"],
+            &[],
+            &[],
+        )];
+        let groups = groups_of(&rows);
+        assert_eq!(groups.len(), 1);
+        let substances = groups[0]["substances"].as_array().unwrap();
+        assert_eq!(substances.len(), 1);
+        assert_eq!(
+            substances[0]["source_names"],
+            serde_json::json!(["CLORIDRATO DE BUSPIRONA", "cloridrato de buspirona"])
+        );
+        assert_eq!(groups[0]["key"], "dcb:812|COMPRIMIDO");
+    }
 }
