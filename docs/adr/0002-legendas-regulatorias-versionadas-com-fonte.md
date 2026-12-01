@@ -6,7 +6,7 @@
 
 ## Contexto
 
-A planilha DCB da Anvisa traz na coluna CLASSIFICAÇÃO siglas como `IFA`, `INF`, `HOM`, `BIO`, `EXA`, `PM`, `RAD` e um valor `Outro`, sem legenda. A segunda aba está vazia. Em 2026-11-30 a legenda só foi localizada em fonte secundária, a Wikipédia, que cita o Guia nº 76 da Anvisa (versão 1, de 10/01/2025). As páginas da Anvisa consultadas não tinham a legenda ou responderam HTTP 403. A fonte primária pode ser obtida depois, e a Anvisa pode criar siglas novas a qualquer revisão da lista.
+A planilha DCB da Anvisa traz na coluna CLASSIFICAÇÃO siglas como `IFA`, `INF`, `HOM`, `BIO`, `EXA`, `PM`, `RAD` e um valor `Outro`, sem legenda. A segunda aba está vazia. A legenda consta na nota 2 da página das Denominações Comuns Brasileiras da Anvisa (fonte primária, acessada em 2026-12-01). Em 2026-11-30 ela havia sido localizada apenas em fonte secundária, porque as páginas consultadas não a exibiam ou responderam HTTP 403; a fonte foi trocada por mudança de dados, como previsto na decisão. A Anvisa pode criar siglas novas a qualquer revisão da lista.
 
 `references/anvisa/` guarda cópias do `_dumps/anvisa` do projeto consumidor (AGENTS.md). Referências mantidas por este projeto, como `references/presentation_abbreviations.json`, ficam na raiz de `references/`.
 
@@ -21,8 +21,8 @@ A planilha DCB da Anvisa traz na coluna CLASSIFICAÇÃO siglas como `IFA`, `INF`
 
 ## Consequências
 
-- Cada registro DCB aponta a fonte da definição, e a legenda completa, com o tipo da fonte (`secondary`), é publicada em `dcb/classifications/`.
-- Enquanto a fonte for secundária, isso fica visível nos dados (`kind: "secondary"`) e no README.
+- Cada registro DCB aponta a fonte da definição, e a legenda completa, com o tipo da fonte (`primary` ou `secondary`), é publicada em `dcb/classifications/`.
+- Se alguma fonte for secundária, isso fica visível nos dados (`kind: "secondary"`) e no README.
 - O pacote de release precisa incluir `references/dcb_classifications.json`. O empacotamento fica fora do repositório; conferir na próxima release.
 - O padrão serve para outras legendas regulatórias futuras, como arquivos na raiz de `references/` com fonte por entrada.
 - Alternativa descartada: constantes no código (`match "IFA" => ...`). A troca de fonte exigiria mudar código e não haveria lugar para registrar a procedência.

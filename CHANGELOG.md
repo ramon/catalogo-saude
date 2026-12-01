@@ -15,7 +15,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - `classification_description` e `classification_source` em cada registro: o
   significado da sigla de classificação (IFA, INF, BIO etc.) vem de
   `references/dcb_classifications.json`, que é versionado e traz a fonte de
-  cada entrada. Siglas sem legenda (ex.: `Outro`) saem com `null` e geram aviso
+  cada entrada (a legenda oficial da Anvisa, em fonte primária). Siglas sem legenda (ex.: `Outro`) saem com `null` e geram aviso
   no log.
 - `portaria_344_lists` em cada registro DCB: lista ordenada das listas da
   Portaria 344 em que a denominação se enquadra (ex.: `["C1"]`), com a mesma

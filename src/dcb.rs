@@ -489,15 +489,15 @@ mod tests {
             .map(|entry| entry.code.as_str())
             .collect::<Vec<_>>();
         assert_eq!(codes, ["BIO", "EXA", "HOM", "IFA", "PM", "RAD", "INF"]);
-        assert!(
-            legend
-                .sources
-                .iter()
-                .all(|source| source.kind == "secondary")
-        );
+        assert!(legend.sources.iter().all(|source| source.kind == "primary"));
         let (entry, source) = legend.describe(" ifa ").unwrap();
         assert_eq!(entry.description, "insumos farmacêuticos ativos");
-        assert_eq!(source.id, "wikipedia-dcb");
+        assert_eq!(source.id, "anvisa-dcb-pagina");
+        let (inf, _) = legend.describe("INF").unwrap();
+        assert_eq!(
+            inf.description,
+            "insumos farmacêuticos não classificados no processo de estabelecimento de DCB"
+        );
         assert!(legend.describe("Outro").is_none());
         assert!(legend.describe("").is_none());
     }
@@ -555,7 +555,7 @@ mod tests {
                 "cas": "1-2-3",
                 "classification": "IFA",
                 "classification_description": "insumos farmacêuticos ativos",
-                "classification_source": "https://pt.wikipedia.org/wiki/Denomina%C3%A7%C3%A3o_Comum_Brasileira",
+                "classification_source": "https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb",
                 "history": "Consolidada pela IN 342",
                 "portaria_344_lists": []
             })]

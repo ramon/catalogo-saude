@@ -2,21 +2,20 @@
   "schema_version": 1,
   "sources": [
     {
-      "id": "wikipedia-dcb",
-      "kind": "secondary",
-      "title": "Denominação Comum Brasileira — Wikipédia",
-      "url": "https://pt.wikipedia.org/wiki/Denomina%C3%A7%C3%A3o_Comum_Brasileira",
-      "accessed_at": "2026-11-30",
-      "cites": "Anvisa — Guia nº 76, versão 1, de 10 de janeiro de 2025"
+      "id": "anvisa-dcb-pagina",
+      "kind": "primary",
+      "title": "Denominações Comuns Brasileiras — Anvisa (nota 2: Legenda da Classificação)",
+      "url": "https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb",
+      "accessed_at": "2026-12-01"
     }
   ],
   "classifications": [
-    {"code": "BIO", "description": "produtos biológicos", "source": "wikipedia-dcb"},
-    {"code": "EXA", "description": "excipientes e adjuvantes", "source": "wikipedia-dcb"},
-    {"code": "HOM", "description": "homeopáticos", "source": "wikipedia-dcb"},
-    {"code": "IFA", "description": "insumos farmacêuticos ativos", "source": "wikipedia-dcb"},
-    {"code": "PM", "description": "espécies vegetais", "source": "wikipedia-dcb"},
-    {"code": "RAD", "description": "radiofármacos", "source": "wikipedia-dcb"},
-    {"code": "INF", "description": "insumos não classificados no processo de estabelecimento da DCB", "source": "wikipedia-dcb"}
+    {"code": "BIO", "description": "produtos biológicos", "source": "anvisa-dcb-pagina"},
+    {"code": "EXA", "description": "excipientes e adjuvantes", "source": "anvisa-dcb-pagina"},
+    {"code": "HOM", "description": "homeopáticos", "source": "anvisa-dcb-pagina"},
+    {"code": "IFA", "description": "insumos farmacêuticos ativos", "source": "anvisa-dcb-pagina"},
+    {"code": "PM", "description": "espécies vegetais", "source": "anvisa-dcb-pagina"},
+    {"code": "RAD", "description": "radiofármacos", "source": "anvisa-dcb-pagina"},
+    {"code": "INF", "description": "insumos farmacêuticos não classificados no processo de estabelecimento de DCB", "source": "anvisa-dcb-pagina"}
   ]
 }
