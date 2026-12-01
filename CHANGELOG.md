@@ -6,8 +6,45 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Adicionado
+
+- Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
+  brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
+  `cas`, `classification`, `history` (histórico da denominação) e os campos
+  novos abaixo.
+- `classification_description` e `classification_source` em cada registro: o
+  significado da sigla de classificação (IFA, INF, BIO etc.) vem de
+  `references/dcb_classifications.json`, que é versionado e traz a fonte de
+  cada entrada (a legenda oficial da Anvisa, em fonte primária). Siglas sem legenda (ex.: `Outro`) saem com `null` e geram aviso
+  no log.
+- `portaria_344_lists` em cada registro DCB: lista ordenada das listas da
+  Portaria 344 em que a denominação se enquadra (ex.: `["C1"]`), com a mesma
+  fonte e regra de casamento por substância do catálogo `portaria_344`. Vazio
+  (`[]`) quando não se enquadra. Limitação conhecida: a comparação não
+  identifica todos os sais, hidratos e isótopos, e pode marcar derivados que
+  não são o mesmo composto.
+- `dcb/classifications/`: legenda publicada com a contagem de registros por
+  sigla.
+
+### Alterado
+
+- Ordem das etapas da coleta completa segue as dependências: `[1/8]` Portaria
+  344, `[2/8]` Medicamentos, `[3/8]` DCB, depois Cosméticos, Cannabis, SIGTAP,
+  MAPA e Biomarcadores.
+- A fonte da Portaria 344 é obtida e normalizada uma única vez por execução e
+  reutilizada em memória pelas etapas que dependem dela. Medicamentos deixa de
+  baixá-la novamente.
+- Uma falha na etapa Portaria 344 interrompe `medicines` e `dcb`, com erro que
+  nomeia a dependência; os demais catálogos seguem.
+- A lista DCB é localizada pelo título e pelo cabeçalho da planilha, e não pelo
+  nome da aba, porque a Anvisa renomeou as abas para "Planilha1" e "Planilha2".
+
 ### Corrigido
 
+- `--catalog dcb` volta a funcionar com a planilha atual da Anvisa, que falhava
+  com "Planilha DCB sem aba da lista consolidada" por procurar a aba pelo nome.
+  O layout antigo (aba com "lista" no nome, sem coluna HISTÓRICO) continua
+  aceito.
 - Sinônimos de medicamentos não são mais cortados na vírgula decimal: uma
   vírgula entre dois dígitos (ex.: "Solução de cloreto de sódio 0,9%") passa a
   fazer parte do sinônimo. Vírgula fora de número e ponto e vírgula continuam

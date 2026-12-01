@@ -1,11 +1,17 @@
-use serde_json::json;
+#[path = "support/minimal_xlsx.rs"]
+mod minimal_xlsx;
+
+use minimal_xlsx::{Cell, workbook};
+use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::{
     fs,
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const DCB_COLLECTION: &str = "https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933";
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -14,7 +20,9 @@ impl Drop for Fixture {
     }
 }
 
-fn fixture(corrupt_medicine_hash: bool) -> Fixture {
+/// Builds the offline sources. `corrupt` names the source whose SHA-1 in
+/// `download-control.json` is invalid, which makes `--reuse-sources` fail it.
+fn fixture(corrupt: Option<&str>) -> Fixture {
     let root = std::env::temp_dir().join(format!(
         "catalogo-isolation-{}-{}",
         std::process::id(),
@@ -24,35 +32,71 @@ fn fixture(corrupt_medicine_hash: bool) -> Fixture {
             .as_nanos()
     ));
     fs::create_dir_all(root.join("sources")).unwrap();
-    let sources = [
+    // The text inputs use Windows-1252, like the public ANVISA CSV sources.
+    let text = |contents: &str| encoding_rs::WINDOWS_1252.encode(contents).0.into_owned();
+    let header = [
+        Cell::Text("Nº DCB "),
+        Cell::Text("DENOMINAÇÃO COMUM BRASILEIRA"),
+        Cell::Text("Nº CAS"),
+        Cell::Text("CLASSIFICAÇÃO"),
+        Cell::Text("HISTÓRICO"),
+    ];
+    let dcb = workbook(&[
+        (
+            "Planilha1",
+            &[
+                &[Cell::Text("LISTA DCB - CONSOLIDADA")],
+                &header,
+                &[
+                    Cell::Number(1.0),
+                    Cell::Text("morfina"),
+                    Cell::Text("57-27-2"),
+                    Cell::Text("IFA"),
+                    Cell::Text("Consolidada pela IN 342"),
+                ],
+                &[
+                    Cell::Number(2.0),
+                    Cell::Text("óxido nítrico"),
+                    Cell::Text("10102-43-9"),
+                    Cell::Text("Outro"),
+                    Cell::Empty,
+                ],
+            ],
+        ),
+        ("Planilha2", &[]),
+    ]);
+    let sources: Vec<(&str, Vec<u8>)> = vec![
         (
             "medicines_open",
-            "NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO\n1;Example;Ativo\n",
+            text("NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO\n1;Example;Ativo\n"),
         ),
         (
             "medicines_consultation",
-            "NU_PROCESSO;NO_PRODUTO;VALIDADE_SITUACAO\n1;Example;Ativo\n",
+            text("NU_PROCESSO;NO_PRODUTO;VALIDADE_SITUACAO\n1;Example;Ativo\n"),
         ),
-        ("medicines_prices", "NU_REGISTRO;DS_APRESENTACAO\n"),
-        ("cosmetics", "INVALID_HEADER\nfixture\n"),
+        ("medicines_prices", text("NU_REGISTRO;DS_APRESENTACAO\n")),
+        ("cosmetics", text("INVALID_HEADER\nfixture\n")),
         (
             "cannabis",
-            "NU_PROCESSO;NO_PRODUTO;NU_REGISTRO_PRODUTO;SITUACAO_VALIDADE\n2;Example cannabis;123;Válido\n",
+            text(
+                "NU_PROCESSO;NO_PRODUTO;NU_REGISTRO_PRODUTO;SITUACAO_VALIDADE\n2;Example cannabis;123;Válido\n",
+            ),
         ),
         (
             "portaria_344",
-            "<p>LISTA - A1</p><p>LISTA DAS SUBSTANCIAS ENTORPECENTES</p><p>(Sujeitas a Notificacao de Receita A)</p><p>1. Morfina</p>",
+            text(
+                "<p>LISTA - A1</p><p>LISTA DAS SUBSTANCIAS ENTORPECENTES</p><p>(Sujeitas a Notificacao de Receita A)</p><p>1. Morfina</p>",
+            ),
         ),
-        ("sigtap", "INVALID ZIP"),
-        ("ans_tuss_sigtap", "INVALID ZIP"),
+        ("sigtap", text("INVALID ZIP")),
+        ("ans_tuss_sigtap", text("INVALID ZIP")),
+        ("dcb", dcb),
     ];
     let mut files = Vec::new();
-    for (name, contents) in sources {
-        // The inputs use Windows-1252, like the public ANVISA CSV sources.
-        let bytes = encoding_rs::WINDOWS_1252.encode(contents).0.into_owned();
+    for (name, bytes) in sources {
         let filename = format!("sources/{name}.raw");
         fs::write(root.join(&filename), &bytes).unwrap();
-        let hash = if corrupt_medicine_hash && name == "medicines_open" {
+        let hash = if corrupt == Some(name) {
             "invalid".into()
         } else {
             Sha1::digest(&bytes)
@@ -70,34 +114,72 @@ fn fixture(corrupt_medicine_hash: bool) -> Fixture {
     Fixture(root)
 }
 
-fn assert_isolation(corrupt_medicine_hash: bool) {
-    let fixture = fixture(corrupt_medicine_hash);
-    let output = Command::new(env!("CARGO_BIN_EXE_catalogo-saude"))
+fn run(fixture: &Fixture, extra_args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_catalogo-saude"))
         .arg("--output")
         .arg(&fixture.0)
         .arg("--reuse-sources")
+        .args(extra_args)
         .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let logs = String::from_utf8_lossy(&output.stderr);
-    let manifest_path = fixture.0.join("manifest.json");
+        .unwrap()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn manifest_of(fixture: &Fixture, logs: &str) -> Value {
+    let path = fixture.0.join("manifest.json");
     assert!(
-        manifest_path.exists(),
+        path.exists(),
         "A failed catalog must not abort the run before the manifest: {logs}"
     );
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+    read_json(&path)
+}
+
+fn position(logs: &str, text: &str) -> usize {
+    logs.find(text)
+        .unwrap_or_else(|| panic!("`{text}` not logged: {logs}"))
+}
+
+fn assert_isolation(corrupt: Option<&str>) {
+    let fixture = fixture(corrupt);
+    let output = run(&fixture, &[]);
+    assert!(!output.status.success());
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
     assert!(manifest["catalog_errors"]["cosmetics"].is_string());
     assert!(manifest["catalog_errors"]["sigtap"].is_string());
     assert_eq!(manifest["counts"]["cannabis"], 1);
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("cosmetics").is_none());
-    if corrupt_medicine_hash {
+    if corrupt == Some("medicines_open") {
         assert!(manifest["catalog_errors"]["medicines"].is_string());
         assert!(manifest["counts"].get("medicines").is_none());
     } else {
         assert_eq!(manifest["counts"]["medicines"], 1);
     }
+    assert!(manifest["catalog_errors"].get("dcb").is_none(), "{logs}");
+    assert_eq!(manifest["counts"]["dcb"], 2);
+    // The legend codes (7) plus the unknown `Outro`.
+    assert_eq!(manifest["counts"]["dcb_classifications"], 8);
+    // Offline reuse: the manifest records the collection, not a file URL.
+    assert_eq!(manifest["sources"]["dcb"]["url"], DCB_COLLECTION);
+    let dcb = read_json(&fixture.0.join("dcb/batch-000001.json"));
+    assert_eq!(dcb[0]["name"], "morfina");
+    assert_eq!(dcb[0]["dcb_number"], "1");
+    assert_eq!(dcb[0]["history"], "Consolidada pela IN 342");
+    assert_eq!(dcb[0]["portaria_344_lists"], json!(["A1"]));
+    assert_eq!(
+        dcb[0]["classification_description"],
+        "insumos farmacêuticos ativos"
+    );
+    assert_eq!(dcb[1]["classification"], "Outro");
+    assert_eq!(dcb[1]["classification_description"], Value::Null);
+    assert_eq!(dcb[1]["classification_source"], Value::Null);
+    assert_eq!(dcb[1]["portaria_344_lists"], json!([]));
+    let classifications = read_json(&fixture.0.join("dcb/classifications/batch-000001.json"));
+    assert_eq!(classifications.as_array().unwrap().len(), 8);
     assert!(fixture.0.join("cannabis/ativo/batch-000001.json").is_file());
     assert!(
         fixture
@@ -114,20 +196,34 @@ fn assert_isolation(corrupt_medicine_hash: bool) {
             Some((current.parse().ok()?, total.parse().ok()?))
         })
         .collect();
-    assert!(
-        stages
-            .last()
-            .is_some_and(|(current, total)| current == total),
-        "The run stopped before its last stage: {stages:?}"
+    assert_eq!(
+        stages,
+        (1..=8).map(|stage| (stage, 8)).collect::<Vec<_>>(),
+        "Stages must run in order of their dependencies"
     );
-    let cosmetics_stage = logs.find("Cosméticos").expect("cosmetics stage logged");
-    let sigtap_stage = logs
-        .find("SIGTAP, TUSS e CID-10")
-        .expect("sigtap stage logged");
+    assert!(
+        position(&logs, "[1/8] Portaria 344") < position(&logs, "[2/8] Medicamentos")
+            && position(&logs, "[2/8] Medicamentos") < position(&logs, "[3/8] Denominações")
+    );
+    let cosmetics_stage = position(&logs, "Cosméticos");
+    let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
     assert!(
         cosmetics_stage < sigtap_stage,
         "Later stages must run after the cosmetics failure"
     );
+    assert!(
+        position(&logs, "[8/8] Biomarcadores") > sigtap_stage,
+        "The last stage must run after the failed ones"
+    );
+    // The Portaria 344 source is obtained once and shared in memory.
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.starts_with("Reutilizando portaria_344"))
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert!(!logs.contains("Portaria 344: obtenção das listas para"));
     assert!(logs.contains("Coleta concluída com falhas"));
     assert_eq!(
         fs::read_dir(fixture.0.join("sources"))
@@ -139,16 +235,111 @@ fn assert_isolation(corrupt_medicine_hash: bool) {
                 .extension()
                 .is_some_and(|extension| extension == "raw"))
             .count(),
-        8
+        9
     );
 }
 
 #[test]
 fn failed_cosmetics_does_not_stop_later_catalogs() {
-    assert_isolation(false);
+    assert_isolation(None);
 }
 
 #[test]
 fn medicine_source_failure_does_not_prevent_independent_portaria_processing() {
-    assert_isolation(true);
+    assert_isolation(Some("medicines_open"));
+}
+
+#[test]
+fn portaria_failure_fails_dependents_without_retry() {
+    let fixture = fixture(Some("portaria_344"));
+    let output = run(&fixture, &[]);
+    assert!(!output.status.success());
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
+    let errors = &manifest["catalog_errors"];
+    assert!(errors["portaria_344"].is_string(), "{logs}");
+    for dependent in ["medicines", "dcb"] {
+        let error = errors[dependent].as_str().unwrap_or_default();
+        assert!(error.contains("Portaria 344"), "{dependent}: {error}");
+        // Proves the dependents saw the failed stage instead of loading again.
+        assert!(
+            error.contains("etapa portaria_344 falhou"),
+            "{dependent}: {error}"
+        );
+        assert!(manifest["counts"].get(dependent).is_none());
+    }
+    assert!(manifest["counts"].get("portaria_344_lists").is_none());
+    assert!(!fixture.0.join("dcb/batch-000001.json").exists());
+    assert!(
+        !fixture
+            .0
+            .join("portaria-344/lists/batch-000001.json")
+            .exists()
+    );
+    // Medicines checks the dependency before downloading its own sources.
+    assert!(manifest["sources"].get("medicines_open").is_none());
+    assert_eq!(manifest["counts"]["cannabis"], 1);
+}
+
+#[test]
+fn isolated_consumers_load_portaria_without_writing_lists() {
+    for (catalog, counted) in [
+        ("medicines", &["medicines"][..]),
+        ("dcb", &["dcb", "dcb_classifications"][..]),
+    ] {
+        let fixture = fixture(None);
+        let output = run(&fixture, &["--catalog", catalog]);
+        let logs = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{catalog}: {logs}");
+        let manifest = manifest_of(&fixture, &logs);
+        let mut keys = manifest["counts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, counted, "{catalog}");
+        assert!(manifest["sources"].get("portaria_344").is_some());
+        assert!(
+            manifest["timings_ms"]
+                .get("normalize.portaria_344")
+                .is_some()
+        );
+        assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
+        assert!(logs.contains("Portaria 344: obtenção das listas para"));
+    }
+    // Without the Portaria 344 source, the isolated consumer fails as a whole.
+    for (catalog, own_sources, message) in [
+        (
+            "medicines",
+            &[
+                "medicines_open",
+                "medicines_consultation",
+                "medicines_prices",
+            ][..],
+            "Listas da Portaria 344 indisponíveis para os medicamentos",
+        ),
+        (
+            "dcb",
+            &["dcb"][..],
+            "Listas da Portaria 344 indisponíveis para o DCB",
+        ),
+    ] {
+        let fixture = fixture(Some("portaria_344"));
+        let output = run(&fixture, &["--catalog", catalog]);
+        assert!(!output.status.success(), "{catalog}");
+        let logs = String::from_utf8_lossy(&output.stderr);
+        let manifest = manifest_of(&fixture, &logs);
+        let errors = manifest["catalog_errors"].as_object().unwrap();
+        assert_eq!(errors.keys().collect::<Vec<_>>(), [catalog], "{logs}");
+        assert!(errors[catalog].as_str().unwrap().contains(message));
+        // The dependency is checked before the consumer's own download.
+        for source in own_sources {
+            assert!(manifest["sources"].get(source).is_none(), "{source}");
+        }
+        assert!(manifest["counts"].get(catalog).is_none(), "{catalog}");
+        assert!(!fixture.0.join(catalog).exists(), "{catalog}");
+        assert!(!fixture.0.join("portaria-344").exists(), "{catalog}");
+    }
 }

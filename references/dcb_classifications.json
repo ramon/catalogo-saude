@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "id": "anvisa-dcb-pagina",
+      "kind": "primary",
+      "title": "Denominações Comuns Brasileiras — Anvisa (nota 2: Legenda da Classificação)",
+      "url": "https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb",
+      "accessed_at": "2026-12-01"
+    }
+  ],
+  "classifications": [
+    {"code": "BIO", "description": "produtos biológicos", "source": "anvisa-dcb-pagina"},
+    {"code": "EXA", "description": "excipientes e adjuvantes", "source": "anvisa-dcb-pagina"},
+    {"code": "HOM", "description": "homeopáticos", "source": "anvisa-dcb-pagina"},
+    {"code": "IFA", "description": "insumos farmacêuticos ativos", "source": "anvisa-dcb-pagina"},
+    {"code": "PM", "description": "espécies vegetais", "source": "anvisa-dcb-pagina"},
+    {"code": "RAD", "description": "radiofármacos", "source": "anvisa-dcb-pagina"},
+    {"code": "INF", "description": "insumos farmacêuticos não classificados no processo de estabelecimento de DCB", "source": "anvisa-dcb-pagina"}
+  ]
+}

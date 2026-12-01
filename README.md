@@ -10,7 +10,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **SIGTAP, TUSS e CID-10:** procedimentos de saúde dos grupos 03 e 04, procedimentos diagnósticos do grupo 02, vínculos com a TUSS e códigos CID-10.
 - **Produtos farmacêuticos veterinários:** catálogo público do MAPA exportado do painel Qlik Sense.
 - **Biomarcadores:** definições, códigos LOINC, unidades, faixas de referência e bibliografia do fhir-brasil.
-- **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS e classificação, a partir da lista vigente da Anvisa.
+- **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
 
 O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download.
 
@@ -25,7 +25,9 @@ mise exec -- cargo run --release -- --output ./runs/minha-coleta
 
 O comando exibe o andamento de cada fonte e etapa. Para escolher outro tamanho de lote, use `--batch-size` (o padrão é `1000`).
 
-Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers` ou `dcb`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB.
+Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers` ou `dcb`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB; como o DCB indica as listas da Portaria 344, essa execução também obtém (ou reutiliza, com `--reuse-sources`) a fonte da Portaria 344, sem gravar `portaria-344/`. O mesmo vale para `--catalog medicines`.
+
+Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/8]` Portaria 344, `[2/8]` Medicamentos, `[3/8]` DCB, `[4/8]` Cosméticos, `[5/8]` Cannabis, `[6/8]` SIGTAP, TUSS e CID-10, `[7/8]` MAPA e `[8/8]` Biomarcadores.
 
 Também é possível baixar o executável da [versão v0.7.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.7.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.7.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
 
@@ -43,7 +45,42 @@ A cópia de referência fica em `references/biomarkers.json`; o aviso de atribui
 
 ## Denominações Comuns Brasileiras
 
-O catálogo `dcb` descobre o item marcado como vigente na coleção [Farmacopeia: Denominações Comuns Brasileiras](https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933), baixa a planilha XLSX e gera `dcb/batch-000001.json`. Cada registro preserva `dcb_number`, `name`, `cas` e `classification` conforme a planilha. A Anvisa esclarece que a classificação não representa aprovação de finalidade de uso para o insumo. O arquivo baixado é preservado em `sources/` e pode ser reutilizado com `--reuse-sources`.
+O catálogo `dcb` descobre o item marcado como vigente na coleção [Farmacopeia: Denominações Comuns Brasileiras](https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933), baixa a planilha XLSX e gera `dcb/batch-000001.json`. O arquivo baixado é preservado em `sources/` e pode ser reutilizado com `--reuse-sources`; nesse caso a coleta não consulta a coleção, e o `manifest.json` registra a URL da coleção em `sources.dcb.url` (a URL exata do arquivo só consta no manifesto da coleta que o baixou).
+
+A lista é localizada pelo conteúdo, nunca pelo nome da aba: o catálogo procura, em todas as abas, a linha de cabeçalho com `Nº DCB`, `DENOMINAÇÃO COMUM BRASILEIRA`, `Nº CAS` e `CLASSIFICAÇÃO` (e, quando existir, `HISTÓRICO`). Funciona com as abas genéricas atuais (`Planilha1`, `Planilha2`) e com o layout antigo, sem a coluna de histórico. Se mais de uma aba tiver registros, vale a que tiver o título `LISTA DCB - CONSOLIDADA` acima do cabeçalho; sem título, a primeira.
+
+Cada registro tem os campos abaixo, ordenados por `dcb_number` numérico:
+
+| Campo | Tipo | Conteúdo |
+|---|---|---|
+| `dcb_number` | texto | Número DCB, sem espaços nas pontas (`"1"`, não `"1.0"`). É a chave da substância. Duplicatas e vazios são mantidos e avisados no log. |
+| `name` | texto | Denominação, como na planilha. |
+| `cas` | texto | Número CAS, `""` quando vazio; pode conter notas como `[Ref. 3]`. |
+| `classification` | texto | Sigla da planilha, `""` quando vazia. |
+| `classification_description` | texto ou `null` | Significado da sigla, conforme `references/dcb_classifications.json`. |
+| `classification_source` | texto ou `null` | URL da fonte da definição. |
+| `history` | texto ou `null` | Coluna `HISTÓRICO`; `null` se a coluna não existe ou a célula está vazia. |
+| `portaria_344_lists` | array de texto | Códigos ordenados das listas da Portaria 344, como `["C1"]`; `[]` quando a denominação não se enquadra. |
+
+A Anvisa esclarece que a classificação não representa aprovação de finalidade de uso para o insumo.
+
+### Legenda das classificações
+
+A legenda das siglas fica em `references/dcb_classifications.json`, com a fonte de cada definição. A fonte é primária: a nota 2 (“Legenda da Classificação”) da página [Denominações Comuns Brasileiras](https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb) da Anvisa, acessada em 2026-12-01. As definições são transcrições literais, sem expansão. Para trocar a fonte, corrigir uma descrição ou incluir uma sigla, basta alterar esse arquivo, que deve acompanhar o executável no pacote de release. A sigla da planilha é casada com a legenda sem diferenciar maiúsculas de minúsculas e ignorando espaços nas pontas (`ifa` vira `IFA` na contagem), mas o campo `classification` de cada registro mantém o valor da planilha. Cada fonte da legenda tem um `id` único, referenciado pelo campo `source` de cada sigla, e um `kind` (`primary` ou `secondary`); o arquivo é validado ao ser carregado e, se estiver inválido, só o catálogo `dcb` falha. Siglas sem legenda (`Outro` e siglas futuras) são mantidas como vieram, com `classification_description` e `classification_source` `null`, e aparecem no log com a contagem (`DCB: siglas sem legenda: ...`); a classificação vazia também fica `null` e aparece no log como `DCB: denominações sem classificação: N`, mas não gera linha na legenda publicada. A coleta não falha por nenhum dos dois. Texto da planilha impresso no log tem os caracteres de controle escapados e é truncado.
+
+A legenda completa é publicada em `dcb/classifications/batch-000001.json`, com uma linha por sigla da legenda e, depois, uma por sigla da planilha sem legenda: `code`, `description`, `record_count` e `source` (com `kind`, `title`, `url`, `accessed_at` e a fonte citada). O `manifest.json` traz `counts.dcb` e `counts.dcb_classifications`.
+
+### Listas da Portaria 344 no DCB
+
+`portaria_344_lists` usa as mesmas listas da fonte baixada e a mesma regra de casamento por substância dos medicamentos (comparação sem caixa, acentos e pontuação, nomes alternativos, sais, ésteres e isômeros apenas nas listas cujo adendo os inclui, limite de palavra, exceções e precedência de nome listado). O DCB não tem tipo de receita, portanto o casamento é sempre nominal e difere de `portaria_344_lists` dos medicamentos, em que a receita tem precedência. Limites:
+
+- O campo indica as listas em que a substância é nominada, não o regime de uma preparação. Adendos que dependem de dose, concentração, forma ou associação (como difenoxilato com atropina na A1, oxicodona de liberação controlada, codeína, tramadol e dextropropoxifeno até 100 mg na A2) não são resolvidos pela denominação.
+- Não há vínculo entre sal e substância base: `cloridrato de tramadol` não aponta para o DCB de `tramadol`, mas recebe `["A2"]` porque o adendo da lista inclui os sais.
+- Denominações HOM, PM e EXA podem casar com listas de plantas (E), precursores (D1/D2) ou proscritas (F1 a F4). Isso é enquadramento nominal, não indicação de uso.
+- Como a regra é compartilhada com os medicamentos, ela não é alterada pelo catálogo DCB.
+- **Limitação conhecida:** `portaria_344_lists` tem falsos positivos e falsos negativos conhecidos, herdados da regra compartilhada de casamento por derivado (verificados no catálogo DCB real: `óxido de codeína` recebe `["A2"]` pela palavra-base, embora a Portaria liste o N-óxido como `N-oxicodeína` na A1; `gabapentina enacarbila`, `aripiprazol cavoxila` e `aripiprazol lauroxila` recebem `["C1"]` pelo nome-base; e variantes de `sulfato de sódio`, como `sulfato de sódio decaidratado`, não recebem `D2` mesmo que a substância seja a listada, um falso negativo). O campo é uma classificação por nome e derivados, não um enquadramento legal. A revisão da regra será tratada em tarefa própria.
+
+Se a fonte da Portaria 344 não puder ser obtida, o catálogo `dcb` falha inteiro, em vez de gravar `[]`, que significaria "não se enquadra".
 
 ## Arquivos gerados
 
@@ -72,7 +109,7 @@ O campo `mapa_controlled_substance_lists` é mantido vazio para preservar o form
 
 A pasta `ativo/` recebe medicamentos com situação `Ativo`, cosméticos com `S` e cannabis com `Válido`. A pasta `inativos/` recebe, respectivamente, `Inativo`, `N` e `Caduco/Cancelado`. Os valores de `regulatory_status` são preservados nos registros; situações desconhecidas interrompem a execução.
 
-Cada pasta possui numeração própria, com até mil registros por lote por padrão. As duas pastas são criadas mesmo quando uma delas estiver vazia. Ao reprocessar, são removidos os lotes antigos dessas pastas e, após a gravação, os lotes do formato anterior diretamente na pasta do catálogo. Outros arquivos são preservados. Portaria 344, SIGTAP, MAPA e biomarcadores ficam em `portaria-344/lists/`, `sigtap/`, `mapa-veterinary/products/` e `biomarkers/`, respectivamente. O SIGTAP grava os procedimentos de saúde dos grupos 03 e 04 em `sigtap/health-procedures/`, preserva os procedimentos diagnósticos do grupo 02 em `sigtap/procedures/` e publica os vínculos TUSS detalhados para esses grupos em `sigtap/tuss-mappings/`.
+Cada pasta possui numeração própria, com até mil registros por lote por padrão. As duas pastas são criadas mesmo quando uma delas estiver vazia. Ao reprocessar, são removidos os lotes antigos dessas pastas e, após a gravação, os lotes do formato anterior diretamente na pasta do catálogo. Outros arquivos são preservados. Portaria 344, SIGTAP, MAPA e biomarcadores ficam em `portaria-344/lists/`, `sigtap/`, `mapa-veterinary/products/` e `biomarkers/`, respectivamente. O DCB grava as denominações em `dcb/batch-*.json` e a legenda das classificações em `dcb/classifications/`. O SIGTAP grava os procedimentos de saúde dos grupos 03 e 04 em `sigtap/health-procedures/`, preserva os procedimentos diagnósticos do grupo 02 em `sigtap/procedures/` e publica os vínculos TUSS detalhados para esses grupos em `sigtap/tuss-mappings/`.
 
 Guarde o diretório da coleta se quiser manter as fontes usadas. Para normalizar novamente usando esses downloads, informe o mesmo diretório e `--reuse-sources`:
 
@@ -86,7 +123,7 @@ Downloads interrompidos por falhas de conexão, corpo incompleto ou HTTP 408/429
 
 Uma falha de download, normalização ou gravação de um catálogo não interrompe os demais. O `manifest.json` é gravado ao final e inclui `catalog_errors`, um objeto com os erros por catálogo, somente quando houver falhas. As contagens do catálogo que falhou são omitidas; lotes existentes ou parciais desse catálogo não devem ser considerados uma geração concluída. SIGTAP, TUSS e CID-10 são processados como uma etapa conjunta, pois compartilham fontes e cruzamentos.
 
-A execução termina com código diferente de zero **depois de processar todos os catálogos**, se algum falhar. Para retomar aproveitando as fontes completas, execute novamente com o mesmo `--output` e `--reuse-sources`. A Portaria 344 é processada independentemente mesmo se medicamentos falhar; medicamentos precisam das listas para serem classificados.
+A execução termina com código diferente de zero **depois de processar todos os catálogos**, se algum falhar. Para retomar aproveitando as fontes completas, execute novamente com o mesmo `--output` e `--reuse-sources`. A Portaria 344 é a primeira etapa: as listas são obtidas uma única vez e reutilizadas em memória por medicamentos e DCB. Se a Portaria 344 falhar (fonte, normalização ou gravação), medicamentos e DCB também falham, cada um com o seu erro em `catalog_errors` e sem nova tentativa na mesma coleta, e os demais catálogos seguem; as falhas transitórias de download já são repetidas pelo próprio download. Com `--catalog medicines` ou `--catalog dcb`, as listas são obtidas sem gravar `portaria-344/`.
 
 ## Listas da Portaria 344 nos medicamentos
 

@@ -64,6 +64,10 @@ struct ControlledList {
 
 pub(crate) struct PortariaClassifier {
     lists: Vec<ControlledList>,
+    /// Every name listed in any active list, used to give a nominal listing
+    /// precedence over a derivative match. Computed once because the DCB
+    /// catalog classifies thousands of denominations.
+    exact_names: BTreeSet<String>,
 }
 
 impl PortariaClassifier {
@@ -134,8 +138,12 @@ impl PortariaClassifier {
                     exclude_registered_isomers,
                 }
             })
+            .collect::<Vec<ControlledList>>();
+        let exact_names = lists
+            .iter()
+            .flat_map(|list| list.names.iter().cloned())
             .collect();
-        Self { lists }
+        Self { lists, exact_names }
     }
 
     pub(crate) fn classify(
@@ -162,16 +170,19 @@ impl PortariaClassifier {
         if candidates.len() == 1 {
             return BTreeSet::from([candidates[0].code.clone()]);
         }
-        // A recipe may apply to several lists, or differ because of an addendum
-        // (e.g. tramadol in A2). Membership is then established by the substance.
+        self.classify_substances(ingredients)
+    }
+
+    /// Lists in which the substances are named, ignoring any prescription.
+    ///
+    /// A recipe may apply to several lists, or differ because of an addendum
+    /// (e.g. tramadol in A2); membership is then established by the substance.
+    /// Derivatives (salts, ethers, esters, isomers) match only in lists whose
+    /// addendum includes them, as whole words, and never when excluded.
+    pub(crate) fn classify_substances(&self, ingredients: &BTreeSet<String>) -> BTreeSet<String> {
         let ingredients = ingredients
             .iter()
             .map(|name| normalize_text(name))
-            .collect::<BTreeSet<_>>();
-        let exact_names = self
-            .lists
-            .iter()
-            .flat_map(|list| &list.names)
             .collect::<BTreeSet<_>>();
         self.lists
             .iter()
@@ -182,7 +193,7 @@ impl PortariaClassifier {
                     }
                     // A substance named in another list takes precedence over a
                     // derivative match, including named isomer exceptions.
-                    if exact_names.contains(ingredient) || list.derivative_rules.is_empty() {
+                    if self.exact_names.contains(ingredient) || list.derivative_rules.is_empty() {
                         return false;
                     }
                     if list
@@ -396,6 +407,63 @@ mod tests {
         assert!(
             classifier
                 .classify(&set(&["Prescrição médica"]), &set(&["isômero de exemplo"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn classify_substances_matches_without_prescription() {
+        let classifier = PortariaClassifier::new(&[
+            list(
+                "A2",
+                "",
+                "tramadol",
+                "os sais das substâncias enumeradas acima",
+            ),
+            list(
+                "A1",
+                "",
+                "metadona",
+                "os sais das substâncias enumeradas acima",
+            ),
+            list(
+                "B1",
+                "",
+                "exemplo",
+                "os sais e isômeros (exceto isômero de exemplo) das substâncias enumeradas acima",
+            ),
+            list("C1", "", "isômero de exemplo", ""),
+        ]);
+        assert_eq!(
+            classifier.classify_substances(&set(&["cloridrato de tramadol"])),
+            set(&["A2"])
+        );
+        assert!(
+            classifier
+                .classify_substances(&set(&["levometadona"]))
+                .is_empty()
+        );
+        assert_eq!(
+            classifier.classify_substances(&set(&["cloreto de exemplo"])),
+            set(&["B1"])
+        );
+        // The exclusion blocks the derivative, and the name listed in another
+        // list takes precedence.
+        assert_eq!(
+            classifier.classify_substances(&set(&["isômero de exemplo"])),
+            set(&["C1"])
+        );
+        assert!(classifier.classify_substances(&set(&[])).is_empty());
+        // Without the nominal listing, the EXCETO exclusion is what blocks it.
+        let classifier = PortariaClassifier::new(&[list(
+            "B1",
+            "",
+            "exemplo",
+            "os sais e isômeros (exceto isômero de exemplo) das substâncias enumeradas acima",
+        )]);
+        assert!(
+            classifier
+                .classify_substances(&set(&["isômero de exemplo"]))
                 .is_empty()
         );
     }

@@ -18,11 +18,14 @@ use downloads::{
     PORTARIA, fetch, fetch_file, latest_sigtap_url, record_phase,
 };
 use output::{write_atomic, write_batches, write_batches_by_status};
+use portaria::PortariaClassifier;
+use serde_json::Value;
 use sigtap::normalize_sigtap;
 use std::{
     collections::BTreeMap,
+    error::Error,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -120,6 +123,67 @@ fn run_catalog(
     }
 }
 
+/// State of the data a producer stage shares with later stages (ADR 0001).
+enum StageData<T> {
+    /// The producer did not run: an isolated `--catalog` execution.
+    NotRun,
+    /// The producer finished successfully and published its data.
+    Ready(T),
+    /// The producer failed; consumers fail too and never retry.
+    Failed(String),
+}
+
+/// Gives a consumer stage the data of `producer`.
+///
+/// `Ready` data is reused without loading. A failed producer makes the consumer
+/// fail without a new attempt. When the producer did not run, `load` runs once
+/// and its result is kept for the next consumer.
+fn require_or_load<T>(
+    state: &mut StageData<T>,
+    producer: Catalog,
+    load: impl FnOnce() -> Result<T, Box<dyn Error>>,
+) -> Result<&T, Box<dyn Error>> {
+    if matches!(state, StageData::NotRun) {
+        match load() {
+            Ok(data) => *state = StageData::Ready(data),
+            Err(error) => {
+                *state = StageData::Failed(error.to_string());
+                return Err(error);
+            }
+        }
+    }
+    match state {
+        StageData::Ready(data) => Ok(data),
+        StageData::Failed(message) => {
+            Err(format!("etapa {} falhou: {message}", producer.name()).into())
+        }
+        StageData::NotRun => unreachable!("loaded above"),
+    }
+}
+
+/// The only place that obtains and normalizes the Portaria 344 source.
+fn load_portaria_rows(
+    client: &reqwest::blocking::Client,
+    reuse_sources: bool,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let portaria = fetch(
+        client,
+        "portaria_344",
+        PORTARIA,
+        reuse_sources,
+        output,
+        manifest,
+        download_control,
+    )?;
+    let phase_started = Instant::now();
+    let rows = normalize_portaria(&portaria)?;
+    record_phase(manifest, "normalize.portaria_344", phase_started);
+    Ok(rows)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_started = Instant::now();
     let args = Args::parse();
@@ -162,7 +226,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total_elapsed_ms: 0,
         catalog_errors: BTreeMap::new(),
     };
-    let mut portaria_rows = None;
+    let mut portaria: StageData<Vec<Value>> = StageData::NotRun;
+    run_catalog(
+        Catalog::Portaria344,
+        args.catalog,
+        &mut manifest,
+        |manifest| {
+            eprintln!("[1/8] Portaria 344: obtenção e gravação das listas");
+            let rows = load_portaria_rows(
+                &client,
+                args.reuse_sources,
+                &args.output,
+                manifest,
+                &mut download_control,
+            )?;
+            let phase_started = Instant::now();
+            manifest.counts.insert(
+                "portaria_344_lists".into(),
+                write_batches(
+                    &args.output,
+                    "portaria-344/lists",
+                    rows.clone(),
+                    args.batch_size,
+                )?,
+            );
+            record_phase(manifest, "normalize_and_write.portaria_344", phase_started);
+            // Published last: the data is available only if the stage succeeded.
+            portaria = StageData::Ready(rows);
+            Ok(())
+        },
+    );
+    if let Some(error) = manifest.catalog_errors.get(Catalog::Portaria344.name()) {
+        portaria = StageData::Failed(error.clone());
+    }
     run_catalog(
         Catalog::Medicines,
         args.catalog,
@@ -173,7 +269,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[1/8] Medicamentos: obtenção e cruzamento das três fontes");
+            eprintln!("[2/8] Medicamentos: obtenção e cruzamento das três fontes");
+            // The dependency is checked before any download of its own.
+            let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
+                eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
+                load_portaria_rows(
+                    &client,
+                    args.reuse_sources,
+                    &args.output,
+                    manifest,
+                    &mut download_control,
+                )
+            })
+            .map_err(|error| {
+                format!("Listas da Portaria 344 indisponíveis para os medicamentos: {error}")
+            })?;
             let med_open = fetch(
                 &client,
                 "medicines_open",
@@ -201,31 +311,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 manifest,
                 &mut download_control,
             )?;
-
-            eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
-            let portaria = fetch(
-                &client,
-                "portaria_344",
-                PORTARIA,
-                args.reuse_sources,
-                &args.output,
-                manifest,
-                &mut download_control,
-            )?;
             let phase_started = Instant::now();
-            portaria_rows = Some(normalize_portaria(&portaria)?);
-            drop(portaria);
-            record_phase(manifest, "normalize.portaria_344", phase_started);
-            let phase_started = Instant::now();
-            let medicine_rows = normalize_medicines(
-                &med_open,
-                &med_consult,
-                &med_prices,
-                &project_root,
-                portaria_rows
-                    .as_deref()
-                    .ok_or("Listas da Portaria 344 indisponíveis")?,
-            )?;
+            let medicine_rows =
+                normalize_medicines(&med_open, &med_consult, &med_prices, &project_root, lists)?;
             drop((med_open, med_consult, med_prices));
             manifest.counts.insert(
                 "medicines".into(),
@@ -243,12 +331,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
+    run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
+        eprintln!("[3/8] Denominações Comuns Brasileiras da Farmacopeia");
+        let project_root = reference_root()?;
+        let legend = dcb::load_classification_legend(&project_root)?;
+        let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
+            eprintln!("Portaria 344: obtenção das listas para classificação das denominações DCB");
+            load_portaria_rows(
+                &client,
+                args.reuse_sources,
+                &args.output,
+                manifest,
+                &mut download_control,
+            )
+        })
+        .map_err(|error| format!("Listas da Portaria 344 indisponíveis para o DCB: {error}"))?;
+        let classifier = PortariaClassifier::new(lists);
+        let phase_started = Instant::now();
+        let (rows, classifications) = dcb::collect(
+            &client,
+            args.reuse_sources,
+            &args.output,
+            manifest,
+            &mut download_control,
+            &legend,
+            &classifier,
+        )?;
+        manifest.counts.insert(
+            "dcb".into(),
+            write_batches(&args.output, "dcb", rows, args.batch_size)?,
+        );
+        manifest.counts.insert(
+            "dcb_classifications".into(),
+            write_batches(
+                &args.output,
+                "dcb/classifications",
+                classifications,
+                args.batch_size,
+            )?,
+        );
+        record_phase(manifest, "normalize_and_write.dcb", phase_started);
+        Ok(())
+    });
+    // DCB is the last consumer of the Portaria 344 lists (ADR 0001).
+    drop(portaria);
     run_catalog(
         Catalog::Cosmetics,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[2/8] Cosméticos");
+            eprintln!("[4/8] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -266,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/8] Produtos de cannabis");
+        eprintln!("[5/8] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -294,44 +426,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         Ok(())
     });
-    run_catalog(
-        Catalog::Portaria344,
-        args.catalog,
-        &mut manifest,
-        |manifest| {
-            eprintln!("[4/8] Portaria 344: gravação das listas");
-            if portaria_rows.is_none() {
-                let raw = fetch(
-                    &client,
-                    "portaria_344",
-                    PORTARIA,
-                    args.reuse_sources,
-                    &args.output,
-                    manifest,
-                    &mut download_control,
-                )?;
-                let started = Instant::now();
-                portaria_rows = Some(normalize_portaria(&raw)?);
-                record_phase(manifest, "normalize.portaria_344", started);
-            }
-            let phase_started = Instant::now();
-            manifest.counts.insert(
-                "portaria_344_lists".into(),
-                write_batches(
-                    &args.output,
-                    "portaria-344/lists",
-                    portaria_rows
-                        .take()
-                        .ok_or("Listas da Portaria 344 indisponíveis")?,
-                    args.batch_size,
-                )?,
-            );
-            record_phase(manifest, "normalize_and_write.portaria_344", phase_started);
-            Ok(())
-        },
-    );
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[5/8] SIGTAP, TUSS e CID-10");
+        eprintln!("[6/8] SIGTAP, TUSS e CID-10");
         let sigtap_url = latest_sigtap_url(&client)?;
         let sigtap = fetch(
             &client,
@@ -407,7 +503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[6/8] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[7/8] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -438,7 +534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[7/8] Biomarcadores e faixas de referência");
+            eprintln!("[8/8] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
@@ -459,23 +555,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
-    run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[8/8] Denominações Comuns Brasileiras da Farmacopeia");
-        let phase_started = Instant::now();
-        let rows = dcb::collect(
-            &client,
-            args.reuse_sources,
-            &args.output,
-            manifest,
-            &mut download_control,
-        )?;
-        manifest.counts.insert(
-            "dcb".into(),
-            write_batches(&args.output, "dcb", rows, args.batch_size)?,
-        );
-        record_phase(manifest, "normalize_and_write.dcb", phase_started);
-        Ok(())
-    });
     manifest.total_elapsed_ms = run_started.elapsed().as_millis();
     eprintln!(
         "Tempo total da coleta: {:.3}s",
@@ -549,6 +628,65 @@ mod tests {
                 .unwrap()
                 .get("catalog_errors")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn require_or_load_uses_ready_data_without_loading() {
+        let mut state = StageData::Ready(vec![1, 2]);
+        let data = require_or_load(&mut state, Catalog::Portaria344, || {
+            panic!("ready data must not be loaded again")
+        })
+        .unwrap();
+        assert_eq!(data, &[1, 2]);
+    }
+
+    #[test]
+    fn require_or_load_reports_failed_producer_without_retry() {
+        let mut state: StageData<Vec<i32>> = StageData::Failed("download interrompido".into());
+        let error = require_or_load(&mut state, Catalog::Portaria344, || {
+            panic!("a failed producer must not be retried")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("portaria_344"), "{error}");
+        assert!(error.contains("download interrompido"), "{error}");
+    }
+
+    #[test]
+    fn require_or_load_loads_once_when_producer_did_not_run() {
+        let mut state: StageData<Vec<i32>> = StageData::NotRun;
+        let mut loads = 0;
+        let first = require_or_load(&mut state, Catalog::Portaria344, || {
+            loads += 1;
+            Ok(vec![7])
+        })
+        .unwrap()
+        .clone();
+        assert_eq!(first, [7]);
+        let second = require_or_load(&mut state, Catalog::Portaria344, || {
+            panic!("the data was already loaded")
+        })
+        .unwrap();
+        assert_eq!(second, &[7]);
+        assert_eq!(loads, 1);
+    }
+
+    #[test]
+    fn require_or_load_does_not_retry_after_a_failed_load() {
+        let mut state: StageData<Vec<i32>> = StageData::NotRun;
+        let error = require_or_load(&mut state, Catalog::Portaria344, || Err("sem rede".into()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "sem rede");
+        let error = require_or_load(&mut state, Catalog::Portaria344, || {
+            panic!("a failed load must not be retried")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("etapa portaria_344 falhou: sem rede"),
+            "{error}"
         );
     }
 }
