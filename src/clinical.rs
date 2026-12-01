@@ -1,8 +1,24 @@
 //! Clinical medicines: groups of registrations by DCB substance and dosage form.
 
-use crate::{portaria::normalize_text, substance_match::MatchRules};
+use crate::{
+    portaria::{PortariaClassifier, normalize_text},
+    prescription::{
+        DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
+        resolve_by_registrations, restriction_text_types,
+    },
+    substance_match::{MatchLayer, MatchRules, SubstanceIndex},
+};
+use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeMap, error::Error, fs, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs,
+    path::Path,
+    sync::OnceLock,
+};
 
 const RULES_FILE: &str = "references/clinical_medicines.json";
 
@@ -137,6 +153,908 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
     Ok(ClinicalRules { forms, matching })
 }
 
+/// Substances of a registration: `active_ingredients` split like `medicines` does.
+fn split_ingredients(text: &str) -> Vec<&str> {
+    text.split([',', ';', '|', '+'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "-")
+        .collect()
+}
+
+fn string_set(value: &Value) -> BTreeSet<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Compact copy of an active `medicines` row with a principal ingredient: only
+/// what the grouping needs, plus the reading of the restriction text. The
+/// published `medicines` rows do not change.
+pub(crate) fn project(row: &Value) -> Option<Value> {
+    if row["regulatory_status"] != "Ativo" {
+        return None;
+    }
+    let ingredients = row["active_ingredients"].as_str().unwrap_or_default();
+    if split_ingredients(ingredients).is_empty() {
+        return None;
+    }
+    // The text is read from every restriction of the registration, not only
+    // from those of type P; a guard test over the restriction table keeps this equal.
+    let text = restriction_text_types(&string_set(&row["regulatory_restrictions"]));
+    let mut out = serde_json::Map::new();
+    for field in [
+        "source_identifier",
+        "regulatory_identifier",
+        "name",
+        "manufacturer",
+        "manufacturer_cnpj",
+        "regulatory_category",
+        "reference",
+        "tarja",
+        "therapeutic_classes",
+        "regulatory_restrictions",
+        "portaria_344_lists",
+        "sncr_prescription_types",
+        "physical_forms",
+        "active_ingredients",
+        "presentations",
+    ] {
+        out.insert(field.into(), row[field].clone());
+    }
+    out.insert(
+        "explicit_prescription_types".into(),
+        text.explicit.iter().copied().collect::<Vec<_>>().into(),
+    );
+    out.insert("prescription_retention".into(), text.retention.into());
+    Some(Value::Object(out))
+}
+
+const UNKNOWN_FORM: &str = "NAO INFORMADA";
+const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
+
+/// A substance of a registration, after the DCB matching.
+#[derive(Clone, Debug)]
+struct Substance {
+    key: String,
+    layer: MatchLayer,
+    number: Option<String>,
+    dcb_name: Option<String>,
+    cas: Value,
+    classification: Value,
+    dcb_lists: BTreeSet<String>,
+    candidates: Vec<String>,
+    source_names: BTreeSet<String>,
+}
+
+impl Substance {
+    fn display_name(&self) -> String {
+        self.dcb_name
+            .clone()
+            .or_else(|| self.source_names.iter().next().cloned())
+            .unwrap_or_default()
+    }
+
+    fn merge(&mut self, other: &Substance) {
+        self.source_names.extend(other.source_names.iter().cloned());
+        if layer_rank(other.layer) < layer_rank(self.layer) {
+            self.layer = other.layer;
+        }
+    }
+}
+
+fn layer_rank(layer: MatchLayer) -> u8 {
+    match layer {
+        MatchLayer::Exact => 0,
+        MatchLayer::Spelling => 1,
+        MatchLayer::Qualifier => 2,
+        MatchLayer::Ambiguous => 3,
+        MatchLayer::Unmatched => 4,
+    }
+}
+
+/// A registration in the catalog, with the derived facts used by every group.
+struct Registration<'a> {
+    row: &'a Value,
+    id: &'a str,
+    explicit: Types,
+    retention: bool,
+    substances: Vec<Substance>,
+    /// Canonical forms declared by the registration.
+    declared_forms: BTreeSet<String>,
+    /// Presentation indexes by the canonical form of the group they go to.
+    assigned: BTreeMap<String, Vec<usize>>,
+    unassigned: Vec<usize>,
+}
+
+impl Registration<'_> {
+    fn name(&self) -> &str {
+        self.row["name"].as_str().unwrap_or_default()
+    }
+
+    fn presentations(&self) -> &[Value] {
+        self.row["presentations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// `true` when one form is a prefix, by tokens, of the other.
+fn compatible_forms(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (
+        a.split_whitespace().collect(),
+        b.split_whitespace().collect(),
+    );
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Gives each presentation of a registration the canonical form of the group
+/// it belongs to (plan step 5, rules 1 to 4).
+fn assign_presentations(
+    presentation_forms: &[Option<String>],
+    declared: &BTreeSet<String>,
+) -> (BTreeMap<String, Vec<usize>>, Vec<usize>) {
+    let own_forms = presentation_forms
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut assigned: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut unassigned = Vec::new();
+    for (index, form) in presentation_forms.iter().enumerate() {
+        let target = match form {
+            Some(form) if declared.contains(form) => Some(form.clone()),
+            Some(form) => {
+                let compatible = declared
+                    .iter()
+                    .filter(|declared| compatible_forms(form, declared))
+                    .collect::<Vec<_>>();
+                // The form declared by the registration prevails when it is unambiguous.
+                Some(match compatible.as_slice() {
+                    [only] => (*only).clone(),
+                    _ => form.clone(),
+                })
+            }
+            None if declared.len() == 1 => declared.iter().next().cloned(),
+            None if declared.is_empty() && own_forms.len() == 1 => own_forms.iter().next().cloned(),
+            None if declared.is_empty() && own_forms.is_empty() => Some(UNKNOWN_FORM.to_string()),
+            None => None,
+        };
+        match target {
+            Some(target) => assigned.entry(target).or_default().push(index),
+            None => unassigned.push(index),
+        }
+    }
+    (assigned, unassigned)
+}
+
+/// Upper case without spaces: "20  MG" and "20 MG" are the same concentration.
+fn concentration_key(concentration: Option<&str>) -> String {
+    match concentration.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => text.to_uppercase().split_whitespace().collect::<String>(),
+        None => NO_CONCENTRATION.to_string(),
+    }
+}
+
+/// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1.000MG").
+/// Ratios ("50MG/ML"), percentages and associations ("37,5MG+325MG") have none.
+fn dose_mg(key: &str) -> Option<f64> {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"^(\d+(?:\.\d{3})*(?:,\d+)?)(MG|G|MCG)$").expect("valid dose pattern")
+    });
+    let captures = pattern.captures(key)?;
+    let number = captures[1]
+        .replace('.', "")
+        .replace(',', ".")
+        .parse::<f64>()
+        .ok()?;
+    Some(match &captures[2] {
+        "G" => number * 1000.0,
+        "MCG" => number / 1000.0,
+        _ => number,
+    })
+}
+
+#[derive(Debug, PartialEq, PartialOrd)]
+enum NaturalPart {
+    Number(f64),
+    Text(String),
+}
+
+/// Natural order: numbers compare by value, so "5MG" < "10MG".
+fn natural_key(key: &str) -> Vec<NaturalPart> {
+    static NUMBER: OnceLock<Regex> = OnceLock::new();
+    let number = NUMBER.get_or_init(|| Regex::new(r"\d+(?:,\d+)?").expect("valid number pattern"));
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for found in number.find_iter(key) {
+        if found.start() > last {
+            parts.push(NaturalPart::Text(key[last..found.start()].to_string()));
+        }
+        parts.push(NaturalPart::Number(
+            found.as_str().replace(',', ".").parse().unwrap_or(0.0),
+        ));
+        last = found.end();
+    }
+    if last < key.len() {
+        parts.push(NaturalPart::Text(key[last..].to_string()));
+    }
+    parts
+}
+
+fn compare_concentrations(a: &str, b: &str) -> Ordering {
+    // Presentations without a concentration go last.
+    (a == NO_CONCENTRATION)
+        .cmp(&(b == NO_CONCENTRATION))
+        .then_with(|| {
+            natural_key(a)
+                .partial_cmp(&natural_key(b))
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| a.cmp(b))
+}
+
+fn title_case(form: &str) -> String {
+    form.split_whitespace()
+        .map(|word| {
+            if matches!(
+                word,
+                "DE" | "DA" | "DO" | "PARA" | "COM" | "E" | "EM" | "SEM"
+            ) {
+                return word.to_lowercase();
+            }
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_string() + &chars.as_str().to_lowercase())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn group_id(key: &str) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("cm-{}", &hex[..16])
+}
+
+/// One registration inside a group, with the presentations that go to the group.
+struct Member {
+    registration: usize,
+    presentations: Vec<usize>,
+}
+
+struct GroupBuilder {
+    form: String,
+    substances: BTreeMap<String, Substance>,
+    source_forms: BTreeSet<String>,
+    members: Vec<Member>,
+}
+
+/// One concentration of a group.
+struct PresentationAggregate {
+    display: Option<String>,
+    registrations: BTreeSet<usize>,
+    items: Vec<(usize, usize)>,
+}
+
+/// Counters for the log.
+#[derive(Debug, Default)]
+pub(crate) struct Summary {
+    pub(crate) registrations: usize,
+    pub(crate) groups: usize,
+    pub(crate) mentions: BTreeMap<&'static str, usize>,
+    pub(crate) fully_matched_registrations: usize,
+    pub(crate) unassigned_presentations: usize,
+    pub(crate) groups_with_divergence: usize,
+}
+
+pub(crate) struct Built {
+    pub(crate) groups: Vec<Value>,
+    pub(crate) summary: Summary,
+}
+
+struct Context<'a> {
+    classifier: &'a PortariaClassifier,
+}
+
+fn lists_json(lists: &BTreeSet<String>) -> Value {
+    Value::from(lists.iter().cloned().collect::<Vec<_>>())
+}
+
+/// Builds the groups. Every input must come from [`project`].
+pub(crate) fn build(
+    inputs: &[Value],
+    dcb: &[Value],
+    classifier: &PortariaClassifier,
+    rules: &ClinicalRules,
+) -> Result<Built, Box<dyn Error>> {
+    let index = SubstanceIndex::new(rules.matching(), dcb);
+    let mut summary = Summary::default();
+    let mut registrations = Vec::with_capacity(inputs.len());
+    for row in inputs {
+        let names = split_ingredients(row["active_ingredients"].as_str().unwrap_or_default());
+        let mut substances: BTreeMap<String, Substance> = BTreeMap::new();
+        let mut fully_matched = true;
+        for name in names {
+            let found = index.find(name);
+            *summary.mentions.entry(found.layer.as_str()).or_default() += 1;
+            fully_matched &= matches!(
+                found.layer,
+                MatchLayer::Exact | MatchLayer::Spelling | MatchLayer::Qualifier
+            );
+            let substance = Substance {
+                key: match found.entry {
+                    Some(entry) => format!("dcb:{}", entry.number),
+                    None => format!("nome:{}", found.key),
+                },
+                layer: found.layer,
+                number: found.entry.map(|entry| entry.number.clone()),
+                dcb_name: found.entry.map(|entry| entry.name.clone()),
+                cas: found
+                    .entry
+                    .map(|entry| entry.cas.clone())
+                    .unwrap_or(Value::Null),
+                classification: found
+                    .entry
+                    .map(|entry| entry.classification.clone())
+                    .unwrap_or(Value::Null),
+                dcb_lists: found
+                    .entry
+                    .map(|entry| entry.lists.clone())
+                    .unwrap_or_default(),
+                candidates: found.candidates,
+                source_names: BTreeSet::from([name.to_string()]),
+            };
+            match substances.get_mut(&substance.key) {
+                Some(existing) => existing.merge(&substance),
+                None => {
+                    substances.insert(substance.key.clone(), substance);
+                }
+            }
+        }
+        if substances.is_empty() {
+            continue;
+        }
+        summary.fully_matched_registrations += usize::from(fully_matched);
+        let declared_forms = string_set(&row["physical_forms"])
+            .iter()
+            .map(|form| rules.forms().canonical(form))
+            .filter(|form| !form.is_empty())
+            .collect::<BTreeSet<_>>();
+        let presentations = row["presentations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let presentation_forms = presentations
+            .iter()
+            .map(|presentation| {
+                presentation["physical_form"]
+                    .as_str()
+                    .map(|form| rules.forms().canonical(form))
+                    .filter(|form| !form.is_empty())
+            })
+            .collect::<Vec<_>>();
+        let (assigned, unassigned) = assign_presentations(&presentation_forms, &declared_forms);
+        summary.unassigned_presentations += unassigned.len();
+        registrations.push(Registration {
+            row,
+            id: row["source_identifier"].as_str().unwrap_or_default(),
+            explicit: string_set(&row["explicit_prescription_types"]),
+            retention: row["prescription_retention"] == true,
+            substances: substances.into_values().collect(),
+            declared_forms,
+            assigned,
+            unassigned,
+        });
+    }
+    registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
+    summary.registrations = registrations.len();
+
+    let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
+    for (position, registration) in registrations.iter().enumerate() {
+        let mut forms = registration.declared_forms.clone();
+        forms.extend(registration.assigned.keys().cloned());
+        if forms.is_empty() {
+            forms.insert(UNKNOWN_FORM.to_string());
+        }
+        let substance_key = registration
+            .substances
+            .iter()
+            .map(|substance| substance.key.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        for form in forms {
+            let builder = builders
+                .entry(format!("{substance_key}|{form}"))
+                .or_insert_with(|| GroupBuilder {
+                    form: form.clone(),
+                    substances: BTreeMap::new(),
+                    source_forms: BTreeSet::new(),
+                    members: Vec::new(),
+                });
+            for substance in &registration.substances {
+                match builder.substances.get_mut(&substance.key) {
+                    Some(existing) => existing.merge(substance),
+                    None => {
+                        builder
+                            .substances
+                            .insert(substance.key.clone(), substance.clone());
+                    }
+                }
+            }
+            for text in string_set(&registration.row["physical_forms"]) {
+                if rules.forms().canonical(&text) == form {
+                    builder.source_forms.insert(text);
+                }
+            }
+            let presentations = registration
+                .assigned
+                .get(&form)
+                .cloned()
+                .unwrap_or_default();
+            for &presentation in &presentations {
+                if let Some(text) =
+                    registration.presentations()[presentation]["physical_form"].as_str()
+                {
+                    builder.source_forms.insert(text.to_string());
+                }
+            }
+            builder.members.push(Member {
+                registration: position,
+                presentations,
+            });
+        }
+    }
+
+    let context = Context { classifier };
+    let mut groups = Vec::with_capacity(builders.len());
+    let mut ids = BTreeSet::new();
+    for (key, builder) in &builders {
+        let id = group_id(key);
+        if !ids.insert(id.clone()) {
+            return Err(format!("Identificador de grupo duplicado: {id} ({key})").into());
+        }
+        let group = finalize_group(&context, key, &id, builder, &registrations);
+        if group["divergences"]["has_divergence"] == true {
+            summary.groups_with_divergence += 1;
+        }
+        groups.push(group);
+    }
+    summary.groups = groups.len();
+    Ok(Built { groups, summary })
+}
+
+/// Rule of a registration that has no presentation in a dose-dependent group.
+fn indeterminate_rule(group_rule: &Suggestion) -> Suggestion {
+    let mut candidates = group_rule.types.clone();
+    candidates.extend(group_rule.candidate_types.iter().cloned());
+    Suggestion::new(
+        Status::Indeterminate,
+        Types::new(),
+        candidates,
+        "portaria_344_dose",
+        group_rule.rules.clone(),
+    )
+}
+
+/// Union of the rules of the presentations of a registration: resolved when all
+/// of them are, indeterminate otherwise.
+fn combine_rules(rules: &[&Suggestion], group_rule: &Suggestion) -> Suggestion {
+    let mut types = Types::new();
+    let mut candidates = Types::new();
+    let mut resolved = true;
+    for rule in rules {
+        resolved &= rule.status == Status::Resolved;
+        types.extend(rule.types.iter().cloned());
+        candidates.extend(rule.candidate_types.iter().cloned());
+    }
+    if resolved {
+        Suggestion::new(
+            Status::Resolved,
+            types.clone(),
+            types,
+            "portaria_344_dose",
+            group_rule.rules.clone(),
+        )
+    } else {
+        candidates.extend(types);
+        Suggestion::new(
+            Status::Indeterminate,
+            Types::new(),
+            candidates,
+            "portaria_344_dose",
+            group_rule.rules.clone(),
+        )
+    }
+}
+
+fn declared_types(registration: &Registration, group_has_no_list: bool) -> Types {
+    if !registration.explicit.is_empty() {
+        registration.explicit.clone()
+    } else if registration.retention && group_has_no_list {
+        // "Retenção de receita" is an SNCR-less type only outside the Portaria 344.
+        Types::from(["RET".to_string()])
+    } else {
+        Types::new()
+    }
+}
+
+/// `true` when more than one option has a declared vote.
+fn declared_disagreement(suggestion: &Suggestion) -> bool {
+    suggestion
+        .votes
+        .as_ref()
+        .is_some_and(|votes| votes.iter().filter(|vote| vote.declared > 0).count() > 1)
+}
+
+fn finalize_group(
+    context: &Context,
+    key: &str,
+    id: &str,
+    builder: &GroupBuilder,
+    registrations: &[Registration],
+) -> Value {
+    let substances = builder.substances.values().collect::<Vec<_>>();
+    let mut lists = BTreeSet::new();
+    let mut ingredients = BTreeSet::new();
+    let mut substances_json = Vec::new();
+    for substance in &substances {
+        let mut substance_lists = substance.dcb_lists.clone();
+        substance_lists.extend(
+            context
+                .classifier
+                .classify_substances(&substance.source_names),
+        );
+        lists.extend(substance_lists.iter().cloned());
+        ingredients.extend(substance.source_names.iter().cloned());
+        ingredients.extend(substance.dcb_name.iter().cloned());
+        let mut json = serde_json::json!({
+            "dcb_number": substance.number,
+            "name": substance.display_name(),
+            "cas": substance.cas,
+            "classification": substance.classification,
+            "match": substance.layer.as_str(),
+            "source_names": substance.source_names.iter().collect::<Vec<_>>(),
+            "portaria_344_lists": lists_json(&substance_lists),
+        });
+        if substance.layer == MatchLayer::Ambiguous {
+            json["candidates"] = substance.candidates.clone().into();
+        }
+        substances_json.push(json);
+    }
+    let dcb_complete = substances
+        .iter()
+        .all(|substance| substance.number.is_some());
+    let forms = BTreeSet::from([builder.form.clone()]);
+    let evidence = |dose_mg| DoseEvidence {
+        substances: substances.len(),
+        form: &builder.form,
+        dose_mg,
+    };
+    let base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    let has_no_list = base_rule.status == Status::None;
+    let dose_group =
+        base_rule.status == Status::Indeterminate && base_rule.basis == "portaria_344_dose";
+
+    // Concentrations of the group.
+    let mut aggregates: BTreeMap<String, PresentationAggregate> = BTreeMap::new();
+    for member in &builder.members {
+        let registration = &registrations[member.registration];
+        for &presentation in &member.presentations {
+            let item = &registration.presentations()[presentation];
+            let concentration = item["concentration"].as_str();
+            let aggregate = aggregates
+                .entry(concentration_key(concentration))
+                .or_insert_with(|| PresentationAggregate {
+                    display: concentration
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string),
+                    registrations: BTreeSet::new(),
+                    items: Vec::new(),
+                });
+            aggregate.registrations.insert(member.registration);
+            aggregate.items.push((member.registration, presentation));
+        }
+    }
+    let mut keys = aggregates.keys().cloned().collect::<Vec<_>>();
+    keys.sort_by(|a, b| compare_concentrations(a, b));
+
+    let group_rule = if dose_group && !aggregates.is_empty() {
+        let mut candidates = base_rule.types.clone();
+        candidates.extend(base_rule.candidate_types.iter().cloned());
+        Suggestion::new(
+            Status::ByPresentation,
+            Types::new(),
+            candidates,
+            "portaria_344_dose",
+            base_rule.rules.clone(),
+        )
+    } else {
+        base_rule.clone()
+    };
+    let presentation_rule = |key: &str| {
+        if dose_group {
+            portaria_rule(&lists, &ingredients, &forms, &evidence(dose_mg(key)))
+        } else {
+            base_rule.clone()
+        }
+    };
+
+    let declared = builder
+        .members
+        .iter()
+        .map(|member| declared_types(&registrations[member.registration], has_no_list))
+        .collect::<Vec<_>>();
+    let vote = |members: &[usize]| {
+        let votes = members
+            .iter()
+            .map(|&position| &declared[position])
+            .filter(|types| !types.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let without = members.len() - votes.len();
+        (votes, without)
+    };
+    let member_position = |registration: usize| {
+        builder
+            .members
+            .iter()
+            .position(|member| member.registration == registration)
+            .expect("a presentation belongs to a member")
+    };
+
+    // Suggestion of the group and of each presentation.
+    let mut presentation_suggestions: BTreeMap<String, Suggestion> = BTreeMap::new();
+    let mut presentation_rules: BTreeMap<String, Suggestion> = BTreeMap::new();
+    let mut disagree = false;
+    let group_suggestion = if !dose_group {
+        let all = (0..builder.members.len()).collect::<Vec<_>>();
+        let (votes, without) = vote(&all);
+        let suggestion = resolve_by_registrations(&votes, without, &group_rule);
+        disagree |= declared_disagreement(&suggestion);
+        for key in &keys {
+            presentation_rules.insert(key.clone(), base_rule.clone());
+            presentation_suggestions.insert(key.clone(), suggestion.clone());
+        }
+        suggestion
+    } else if aggregates.is_empty() {
+        let all = (0..builder.members.len()).collect::<Vec<_>>();
+        let (votes, without) = vote(&all);
+        let suggestion = resolve_by_registrations(&votes, without, &group_rule);
+        disagree |= declared_disagreement(&suggestion);
+        suggestion
+    } else {
+        let mut candidates = Types::new();
+        for key in &keys {
+            let rule = presentation_rule(key);
+            let members = aggregates[key]
+                .registrations
+                .iter()
+                .map(|&registration| member_position(registration))
+                .collect::<Vec<_>>();
+            let (votes, without) = vote(&members);
+            let suggestion = resolve_by_registrations(&votes, without, &rule);
+            disagree |= declared_disagreement(&suggestion);
+            candidates.extend(suggestion.types.iter().cloned());
+            candidates.extend(suggestion.candidate_types.iter().cloned());
+            presentation_rules.insert(key.clone(), rule);
+            presentation_suggestions.insert(key.clone(), suggestion);
+        }
+        // Informational: every registration of the group, declared types only.
+        let all = (0..builder.members.len()).collect::<Vec<_>>();
+        let (votes, without) = vote(&all);
+        let informational = resolve_by_registrations(&votes, without, &group_rule);
+        let mut suggestion = Suggestion::new(
+            Status::ByPresentation,
+            Types::new(),
+            candidates,
+            "portaria_344_dose",
+            group_rule.rules.clone(),
+        );
+        suggestion.votes = informational.votes;
+        suggestion.counts = informational.counts;
+        suggestion
+    };
+
+    // Suggestion of each registration (the chosen brand).
+    let mut registrations_json = Vec::new();
+    let mut differs = Vec::new();
+    let mut divergent_lists = Vec::new();
+    let mut indicated: BTreeMap<Types, Vec<String>> = BTreeMap::new();
+    for (position, member) in builder.members.iter().enumerate() {
+        let registration = &registrations[member.registration];
+        let own = &declared[position];
+        indicated
+            .entry(own.clone())
+            .or_default()
+            .push(registration.id.to_string());
+        let own_rules = keys
+            .iter()
+            .filter(|key| {
+                aggregates[*key]
+                    .registrations
+                    .contains(&member.registration)
+            })
+            .filter_map(|key| presentation_rules.get(key))
+            .collect::<Vec<_>>();
+        let reference_rule = if !dose_group {
+            group_rule.clone()
+        } else if own_rules.is_empty() {
+            indeterminate_rule(&group_rule)
+        } else {
+            combine_rules(&own_rules, &group_rule)
+        };
+        let suggestion = if !own.is_empty() {
+            let mut suggestion = Suggestion::new(
+                Status::Resolved,
+                own.clone(),
+                own.clone(),
+                "registration",
+                reference_rule.rules.clone(),
+            );
+            suggestion.portaria_check = Some(check_against_portaria(own, &reference_rule));
+            suggestion
+        } else if dose_group {
+            if own_rules.is_empty() {
+                reference_rule.clone()
+            } else {
+                let mut candidates = reference_rule.types.clone();
+                candidates.extend(reference_rule.candidate_types.iter().cloned());
+                Suggestion::new(
+                    Status::ByPresentation,
+                    Types::new(),
+                    candidates,
+                    "portaria_344_dose",
+                    group_rule.rules.clone(),
+                )
+            }
+        } else {
+            group_rule.clone()
+        };
+        if let Some(check) = &suggestion.portaria_check {
+            if check.result == "differs" {
+                differs.push(serde_json::json!({
+                    "registration": registration.id,
+                    "indicated": types_to_json(own),
+                    "expected": types_to_json(&check.expected),
+                    "candidate_types": types_to_json(&check.candidate_types),
+                    "rules": check.rules,
+                }));
+            }
+        }
+        let own_lists = string_set(&registration.row["portaria_344_lists"]);
+        if !own_lists.is_empty() && own_lists != lists {
+            divergent_lists.push(serde_json::json!({
+                "registration": registration.id,
+                "indicated": lists_json(&own_lists),
+                "expected": lists_json(&lists),
+            }));
+        }
+        let mut concentrations = Vec::new();
+        for &presentation in &member.presentations {
+            if let Some(text) = registration.presentations()[presentation]["concentration"].as_str()
+            {
+                let text = text.trim().to_string();
+                if !text.is_empty() && !concentrations.contains(&text) {
+                    concentrations.push(text);
+                }
+            }
+        }
+        let row = registration.row;
+        registrations_json.push(serde_json::json!({
+            "source_identifier": row["source_identifier"],
+            "regulatory_identifier": row["regulatory_identifier"],
+            "name": row["name"],
+            "manufacturer": row["manufacturer"],
+            "manufacturer_cnpj": row["manufacturer_cnpj"],
+            "regulatory_category": row["regulatory_category"],
+            "reference": row["reference"],
+            "tarja": row["tarja"],
+            "therapeutic_classes": row["therapeutic_classes"],
+            "regulatory_restrictions": row["regulatory_restrictions"],
+            "portaria_344_lists": row["portaria_344_lists"],
+            "sncr_prescription_types": row["sncr_prescription_types"],
+            "declared_prescription_types": types_to_json(own),
+            "sncr_suggestion": suggestion.to_json(),
+            "concentrations": concentrations,
+            "unassigned_presentations": registration
+                .unassigned
+                .iter()
+                .map(|&index| registration.presentations()[index]["description"].clone())
+                .collect::<Vec<_>>(),
+        }));
+    }
+
+    let presentations_json = keys
+        .iter()
+        .map(|key| {
+            let aggregate = &aggregates[key];
+            let items = aggregate
+                .items
+                .iter()
+                .map(|&(registration, presentation)| {
+                    let registration = &registrations[registration];
+                    let item = &registration.presentations()[presentation];
+                    serde_json::json!({
+                        "registration": registration.id,
+                        "registration_number": item["registration_number"],
+                        "ean": item["ean"],
+                        "ggrem": item["ggrem"],
+                        "description": item["description"],
+                        "expanded_description": item["expanded_description"],
+                        "physical_form": item["physical_form"],
+                        "hospital_restricted": item["hospital_restricted"],
+                        "maximum_price": item["maximum_price"],
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "concentration": aggregate.display,
+                "concentration_key": key,
+                "portaria_rule": presentation_rules[key].to_json(),
+                "sncr_suggestion": presentation_suggestions[key].to_json(),
+                "registrations": aggregate
+                    .registrations
+                    .iter()
+                    .map(|&registration| registrations[registration].id)
+                    .collect::<BTreeSet<_>>(),
+                "items": items,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let indicated_json = indicated
+        .iter()
+        .map(|(types, ids)| {
+            serde_json::json!({"types": types_to_json(types), "count": ids.len(), "registrations": ids})
+        })
+        .collect::<Vec<_>>();
+    let has_divergence = disagree || !differs.is_empty() || !divergent_lists.is_empty();
+    let name = substances
+        .iter()
+        .map(|substance| substance.display_name())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    serde_json::json!({
+        "id": id,
+        "key": key,
+        "name": name,
+        "form": builder.form,
+        "form_label": title_case(&builder.form),
+        "source_forms": builder.source_forms,
+        "dcb_complete": dcb_complete,
+        "substances": substances_json,
+        "portaria_344_lists": lists_json(&lists),
+        "portaria_rule": group_rule.to_json(),
+        "sncr_suggestion": group_suggestion.to_json(),
+        "presentations": presentations_json,
+        "registrations": registrations_json,
+        "divergences": {
+            "has_divergence": has_divergence,
+            "sncr_types": {
+                "indicated": indicated_json,
+                "registrations_disagree": disagree,
+                "differs_from_portaria": differs,
+            },
+            "portaria_344_lists": {"divergent": divergent_lists},
+        },
+    })
+}
+
+fn types_to_json(types: &Types) -> Value {
+    Value::from(types.iter().cloned().collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +1120,961 @@ mod tests {
         );
         // Distinct spellings of the source stay in distinct groups.
         assert_ne!(forms.canonical("SOLUCAO"), forms.canonical("SOLUCAO ORAL"));
+    }
+
+    // Fixtures of the registrations, the DCB and the Portaria 344.
+
+    const RCE_TEXT: &str = "Venda Sob Receita de Controle Especial";
+    const NRA_TEXT: &str = "Venda Sob Prescrição Médica Sujeita a Notificação de Receita \"A\"";
+    const RET_TEXT: &str = "Venda sob prescrição médica com retenção de receita";
+
+    fn list(code: &str, entries: &[&str]) -> Value {
+        serde_json::json!({
+            "code": code,
+            "is_active": true,
+            "entries": entries.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            "addenda": [{"text": "os sais das substâncias enumeradas acima"}],
+        })
+    }
+
+    fn classifier() -> PortariaClassifier {
+        PortariaClassifier::new(&[
+            list("C1", &["escitalopram", "buspirona"]),
+            list("A2", &["tramadol"]),
+            list("B1", &["fenobarbital"]),
+        ])
+    }
+
+    fn dcb_row(number: &str, name: &str, lists: &[&str]) -> Value {
+        serde_json::json!({"dcb_number": number, "name": name, "cas": "1-1-1",
+            "classification": "IFA", "portaria_344_lists": lists})
+    }
+
+    fn dcb() -> Vec<Value> {
+        vec![
+            dcb_row("3513", "oxalato de escitalopram", &["C1"]),
+            dcb_row("812", "cloridrato de buspirona", &["C1"]),
+            dcb_row("3980", "cloridrato de tramadol", &["A2"]),
+            dcb_row("2900", "paracetamol", &[]),
+            dcb_row("2050", "fenobarbital", &["B1"]),
+            dcb_row("100", "amoxicilina", &[]),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn medicine(
+        id: &str,
+        name: &str,
+        ingredients: &str,
+        forms: &[&str],
+        restrictions: &[&str],
+        lists: &[&str],
+        published: &[&str],
+        presentations: &[(&str, &str)],
+    ) -> Value {
+        let presentations = presentations
+            .iter()
+            .map(|(concentration, form)| {
+                serde_json::json!({
+                    "concentration": if concentration.is_empty() { Value::Null } else { (*concentration).into() },
+                    "physical_form": if form.is_empty() { Value::Null } else { (*form).into() },
+                    "registration_number": format!("{id}-{concentration}"),
+                    "description": format!("{concentration} {form}"),
+                    "maximum_price": 1.5,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "source_identifier": id,
+            "regulatory_identifier": id.trim_start_matches("process:"),
+            "name": name,
+            "manufacturer": "FABRICANTE",
+            "manufacturer_cnpj": "1",
+            "regulatory_status": "Ativo",
+            "regulatory_category": "Genérico",
+            "reference": "",
+            "tarja": ["Vermelha"],
+            "therapeutic_classes": [],
+            "regulatory_restrictions": restrictions,
+            "portaria_344_lists": lists,
+            "sncr_prescription_types": published,
+            "physical_forms": forms,
+            "active_ingredients": ingredients,
+            "presentations": presentations,
+            "indications": "dropped by the projection",
+        })
+    }
+
+    fn groups_of(rows: &[Value]) -> Vec<Value> {
+        build_with(rows).groups
+    }
+
+    fn build_with(rows: &[Value]) -> Built {
+        let rules = load_rules(repository_root()).unwrap();
+        let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+        build(&inputs, &dcb(), &classifier(), &rules).unwrap()
+    }
+
+    fn group<'a>(groups: &'a [Value], key: &str) -> &'a Value {
+        groups
+            .iter()
+            .find(|group| group["key"] == key)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no group {key}; have {:?}",
+                    groups.iter().map(|group| &group["key"]).collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn presentation<'a>(group: &'a Value, key: &str) -> &'a Value {
+        group["presentations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|presentation| presentation["concentration_key"] == key)
+            .unwrap_or_else(|| panic!("no presentation {key}"))
+    }
+
+    fn registration<'a>(group: &'a Value, id: &str) -> &'a Value {
+        group["registrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|registration| registration["source_identifier"] == id)
+            .unwrap_or_else(|| panic!("no registration {id}"))
+    }
+
+    fn vote_json(types: &[&str], count: u64, declared: u64, fallback: u64, matches: bool) -> Value {
+        serde_json::json!({"types": types, "count": count, "declared": declared,
+            "portaria_fallback": fallback, "matches_portaria": matches})
+    }
+
+    fn counts_json(registrations: u64, with: u64, without: u64, fallback: u64) -> Value {
+        serde_json::json!({"registrations": registrations, "with_type": with,
+            "without_type": without, "portaria_fallback": fallback})
+    }
+
+    fn escitalopram_rows() -> Vec<Value> {
+        let tablet = "COMPRIMIDO REVESTIDO";
+        let ingredient = "oxalato de escitalopram";
+        vec![
+            medicine(
+                "process:a",
+                "ESCITA A",
+                ingredient,
+                &[tablet],
+                &[RCE_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[
+                    ("10 MG", "Comprimido Revestido"),
+                    ("20 MG", "Comprimido Revestido"),
+                ],
+            ),
+            medicine(
+                "process:b",
+                "ESCITA B",
+                ingredient,
+                &[tablet],
+                &[RET_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[("10 MG", "Comprimido Revestido")],
+            ),
+            medicine(
+                "process:c",
+                "LEXAPRASS",
+                ingredient,
+                &[tablet],
+                &[NRA_TEXT],
+                &["C1"],
+                &["NRA"],
+                &[("20  MG", "Comprimido Revestido")],
+            ),
+            medicine(
+                "process:d",
+                "ESCITA SOL D",
+                ingredient,
+                &["SOLUCAO"],
+                &[NRA_TEXT],
+                &["C1"],
+                &["NRA"],
+                &[("20 MG/ML", "Solução")],
+            ),
+            medicine(
+                "process:e",
+                "ESCITA SOL E",
+                ingredient,
+                &["SOLUCAO"],
+                &[RET_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[("20 MG/ML", "Solução")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn escitalopram_forms_one_group_and_suggests_rce_by_the_portaria_tiebreak() {
+        let groups = groups_of(&escitalopram_rows());
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        assert_eq!(tablet["id"].as_str().unwrap().len(), 3 + 16);
+        assert_eq!(tablet["name"], "oxalato de escitalopram");
+        assert_eq!(tablet["form_label"], "Comprimido Revestido");
+        assert_eq!(tablet["dcb_complete"], true);
+        assert_eq!(tablet["substances"][0]["dcb_number"], "3513");
+        assert_eq!(tablet["substances"][0]["match"], "exact");
+        assert_eq!(tablet["portaria_344_lists"], serde_json::json!(["C1"]));
+        let rule = &tablet["portaria_rule"];
+        assert_eq!(rule["status"], "resolved");
+        assert_eq!(rule["types"], serde_json::json!(["RCE"]));
+        assert_eq!(rule["rules"], serde_json::json!(["C1"]));
+
+        let suggestion = &tablet["sncr_suggestion"];
+        assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
+        assert_eq!(suggestion["basis"], "registrations_portaria_tiebreak");
+        assert_eq!(
+            suggestion["votes"],
+            serde_json::json!([
+                vote_json(&["RCE"], 2, 1, 1, true),
+                vote_json(&["NRA"], 1, 1, 0, false)
+            ])
+        );
+        assert_eq!(suggestion["counts"], counts_json(3, 2, 1, 1));
+        assert_eq!(suggestion["portaria_check"]["result"], "agrees");
+        // Without a dose rule the presentations take the suggestion of the group.
+        for key in ["10MG", "20MG"] {
+            assert_eq!(
+                presentation(tablet, key)["sncr_suggestion"],
+                *suggestion,
+                "{key}"
+            );
+        }
+        assert_eq!(presentation(tablet, "20MG")["concentration"], "20 MG");
+
+        let a = registration(tablet, "process:a");
+        assert_eq!(a["declared_prescription_types"], serde_json::json!(["RCE"]));
+        assert_eq!(a["sncr_suggestion"]["basis"], "registration");
+        assert_eq!(a["sncr_suggestion"]["portaria_check"]["result"], "agrees");
+        // Only the restriction text is a declared type: the published type is audit data.
+        let b = registration(tablet, "process:b");
+        assert_eq!(b["declared_prescription_types"], serde_json::json!([]));
+        assert_eq!(b["sncr_prescription_types"], serde_json::json!(["RCE"]));
+        assert_eq!(b["sncr_suggestion"]["types"], serde_json::json!(["RCE"]));
+        assert_eq!(b["sncr_suggestion"]["basis"], "portaria_344_list");
+        assert!(b["sncr_suggestion"].get("portaria_check").is_none());
+        let c = registration(tablet, "process:c");
+        assert_eq!(c["sncr_suggestion"]["types"], serde_json::json!(["NRA"]));
+        let check = &c["sncr_suggestion"]["portaria_check"];
+        assert_eq!(check["result"], "differs");
+        assert_eq!(check["expected"], serde_json::json!(["RCE"]));
+        assert_eq!(check["rules"], serde_json::json!(["C1"]));
+
+        let divergences = &tablet["divergences"];
+        assert_eq!(divergences["has_divergence"], true);
+        assert_eq!(divergences["sncr_types"]["registrations_disagree"], true);
+        let differs = divergences["sncr_types"]["differs_from_portaria"]
+            .as_array()
+            .unwrap();
+        assert_eq!(differs.len(), 1);
+        assert_eq!(differs[0]["registration"], "process:c");
+        assert_eq!(differs[0]["indicated"], serde_json::json!(["NRA"]));
+        let indicated = divergences["sncr_types"]["indicated"].as_array().unwrap();
+        let by_types = indicated
+            .iter()
+            .map(|entry| (entry["types"].to_string(), entry["count"].as_u64().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            by_types,
+            [
+                ("[]".to_string(), 1),
+                ("[\"NRA\"]".to_string(), 1),
+                ("[\"RCE\"]".to_string(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn escitalopram_solution_is_a_separate_group() {
+        let groups = groups_of(&escitalopram_rows());
+        let solution = group(&groups, "dcb:3513|SOLUCAO");
+        let suggestion = &solution["sncr_suggestion"];
+        assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
+        assert_eq!(suggestion["basis"], "registrations_portaria_tiebreak");
+        assert_eq!(
+            suggestion["votes"],
+            serde_json::json!([
+                vote_json(&["NRA"], 1, 1, 0, false),
+                vote_json(&["RCE"], 1, 0, 1, true)
+            ])
+        );
+        assert_eq!(suggestion["counts"], counts_json(2, 1, 1, 1));
+        assert_eq!(suggestion["portaria_check"]["result"], "agrees");
+        assert_eq!(
+            presentation(solution, "20MG/ML")["sncr_suggestion"]["portaria_check"]["result"],
+            "agrees"
+        );
+        let d = registration(solution, "process:d");
+        assert_eq!(d["sncr_suggestion"]["types"], serde_json::json!(["NRA"]));
+        assert_eq!(d["sncr_suggestion"]["portaria_check"]["result"], "differs");
+        let e = registration(solution, "process:e");
+        assert_eq!(e["sncr_suggestion"]["types"], serde_json::json!(["RCE"]));
+        // A single declared type is not a disagreement between registrations.
+        assert_eq!(
+            solution["divergences"]["sncr_types"]["registrations_disagree"],
+            false
+        );
+        assert_eq!(solution["divergences"]["has_divergence"], true);
+    }
+
+    #[test]
+    fn group_ids_do_not_depend_on_the_order_of_the_registrations() {
+        let rows = escitalopram_rows();
+        let mut shuffled = rows.clone();
+        shuffled.reverse();
+        shuffled.swap(0, 2);
+        let first = groups_of(&rows);
+        let second = groups_of(&shuffled);
+        assert_eq!(first, second);
+        let ids = first
+            .iter()
+            .map(|group| group["id"].to_string())
+            .collect::<BTreeSet<_>>()
+            .len();
+        assert_eq!(ids, first.len());
+    }
+
+    #[test]
+    fn buspirone_joins_the_brand_with_declared_nra_to_the_generics() {
+        let ingredient = "cloridrato de buspirona";
+        let rows = [
+            medicine(
+                "process:ansitec",
+                "ANSITEC",
+                ingredient,
+                &["COMPRIMIDO SIMPLES"],
+                &[NRA_TEXT],
+                &["C1"],
+                &["NRA"],
+                &[("5 MG", "Comprimido"), ("10 MG", "Comprimido")],
+            ),
+            medicine(
+                "process:g1",
+                "BUSPIRONA G1",
+                ingredient,
+                &["COMPRIMIDO"],
+                &[RET_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[],
+            ),
+            medicine(
+                "process:g2",
+                "BUSPIRONA G2",
+                ingredient,
+                &["COMPRIMIDO"],
+                &[RET_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[],
+            ),
+        ];
+        let groups = groups_of(&rows);
+        assert_eq!(groups.len(), 1);
+        let tablet = group(&groups, "dcb:812|COMPRIMIDO");
+        assert_eq!(tablet["registrations"].as_array().unwrap().len(), 3);
+        let suggestion = &tablet["sncr_suggestion"];
+        assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
+        assert_eq!(suggestion["basis"], "registrations_portaria_tiebreak");
+        assert_eq!(
+            suggestion["votes"],
+            serde_json::json!([
+                vote_json(&["RCE"], 2, 0, 2, true),
+                vote_json(&["NRA"], 1, 1, 0, false)
+            ])
+        );
+        assert_eq!(suggestion["counts"], counts_json(3, 1, 2, 2));
+        assert_eq!(suggestion["portaria_check"]["result"], "agrees");
+        for key in ["5MG", "10MG"] {
+            let presentation = presentation(tablet, key);
+            assert_eq!(presentation["sncr_suggestion"], *suggestion, "{key}");
+            assert_eq!(
+                presentation["registrations"],
+                serde_json::json!(["process:ansitec"])
+            );
+        }
+        let ansitec = registration(tablet, "process:ansitec");
+        assert_eq!(ansitec["name"], "ANSITEC");
+        assert_eq!(
+            ansitec["sncr_suggestion"]["types"],
+            serde_json::json!(["NRA"])
+        );
+        assert_eq!(ansitec["sncr_suggestion"]["basis"], "registration");
+        assert_eq!(
+            ansitec["sncr_suggestion"]["portaria_check"]["result"],
+            "differs"
+        );
+        assert_eq!(
+            ansitec["sncr_suggestion"]["portaria_check"]["expected"],
+            serde_json::json!(["RCE"])
+        );
+        let generic = registration(tablet, "process:g1");
+        assert_eq!(
+            generic["declared_prescription_types"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            generic["sncr_suggestion"]["types"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(generic["sncr_suggestion"]["basis"], "portaria_344_list");
+        assert!(generic["sncr_suggestion"].get("portaria_check").is_none());
+        let divergences = &tablet["divergences"];
+        assert_eq!(divergences["sncr_types"]["registrations_disagree"], false);
+        assert_eq!(divergences["has_divergence"], true);
+        assert_eq!(
+            divergences["sncr_types"]["differs_from_portaria"][0]["registration"],
+            "process:ansitec"
+        );
+    }
+
+    fn tramadol_rows() -> Vec<Value> {
+        let tramadol = "cloridrato de tramadol";
+        let capsule = "CAPSULA GELATINOSA DURA";
+        let coated = "COMPRIMIDO REVESTIDO";
+        vec![
+            medicine(
+                "process:t1",
+                "T1",
+                tramadol,
+                &[capsule],
+                &[RET_TEXT],
+                &["A2"],
+                &[],
+                &[("50 MG", "Cápsula Dura")],
+            ),
+            medicine(
+                "process:t2",
+                "T2",
+                tramadol,
+                &[capsule],
+                &[NRA_TEXT],
+                &["A2"],
+                &["NRA"],
+                &[("50 MG", "Cápsula Dura")],
+            ),
+            medicine(
+                "process:t3",
+                "T3",
+                tramadol,
+                &[capsule],
+                &[RCE_TEXT],
+                &["A2"],
+                &["RCE"],
+                &[("50 MG", "Cápsula Dura")],
+            ),
+            medicine(
+                "process:t4",
+                "T4",
+                tramadol,
+                &[capsule],
+                &[NRA_TEXT],
+                &["A2"],
+                &["NRA"],
+                &[],
+            ),
+            medicine(
+                "process:t5",
+                "T5",
+                tramadol,
+                &[coated],
+                &[RET_TEXT],
+                &["A2"],
+                &[],
+                &[
+                    ("150 MG", "Comprimido Revestido"),
+                    ("200 MG", "Comprimido Revestido"),
+                ],
+            ),
+            medicine(
+                "process:t6",
+                "T6",
+                tramadol,
+                &["SOLUCAO ORAL"],
+                &[NRA_TEXT],
+                &["A2"],
+                &["NRA"],
+                &[("100 MG/ML", "Solução Oral")],
+            ),
+            medicine(
+                "process:t7",
+                "T7",
+                "cloridrato de tramadol, paracetamol",
+                &[coated],
+                &[RET_TEXT],
+                &["A2"],
+                &[],
+                &[("37,5 MG + 325 MG", "Comprimido Revestido")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn tramadol_capsule_is_decided_by_presentation_not_collapsed() {
+        let groups = groups_of(&tramadol_rows());
+        let capsule = group(&groups, "dcb:3980|CAPSULA DURA");
+        assert_eq!(capsule["portaria_rule"]["status"], "by_presentation");
+        assert_eq!(
+            capsule["portaria_rule"]["candidate_types"],
+            serde_json::json!(["NRA", "RCE"])
+        );
+        let suggestion = &capsule["sncr_suggestion"];
+        assert_eq!(suggestion["status"], "by_presentation");
+        assert_eq!(suggestion["candidate_types"], serde_json::json!(["RCE"]));
+        assert_eq!(
+            suggestion["votes"],
+            serde_json::json!([
+                vote_json(&["NRA"], 2, 2, 0, true),
+                vote_json(&["RCE"], 1, 1, 0, true)
+            ])
+        );
+        assert_eq!(suggestion["counts"], counts_json(4, 3, 1, 0));
+        let fifty = presentation(capsule, "50MG");
+        assert_eq!(fifty["portaria_rule"]["types"], serde_json::json!(["RCE"]));
+        let fifty = &fifty["sncr_suggestion"];
+        assert_eq!(fifty["types"], serde_json::json!(["RCE"]));
+        assert_eq!(fifty["basis"], "registrations_portaria_tiebreak");
+        assert_eq!(
+            fifty["votes"],
+            serde_json::json!([
+                vote_json(&["RCE"], 2, 1, 1, true),
+                vote_json(&["NRA"], 1, 1, 0, false)
+            ])
+        );
+        assert_eq!(fifty["counts"], counts_json(3, 2, 1, 1));
+        assert_eq!(
+            registration(capsule, "process:t2")["sncr_suggestion"]["portaria_check"]["result"],
+            "differs"
+        );
+        assert_eq!(
+            registration(capsule, "process:t2")["sncr_suggestion"]["portaria_check"]["expected"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(
+            registration(capsule, "process:t3")["sncr_suggestion"]["portaria_check"]["result"],
+            "agrees"
+        );
+        // No presentation: compared with the indeterminate rule of the group.
+        assert_eq!(
+            registration(capsule, "process:t4")["sncr_suggestion"]["portaria_check"]["result"],
+            "compatible"
+        );
+        // "Retenção de receita" in an A2 group is no declared type: the brand follows the presentation.
+        let t1 = registration(capsule, "process:t1");
+        assert_eq!(t1["declared_prescription_types"], serde_json::json!([]));
+        assert_eq!(t1["sncr_suggestion"]["status"], "by_presentation");
+        assert!(t1["sncr_suggestion"].get("portaria_check").is_none());
+        assert_eq!(
+            capsule["divergences"]["sncr_types"]["registrations_disagree"],
+            true
+        );
+    }
+
+    #[test]
+    fn tramadol_dose_and_solution_and_association() {
+        let groups = groups_of(&tramadol_rows());
+        let coated = group(&groups, "dcb:3980|COMPRIMIDO REVESTIDO");
+        for key in ["150MG", "200MG"] {
+            let suggestion = &presentation(coated, key)["sncr_suggestion"];
+            assert_eq!(suggestion["types"], serde_json::json!(["NRA"]), "{key}");
+            assert_eq!(suggestion["basis"], "portaria_344_dose", "{key}");
+            assert_eq!(
+                suggestion["votes"],
+                serde_json::json!([vote_json(&["NRA"], 1, 0, 1, true)])
+            );
+        }
+        assert_eq!(
+            coated["divergences"]["sncr_types"]["registrations_disagree"],
+            false
+        );
+
+        let solution = group(&groups, "dcb:3980|SOLUCAO ORAL");
+        let suggestion = &presentation(solution, "100MG/ML")["sncr_suggestion"];
+        assert_eq!(suggestion["types"], serde_json::json!(["NRA"]));
+        assert_eq!(suggestion["basis"], "registrations_unanimous");
+        assert_eq!(suggestion["portaria_check"]["result"], "compatible");
+        let t6 = registration(solution, "process:t6");
+        assert_eq!(
+            t6["sncr_suggestion"]["portaria_check"]["result"],
+            "compatible"
+        );
+        assert!(
+            solution["divergences"]["sncr_types"]["differs_from_portaria"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let association = group(&groups, "dcb:2900+dcb:3980|COMPRIMIDO REVESTIDO");
+        assert_eq!(association["portaria_rule"]["status"], "by_presentation");
+        let item = &presentation(association, "37,5MG+325MG")["sncr_suggestion"];
+        assert_eq!(item["status"], "indeterminate");
+        assert_eq!(item["candidate_types"], serde_json::json!(["NRA", "RCE"]));
+        assert_eq!(item["basis"], "portaria_344_dose");
+        assert_eq!(item["votes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn registrations_without_a_type_abstain_under_an_indeterminate_rule() {
+        let mut rows = tramadol_rows();
+        rows.push(medicine(
+            "process:t8",
+            "T8",
+            "cloridrato de tramadol",
+            &["SOLUCAO ORAL"],
+            &[RET_TEXT],
+            &["A2"],
+            &[],
+            &[("100 MG/ML", "Solução Oral")],
+        ));
+        let groups = groups_of(&rows);
+        let solution = group(&groups, "dcb:3980|SOLUCAO ORAL");
+        let suggestion = &presentation(solution, "100MG/ML")["sncr_suggestion"];
+        assert_eq!(suggestion["types"], serde_json::json!(["NRA"]));
+        assert_eq!(suggestion["basis"], "registrations_unanimous");
+        assert_eq!(suggestion["counts"], counts_json(2, 1, 1, 0));
+    }
+
+    #[test]
+    fn a_presentation_without_a_dose_rule_inherits_the_suggestion_of_the_group() {
+        let ingredient = "cloridrato de buspirona";
+        let rows = [
+            medicine(
+                "process:r",
+                "R",
+                ingredient,
+                &["COMPRIMIDO"],
+                &[RCE_TEXT],
+                &["C1"],
+                &["RCE"],
+                &[],
+            ),
+            medicine(
+                "process:n",
+                "N",
+                ingredient,
+                &["COMPRIMIDO"],
+                &[NRA_TEXT],
+                &["C1"],
+                &["NRA"],
+                &[("5 MG", "Comprimido")],
+            ),
+        ];
+        let groups = groups_of(&rows);
+        let tablet = group(&groups, "dcb:812|COMPRIMIDO");
+        // The only registration that offers 5 MG declares NRA, but the type belongs to the medicine.
+        assert_eq!(
+            presentation(tablet, "5MG")["sncr_suggestion"]["types"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(
+            presentation(tablet, "5MG")["registrations"],
+            serde_json::json!(["process:n"])
+        );
+    }
+
+    #[test]
+    fn declared_type_comes_from_the_restriction_text_only() {
+        let rows = [
+            // Retention without a list is the RET type, and RET votes as a declared type.
+            medicine(
+                "process:r1",
+                "R1",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[RET_TEXT],
+                &[],
+                &["RET"],
+                &[("500 MG", "Comprimido")],
+            ),
+            medicine(
+                "process:r2",
+                "R2",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[RET_TEXT],
+                &[],
+                &["RET"],
+                &[],
+            ),
+            // The text prevails even where `medicines` ignores it (B1 special).
+            medicine(
+                "process:f1",
+                "F1",
+                "fenobarbital",
+                &["COMPRIMIDO"],
+                &["Notificação de Receita \"B\""],
+                &["B1"],
+                &["RCE"],
+                &[],
+            ),
+            // A type published only because of the list is not a declared type.
+            medicine(
+                "process:f2",
+                "F2",
+                "fenobarbital",
+                &["COMPRIMIDO"],
+                &["Venda sob prescrição médica"],
+                &["B1"],
+                &["RCE"],
+                &[],
+            ),
+        ];
+        let groups = groups_of(&rows);
+        let amoxicillin = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(amoxicillin["portaria_rule"]["status"], "none");
+        assert_eq!(amoxicillin["portaria_rule"]["basis"], "no_rule");
+        let r1 = registration(amoxicillin, "process:r1");
+        assert_eq!(
+            r1["declared_prescription_types"],
+            serde_json::json!(["RET"])
+        );
+        assert_eq!(
+            r1["sncr_suggestion"]["portaria_check"]["result"],
+            "not_applicable"
+        );
+        assert_eq!(
+            amoxicillin["sncr_suggestion"]["types"],
+            serde_json::json!(["RET"])
+        );
+        assert_eq!(
+            amoxicillin["sncr_suggestion"]["basis"],
+            "registrations_unanimous"
+        );
+        assert_eq!(amoxicillin["divergences"]["has_divergence"], false);
+
+        let phenobarbital = group(&groups, "dcb:2050|COMPRIMIDO");
+        let f1 = registration(phenobarbital, "process:f1");
+        assert_eq!(
+            f1["declared_prescription_types"],
+            serde_json::json!(["NRB"])
+        );
+        assert_eq!(f1["sncr_suggestion"]["portaria_check"]["result"], "differs");
+        assert_eq!(
+            f1["sncr_suggestion"]["portaria_check"]["expected"],
+            serde_json::json!(["RCE"])
+        );
+        let f2 = registration(phenobarbital, "process:f2");
+        assert_eq!(f2["declared_prescription_types"], serde_json::json!([]));
+        assert_eq!(f2["sncr_prescription_types"], serde_json::json!(["RCE"]));
+        // The reserve gives the registration without a type the rule of the Portaria.
+        assert_eq!(f2["sncr_suggestion"]["types"], serde_json::json!(["RCE"]));
+    }
+
+    #[test]
+    fn only_restriction_texts_of_type_p_mention_a_prescription() {
+        let table: Vec<Value> = serde_json::from_slice(
+            &fs::read(repository_root().join("references/anvisa/restricao.json")).unwrap(),
+        )
+        .unwrap();
+        let mut checked = 0;
+        for entry in table {
+            let text = entry["descricao"].as_str().unwrap_or_default().to_string();
+            let read = restriction_text_types(&BTreeSet::from([text.clone()]));
+            if !read.explicit.is_empty() || read.retention {
+                assert_eq!(entry["tipoClassificacao"], "P", "{text}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "the guard read {checked} prescription texts");
+    }
+
+    #[test]
+    fn registrations_with_several_forms_go_to_the_group_of_each_presentation() {
+        let ingredient = "oxalato de escitalopram";
+        let rows = [medicine(
+            "process:m",
+            "MULTI",
+            ingredient,
+            &["COMPRIMIDO REVESTIDO", "SOLUCAO"],
+            &[],
+            &["C1"],
+            &[],
+            &[
+                ("10 MG", "Comprimido Revestido"),
+                ("20 MG/ML", "Solução"),
+                ("", ""),
+            ],
+        )];
+        let built = build_with(&rows);
+        let tablet = group(&built.groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        let solution = group(&built.groups, "dcb:3513|SOLUCAO");
+        assert_eq!(tablet["presentations"].as_array().unwrap().len(), 1);
+        assert_eq!(solution["presentations"].as_array().unwrap().len(), 1);
+        // The presentation without a form cannot choose between the two forms.
+        assert_eq!(built.summary.unassigned_presentations, 1);
+        assert_eq!(
+            registration(tablet, "process:m")["unassigned_presentations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn presentation_forms_follow_the_form_declared_by_the_registration() {
+        let rules = load_rules(repository_root()).unwrap();
+        let declared = BTreeSet::from(["CAPSULA DURA".to_string()]);
+        let forms = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| (!text.is_empty()).then(|| rules.forms().canonical(text)))
+                .collect::<Vec<_>>()
+        };
+        // "Cápsula" is a prefix of the only declared form.
+        let (assigned, unassigned) =
+            assign_presentations(&forms(&["Cápsula", "Cápsula Dura", ""]), &declared);
+        assert_eq!(assigned["CAPSULA DURA"], [0, 1, 2]);
+        assert!(unassigned.is_empty());
+        // Two compatible forms are ambiguous: the presentation keeps its own form.
+        let two = BTreeSet::from(["CAPSULA DURA".to_string(), "CAPSULA MOLE".to_string()]);
+        let (assigned, _) = assign_presentations(&forms(&["Cápsula"]), &two);
+        assert_eq!(assigned["CAPSULA"], [0]);
+        let (assigned, unassigned) = assign_presentations(&forms(&[""]), &two);
+        assert!(assigned.is_empty());
+        assert_eq!(unassigned, [0]);
+        // Without a declared form, the single form of the presentations is used.
+        let (assigned, _) = assign_presentations(&forms(&["Comprimido", ""]), &BTreeSet::new());
+        assert_eq!(assigned["COMPRIMIDO"], [0, 1]);
+    }
+
+    #[test]
+    fn a_registration_without_forms_goes_to_the_unknown_form() {
+        let rows = [medicine(
+            "process:u",
+            "U",
+            "amoxicilina",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )];
+        let groups = groups_of(&rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            group(&groups, "dcb:100|NAO INFORMADA")["form_label"],
+            "Nao Informada"
+        );
+    }
+
+    #[test]
+    fn substances_without_a_dcb_match_are_keyed_by_name() {
+        let rows = [medicine(
+            "process:x",
+            "X",
+            "substancia rara",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        )];
+        let groups = groups_of(&rows);
+        let unmatched = group(&groups, "nome:SUBSTANCIA RARA|COMPRIMIDO");
+        assert_eq!(unmatched["dcb_complete"], false);
+        assert_eq!(unmatched["substances"][0]["dcb_number"], Value::Null);
+        assert_eq!(unmatched["substances"][0]["match"], "unmatched");
+        assert_eq!(unmatched["substances"][0]["name"], "substancia rara");
+        assert_eq!(unmatched["portaria_rule"]["status"], "none");
+    }
+
+    #[test]
+    fn inactive_registrations_and_registrations_without_ingredient_are_left_out() {
+        let mut inactive = medicine(
+            "process:i",
+            "I",
+            "amoxicilina",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        inactive["regulatory_status"] = "Inativo".into();
+        let no_ingredient = medicine("process:n", "N", " - ", &["COMPRIMIDO"], &[], &[], &[], &[]);
+        assert!(project(&inactive).is_none());
+        assert!(project(&no_ingredient).is_none());
+        let kept = project(&medicine(
+            "process:k",
+            "K",
+            "amoxicilina",
+            &["COMPRIMIDO"],
+            &[RET_TEXT],
+            &[],
+            &[],
+            &[],
+        ))
+        .unwrap();
+        assert!(kept.get("indications").is_none());
+        assert_eq!(kept["prescription_retention"], true);
+        assert_eq!(kept["explicit_prescription_types"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn concentrations_are_keyed_without_spaces_and_sorted_naturally() {
+        assert_eq!(concentration_key(Some("20  MG")), "20MG");
+        assert_eq!(concentration_key(Some("50 MG/ ML")), "50MG/ML");
+        assert_eq!(concentration_key(Some("100mg")), "100MG");
+        assert_eq!(concentration_key(None), NO_CONCENTRATION);
+        assert_eq!(concentration_key(Some(" ")), NO_CONCENTRATION);
+        let mut keys = ["100MG", NO_CONCENTRATION, "5MG", "20MG", "5,5MG"]
+            .map(String::from)
+            .to_vec();
+        keys.sort_by(|a, b| compare_concentrations(a, b));
+        assert_eq!(keys, ["5MG", "5,5MG", "20MG", "100MG", NO_CONCENTRATION]);
+    }
+
+    #[test]
+    fn dose_reads_plain_strengths_only() {
+        assert_eq!(dose_mg("100MG"), Some(100.0));
+        assert_eq!(dose_mg("0,5G"), Some(500.0));
+        assert_eq!(dose_mg("1.000MG"), Some(1000.0));
+        assert_eq!(dose_mg("250MCG"), Some(0.25));
+        assert_eq!(dose_mg("50MG/ML"), None);
+        assert_eq!(dose_mg("37,5MG+325MG"), None);
+        assert_eq!(dose_mg("2%"), None);
+        assert_eq!(dose_mg(NO_CONCENTRATION), None);
+    }
+
+    #[test]
+    fn group_id_is_a_stable_hash_of_the_key() {
+        assert_eq!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|COMPRIMIDO"));
+        assert_ne!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|CAPSULA"));
+        // SHA-256 of the key, first 16 hexadecimal digits.
+        assert_eq!(group_id("a"), "cm-ca978112ca1bbdca");
+    }
+
+    #[test]
+    fn registrations_with_listed_lists_that_differ_from_the_group_are_reported() {
+        let rows = [medicine(
+            "process:l",
+            "L",
+            "oxalato de escitalopram",
+            &["COMPRIMIDO"],
+            &[],
+            &["A1", "C1"],
+            &[],
+            &[],
+        )];
+        let groups = groups_of(&rows);
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO");
+        let divergent = &tablet["divergences"]["portaria_344_lists"]["divergent"];
+        assert_eq!(divergent[0]["registration"], "process:l");
+        assert_eq!(divergent[0]["indicated"], serde_json::json!(["A1", "C1"]));
+        assert_eq!(divergent[0]["expected"], serde_json::json!(["C1"]));
+        assert_eq!(tablet["divergences"]["has_divergence"], true);
     }
 }
