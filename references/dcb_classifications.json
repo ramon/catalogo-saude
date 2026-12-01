@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "sources": [
+    {
+      "id": "wikipedia-dcb",
+      "kind": "secondary",
+      "title": "Denominação Comum Brasileira — Wikipédia",
+      "url": "https://pt.wikipedia.org/wiki/Denomina%C3%A7%C3%A3o_Comum_Brasileira",
+      "accessed_at": "2026-11-30",
+      "cites": "Anvisa — Guia nº 76, versão 1, de 10 de janeiro de 2025"
+    }
+  ],
+  "classifications": [
+    {"code": "BIO", "description": "produtos biológicos", "source": "wikipedia-dcb"},
+    {"code": "EXA", "description": "excipientes e adjuvantes", "source": "wikipedia-dcb"},
+    {"code": "HOM", "description": "homeopáticos", "source": "wikipedia-dcb"},
+    {"code": "IFA", "description": "insumos farmacêuticos ativos", "source": "wikipedia-dcb"},
+    {"code": "PM", "description": "espécies vegetais", "source": "wikipedia-dcb"},
+    {"code": "RAD", "description": "radiofármacos", "source": "wikipedia-dcb"},
+    {"code": "INF", "description": "insumos não classificados no processo de estabelecimento da DCB", "source": "wikipedia-dcb"}
+  ]
+}
