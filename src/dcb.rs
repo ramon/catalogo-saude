@@ -601,9 +601,9 @@ mod tests {
             ],
         )]);
         let (rows, _) = normalize(&bytes).unwrap();
-        for index in 0..3 {
-            assert_eq!(rows[index]["classification_description"], Value::Null);
-            assert_eq!(rows[index]["classification_source"], Value::Null);
+        for row in &rows[..3] {
+            assert_eq!(row["classification_description"], Value::Null);
+            assert_eq!(row["classification_source"], Value::Null);
         }
         assert_eq!(rows[0]["classification"], "Outro");
         assert_eq!(rows[2]["classification"], "");

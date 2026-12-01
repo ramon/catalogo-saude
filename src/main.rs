@@ -138,11 +138,11 @@ enum StageData<T> {
 /// `Ready` data is reused without loading. A failed producer makes the consumer
 /// fail without a new attempt. When the producer did not run, `load` runs once
 /// and its result is kept for the next consumer.
-fn require_or_load<'a, T>(
-    state: &'a mut StageData<T>,
+fn require_or_load<T>(
+    state: &mut StageData<T>,
     producer: Catalog,
     load: impl FnOnce() -> Result<T, Box<dyn Error>>,
-) -> Result<&'a T, Box<dyn Error>> {
+) -> Result<&T, Box<dyn Error>> {
     if matches!(state, StageData::NotRun) {
         match load() {
             Ok(data) => *state = StageData::Ready(data),
