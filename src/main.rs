@@ -1,5 +1,6 @@
 mod anvisa;
 mod biomarkers;
+mod clinical;
 mod cosmetics;
 mod dcb;
 mod downloads;
@@ -8,6 +9,7 @@ mod output;
 mod portaria;
 mod prescription;
 mod sigtap;
+mod substance_match;
 
 use anvisa::{normalize_cannabis, normalize_medicines, normalize_portaria};
 use chrono::Utc;
