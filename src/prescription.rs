@@ -1,6 +1,6 @@
 use crate::portaria::normalize_text;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn has_substance(ingredients: &BTreeSet<String>, substance: &str) -> bool {
     ingredients.iter().any(|ingredient| {
@@ -192,6 +192,534 @@ pub(crate) fn classify_prescriptions(
     result
 }
 
+/// Sorted set of SNCR prescription types, e.g. `{"NRA"}` or `{"NRB", "RCE"}`.
+pub(crate) type Types = BTreeSet<String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Resolved,
+    Indeterminate,
+    /// The type depends on the presentation (dose-dependent addendum).
+    ByPresentation,
+    /// No Portaria 344 list applies.
+    None,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Indeterminate => "indeterminate",
+            Self::ByPresentation => "by_presentation",
+            Self::None => "none",
+        }
+    }
+}
+
+/// One option of the vote: a whole set of types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Vote {
+    pub(crate) types: Types,
+    /// `declared + portaria_fallback`.
+    pub(crate) count: usize,
+    /// Registrations that declare exactly this set of types.
+    pub(crate) declared: usize,
+    /// Registrations without a declared type that vote with the Portaria rule.
+    pub(crate) portaria_fallback: usize,
+    pub(crate) matches_portaria: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) registrations: usize,
+    pub(crate) with_type: usize,
+    pub(crate) without_type: usize,
+    pub(crate) portaria_fallback: usize,
+}
+
+/// Warning that compares a suggestion with the Portaria rule of its scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Check {
+    /// `agrees`, `differs`, `compatible`, `not_applicable` or `not_comparable`.
+    pub(crate) result: &'static str,
+    pub(crate) expected: Types,
+    pub(crate) candidate_types: Types,
+    pub(crate) rules: Vec<String>,
+}
+
+/// Suggested prescription type of a scope (group, presentation or registration).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Suggestion {
+    pub(crate) status: Status,
+    pub(crate) types: Types,
+    pub(crate) candidate_types: Types,
+    pub(crate) basis: &'static str,
+    pub(crate) rules: Vec<String>,
+    pub(crate) votes: Option<Vec<Vote>>,
+    pub(crate) counts: Option<Counts>,
+    pub(crate) portaria_check: Option<Check>,
+}
+
+fn types_json(types: &Types) -> Value {
+    Value::from(types.iter().cloned().collect::<Vec<_>>())
+}
+
+impl Suggestion {
+    pub(crate) fn new(
+        status: Status,
+        types: Types,
+        candidate_types: Types,
+        basis: &'static str,
+        rules: Vec<String>,
+    ) -> Self {
+        Self {
+            status,
+            types,
+            candidate_types,
+            basis,
+            rules,
+            votes: None,
+            counts: None,
+            portaria_check: None,
+        }
+    }
+
+    fn resolved(types: Types, basis: &'static str, rules: Vec<String>) -> Self {
+        Self::new(Status::Resolved, types.clone(), types, basis, rules)
+    }
+
+    fn indeterminate(candidates: Types, basis: &'static str, rules: Vec<String>) -> Self {
+        Self::new(
+            Status::Indeterminate,
+            Types::new(),
+            candidates,
+            basis,
+            rules,
+        )
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut json = serde_json::json!({
+            "status": self.status.as_str(),
+            "types": types_json(&self.types),
+            "candidate_types": types_json(&self.candidate_types),
+            "basis": self.basis,
+            "rules": self.rules,
+        });
+        if let Some(votes) = &self.votes {
+            json["votes"] = votes
+                .iter()
+                .map(|vote| {
+                    serde_json::json!({
+                        "types": types_json(&vote.types),
+                        "count": vote.count,
+                        "declared": vote.declared,
+                        "portaria_fallback": vote.portaria_fallback,
+                        "matches_portaria": vote.matches_portaria,
+                    })
+                })
+                .collect();
+        }
+        if let Some(counts) = &self.counts {
+            json["counts"] = serde_json::json!({
+                "registrations": counts.registrations,
+                "with_type": counts.with_type,
+                "without_type": counts.without_type,
+                "portaria_fallback": counts.portaria_fallback,
+            });
+        }
+        if let Some(check) = &self.portaria_check {
+            json["portaria_check"] = serde_json::json!({
+                "result": check.result,
+                "expected": types_json(&check.expected),
+                "candidate_types": types_json(&check.candidate_types),
+                "rules": check.rules,
+            });
+        }
+        json
+    }
+}
+
+/// What the dose-dependent addenda need to know about a presentation.
+pub(crate) struct DoseEvidence<'a> {
+    /// Number of substances of the group (an association is never resolved).
+    pub(crate) substances: usize,
+    /// Canonical dosage form of the group.
+    pub(crate) form: &'a str,
+    /// Dose per unit in mg, when the concentration is a plain dose.
+    pub(crate) dose_mg: Option<f64>,
+}
+
+enum DoseKind {
+    /// RCE up to `limit_mg` per unit of a unit form, NRA above.
+    Unit { limit_mg: f64 },
+    /// The addendum needs an association or a concentration that is not modeled.
+    Never,
+    /// A1 addendum 5: controlled-release tablets up to 40 mg are RCE.
+    ControlledRelease,
+    /// A1 addendum 8: the transdermal patch matrix cannot be proven.
+    Patch,
+}
+
+struct DoseRow {
+    list: &'static str,
+    substances: &'static [&'static str],
+    addendum: &'static str,
+    kind: DoseKind,
+}
+
+/// Addenda of the Portaria 344 whose type depends on dose or formulation, as
+/// read in `docs/research/sncr-prescription-types.md` ("A2 e concentrações").
+const DOSE_ROWS: &[DoseRow] = &[
+    DoseRow {
+        list: "A2",
+        substances: &["TRAMADOL"],
+        addendum: "A2 adendo 3",
+        kind: DoseKind::Unit { limit_mg: 100.0 },
+    },
+    DoseRow {
+        list: "A2",
+        substances: &[
+            "ACETILDIIDROCODEINA",
+            "CODEINA",
+            "DIIDROCODEINA",
+            "ETILMORFINA",
+            "FOLCODINA",
+            "NICODICODINA",
+            "NORCODEINA",
+        ],
+        addendum: "A2 adendo 2",
+        kind: DoseKind::Unit { limit_mg: 100.0 },
+    },
+    DoseRow {
+        list: "A2",
+        substances: &["DEXTROPROPOXIFENO"],
+        addendum: "A2 adendo 4",
+        kind: DoseKind::Unit { limit_mg: 100.0 },
+    },
+    DoseRow {
+        list: "A2",
+        substances: &["NALBUFINA"],
+        addendum: "A2 adendo 5",
+        kind: DoseKind::Unit { limit_mg: 10.0 },
+    },
+    DoseRow {
+        list: "A2",
+        substances: &["PROPIRAM"],
+        addendum: "A2 adendo 6",
+        kind: DoseKind::Never,
+    },
+    DoseRow {
+        list: "A1",
+        substances: &["DIFENOXILATO"],
+        addendum: "A1 adendo 2",
+        kind: DoseKind::Never,
+    },
+    DoseRow {
+        list: "A1",
+        substances: &["OPIO"],
+        addendum: "A1 adendo 3",
+        kind: DoseKind::Never,
+    },
+    DoseRow {
+        list: "A1",
+        substances: &["OXICODONA"],
+        addendum: "A1 adendo 5",
+        kind: DoseKind::ControlledRelease,
+    },
+    DoseRow {
+        list: "A1",
+        substances: &["BUPRENORFINA"],
+        addendum: "A1 adendo 8",
+        kind: DoseKind::Patch,
+    },
+];
+
+const UNIT_FORMS: [&str; 7] = [
+    "COMPRIMIDO",
+    "CAPSULA",
+    "DRAGEA",
+    "SUPOSITORIO",
+    "OVULO",
+    "PASTILHA",
+    "GOMA",
+];
+
+fn types_of(codes: &[&str]) -> Types {
+    codes.iter().map(|code| code.to_string()).collect()
+}
+
+/// Outcome of one list or addendum: resolved types or pending candidates.
+enum Component {
+    Resolved(Types),
+    Pending(Types),
+}
+
+fn dose_component(row: &DoseRow, dose: &DoseEvidence) -> Component {
+    let candidates = types_of(&["NRA", "RCE"]);
+    let tokens = dose.form.split_whitespace().collect::<Vec<_>>();
+    let unit_form = tokens
+        .first()
+        .is_some_and(|token| UNIT_FORMS.contains(token));
+    if dose.substances != 1 {
+        return Component::Pending(candidates);
+    }
+    match &row.kind {
+        DoseKind::Never => Component::Pending(candidates),
+        DoseKind::Unit { limit_mg } => match dose.dose_mg {
+            Some(mg) if unit_form => {
+                Component::Resolved(types_of(&[if mg <= *limit_mg { "RCE" } else { "NRA" }]))
+            }
+            _ => Component::Pending(candidates),
+        },
+        DoseKind::ControlledRelease => {
+            if tokens.contains(&"LIBERACAO") && tokens.contains(&"CONTROLADA") {
+                match dose.dose_mg {
+                    Some(mg) => {
+                        Component::Resolved(types_of(&[if mg <= 40.0 { "RCE" } else { "NRA" }]))
+                    }
+                    None => Component::Pending(candidates),
+                }
+            } else if unit_form && !tokens.contains(&"LIBERACAO") {
+                Component::Resolved(types_of(&["NRA"]))
+            } else {
+                // "Liberação prolongada" is not the "liberação controlada" of the addendum.
+                Component::Pending(candidates)
+            }
+        }
+        DoseKind::Patch => {
+            if tokens.contains(&"ADESIVO") {
+                Component::Pending(candidates)
+            } else {
+                Component::Resolved(types_of(&["NRA"]))
+            }
+        }
+    }
+}
+
+/// The type the Portaria 344 gives to the group, by list and, when an addendum
+/// depends on it, by dose and form. It never reads the restriction text.
+pub(crate) fn portaria_rule(
+    lists: &BTreeSet<String>,
+    ingredients: &BTreeSet<String>,
+    forms: &BTreeSet<String>,
+    dose: &DoseEvidence,
+) -> Suggestion {
+    if lists.is_empty() {
+        return Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            "no_rule",
+            Vec::new(),
+        );
+    }
+    let (topical, systemic) = routes(forms, &[]);
+    let mut components = Vec::new();
+    let mut rules = lists.iter().cloned().collect::<BTreeSet<_>>();
+    let mut by_dose = false;
+    for list in lists {
+        let rows = DOSE_ROWS
+            .iter()
+            .filter(|row| {
+                row.list == list
+                    && row
+                        .substances
+                        .iter()
+                        .any(|name| has_substance(ingredients, name))
+            })
+            .collect::<Vec<_>>();
+        if !rows.is_empty() {
+            by_dose = true;
+            for row in rows {
+                rules.insert(row.addendum.to_string());
+                components.push(dose_component(row, dose));
+            }
+            continue;
+        }
+        components.push(match list.as_str() {
+            "C3" => Component::Resolved(if has_substance(ingredients, "TALIDOMIDA") {
+                types_of(&["NRT"])
+            } else {
+                Types::new()
+            }),
+            "C2" if topical => Component::Resolved(Types::new()),
+            "C2" if systemic => Component::Resolved(types_of(&["NRR"])),
+            "C2" => Component::Pending(types_of(&["NRR"])),
+            "C5" if topical => Component::Resolved(Types::new()),
+            "C5" if systemic => Component::Resolved(types_of(&["RCE"])),
+            "C5" => Component::Pending(types_of(&["RCE"])),
+            "A1" | "A2" | "A3" => Component::Resolved(types_of(&["NRA"])),
+            "B1" => Component::Resolved(types_of(&[
+                if [
+                    "FENOBARBITAL",
+                    "METILFENOBARBITAL",
+                    "BARBITAL",
+                    "BARBEXACLONA",
+                    "PERAMPANEL",
+                ]
+                .iter()
+                .any(|name| has_substance(ingredients, name))
+                {
+                    "RCE"
+                } else {
+                    "NRB"
+                },
+            ])),
+            "B2" => Component::Resolved(types_of(&["NRB2"])),
+            "C1" => Component::Resolved(types_of(&["RCE"])),
+            // C4, D, E, F and precursors do not imply an SNCR recipe.
+            _ => Component::Resolved(Types::new()),
+        });
+    }
+    let basis = if by_dose {
+        "portaria_344_dose"
+    } else {
+        "portaria_344_list"
+    };
+    let rules = rules.into_iter().collect::<Vec<_>>();
+    let mut resolved = Types::new();
+    let mut pending = Types::new();
+    for component in components {
+        match component {
+            Component::Resolved(types) => resolved.extend(types),
+            Component::Pending(candidates) => pending.extend(candidates),
+        }
+    }
+    if pending.is_empty() {
+        Suggestion::resolved(resolved, basis, rules)
+    } else {
+        pending.extend(resolved);
+        Suggestion::indeterminate(pending, basis, rules)
+    }
+}
+
+/// Compares the types of a registration, group or presentation with the
+/// Portaria rule of the same scope. It never changes the suggestion.
+pub(crate) fn check_against_portaria(types: &Types, rule: &Suggestion) -> Check {
+    let result = match rule.status {
+        Status::Resolved if *types == rule.types => "agrees",
+        Status::Resolved => "differs",
+        Status::Indeterminate | Status::ByPresentation
+            if !types.is_empty() && types.is_subset(&rule.candidate_types) =>
+        {
+            "compatible"
+        }
+        Status::Indeterminate | Status::ByPresentation => "differs",
+        Status::None => "not_applicable",
+    };
+    Check {
+        result,
+        expected: rule.types.clone(),
+        candidate_types: rule.candidate_types.clone(),
+        rules: rule.rules.clone(),
+    }
+}
+
+/// Votes of the registrations of a scope.
+///
+/// `votes` has one item per registration with a declared type (its whole set
+/// of types is the option). `without_type` registrations vote with the Portaria
+/// reserve when `rule` resolves a non-empty set of types, and abstain otherwise.
+pub(crate) fn resolve_by_registrations(
+    votes: &[Types],
+    without_type: usize,
+    rule: &Suggestion,
+) -> Suggestion {
+    let reserve = rule.status == Status::Resolved && !rule.types.is_empty();
+    let fallback = if reserve { without_type } else { 0 };
+    let mut options: BTreeMap<Types, (usize, usize)> = BTreeMap::new();
+    for vote in votes.iter().filter(|vote| !vote.is_empty()) {
+        options.entry(vote.clone()).or_default().0 += 1;
+    }
+    let declared_total = options
+        .values()
+        .map(|(declared, _)| declared)
+        .sum::<usize>();
+    if fallback > 0 {
+        options.entry(rule.types.clone()).or_default().1 += fallback;
+    }
+    let matches = |option: &Types| match rule.status {
+        Status::Resolved => !rule.types.is_empty() && *option == rule.types,
+        Status::Indeterminate | Status::ByPresentation => option.is_subset(&rule.candidate_types),
+        Status::None => false,
+    };
+    let mut ranked = options
+        .iter()
+        .map(|(types, (declared, fallback))| Vote {
+            types: types.clone(),
+            count: declared + fallback,
+            declared: *declared,
+            portaria_fallback: *fallback,
+            matches_portaria: matches(types),
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.types.cmp(&b.types)));
+    let counts = Counts {
+        registrations: votes.len() + without_type,
+        with_type: votes.len(),
+        without_type,
+        portaria_fallback: fallback,
+    };
+    let finish = |mut suggestion: Suggestion| {
+        suggestion.votes = Some(ranked.clone());
+        suggestion.counts = Some(counts.clone());
+        suggestion
+    };
+    if declared_total == 0 {
+        // Reserve votes alone never become a registration basis.
+        return finish(rule.clone());
+    }
+    let rules = rule.rules.clone();
+    let winner = if ranked.len() == 1 {
+        Some((ranked[0].types.clone(), "registrations_unanimous"))
+    } else {
+        let coinciding = ranked
+            .iter()
+            .filter(|vote| vote.matches_portaria)
+            .collect::<Vec<_>>();
+        if coinciding.len() == 1 {
+            Some((
+                coinciding[0].types.clone(),
+                "registrations_portaria_tiebreak",
+            ))
+        } else {
+            let pool = if coinciding.is_empty() {
+                ranked.iter().collect::<Vec<_>>()
+            } else {
+                coinciding
+            };
+            let top = pool.iter().map(|vote| vote.count).max().unwrap_or(0);
+            let leaders = pool
+                .iter()
+                .filter(|vote| vote.count == top)
+                .collect::<Vec<_>>();
+            if leaders.len() == 1 {
+                Some((leaders[0].types.clone(), "registrations_majority"))
+            } else {
+                // A tie is never broken arbitrarily; the physician chooses.
+                let candidates = leaders
+                    .iter()
+                    .flat_map(|vote| vote.types.iter().cloned())
+                    .collect();
+                let mut tie =
+                    Suggestion::indeterminate(candidates, "registrations_tie", rules.clone());
+                tie.portaria_check = Some(Check {
+                    result: "not_comparable",
+                    expected: rule.types.clone(),
+                    candidate_types: rule.candidate_types.clone(),
+                    rules,
+                });
+                return finish(tie);
+            }
+        }
+    };
+    let (types, basis) = winner.expect("a winner was chosen above");
+    let mut suggestion = Suggestion::resolved(types.clone(), basis, rules);
+    suggestion.portaria_check = Some(check_against_portaria(&types, rule));
+    finish(suggestion)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +867,439 @@ mod tests {
             classify("Venda sob Prescrição Médica", "B1", "fenobarbital", ""),
             BTreeSet::from(["RCE"])
         );
+    }
+
+    fn set(codes: &[&str]) -> Types {
+        types_of(codes)
+    }
+
+    fn rule_for(
+        lists: &[&str],
+        ingredients: &[&str],
+        form: &str,
+        dose_mg: Option<f64>,
+    ) -> Suggestion {
+        portaria_rule(
+            &lists.iter().map(|list| list.to_string()).collect(),
+            &ingredients.iter().map(|name| name.to_string()).collect(),
+            &BTreeSet::from([form.to_string()]),
+            &DoseEvidence {
+                substances: ingredients.len(),
+                form,
+                dose_mg,
+            },
+        )
+    }
+
+    fn resolved_types(rule: &Suggestion) -> Types {
+        assert_eq!(rule.status, Status::Resolved, "{rule:?}");
+        rule.types.clone()
+    }
+
+    #[test]
+    fn portaria_rule_follows_the_lists() {
+        assert_eq!(
+            resolved_types(&rule_for(&["C1"], &["escitalopram"], "COMPRIMIDO", None)),
+            set(&["RCE"])
+        );
+        assert_eq!(
+            resolved_types(&rule_for(&["B1"], &["clonazepam"], "COMPRIMIDO", None)),
+            set(&["NRB"])
+        );
+        assert_eq!(
+            resolved_types(&rule_for(&["B1"], &["fenobarbital"], "COMPRIMIDO", None)),
+            set(&["RCE"])
+        );
+        let morphine = rule_for(&["A1"], &["sulfato de morfina"], "SOLUCAO INJETAVEL", None);
+        assert_eq!(resolved_types(&morphine), set(&["NRA"]));
+        assert_eq!(morphine.basis, "portaria_344_list");
+        assert_eq!(morphine.rules, ["A1"]);
+        assert_eq!(
+            resolved_types(&rule_for(&["B2"], &["sibutramina"], "CAPSULA", None)),
+            set(&["NRB2"])
+        );
+        // The types of several lists add up.
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A2", "C1"],
+                &["substancia"],
+                "COMPRIMIDO",
+                None
+            )),
+            set(&["NRA", "RCE"])
+        );
+        // A list without SNCR type is resolved with no type, unlike no list.
+        let c4 = rule_for(&["C4"], &["substancia"], "COMPRIMIDO", None);
+        assert_eq!(c4.status, Status::Resolved);
+        assert!(c4.types.is_empty());
+        let none = rule_for(&[], &["amoxicilina"], "COMPRIMIDO", None);
+        assert_eq!(none.status, Status::None);
+        assert_eq!(none.basis, "no_rule");
+    }
+
+    #[test]
+    fn portaria_rule_resolves_tramadol_by_dose() {
+        let tramadol =
+            |form: &str, dose| rule_for(&["A2"], &["cloridrato de tramadol"], form, dose);
+        let capsule = tramadol("CAPSULA DURA", Some(50.0));
+        assert_eq!(resolved_types(&capsule), set(&["RCE"]));
+        assert_eq!(capsule.basis, "portaria_344_dose");
+        assert_eq!(
+            resolved_types(&tramadol("COMPRIMIDO REVESTIDO", Some(150.0))),
+            set(&["NRA"])
+        );
+        assert_eq!(
+            resolved_types(&tramadol("COMPRIMIDO", Some(100.0))),
+            set(&["RCE"])
+        );
+        let solution = tramadol("SOLUCAO ORAL", None);
+        assert_eq!(solution.status, Status::Indeterminate);
+        assert_eq!(solution.candidate_types, set(&["NRA", "RCE"]));
+        assert_eq!(solution.basis, "portaria_344_dose");
+        // A dose of a liquid is a ratio, never a dose per unit.
+        assert_eq!(
+            tramadol("SOLUCAO ORAL", Some(100.0)).status,
+            Status::Indeterminate
+        );
+        // An association is never resolved by position.
+        let association = rule_for(
+            &["A2"],
+            &["cloridrato de tramadol", "paracetamol"],
+            "COMPRIMIDO REVESTIDO",
+            Some(37.5),
+        );
+        assert_eq!(association.status, Status::Indeterminate);
+        assert_eq!(association.candidate_types, set(&["NRA", "RCE"]));
+        assert_eq!(association.basis, "portaria_344_dose");
+    }
+
+    #[test]
+    fn portaria_rule_handles_the_other_dose_and_form_addenda() {
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A2"],
+                &["fosfato de codeína"],
+                "COMPRIMIDO",
+                Some(30.0)
+            )),
+            set(&["RCE"])
+        );
+        assert_eq!(
+            resolved_types(&rule_for(&["A2"], &["nalbufina"], "COMPRIMIDO", Some(20.0))),
+            set(&["NRA"])
+        );
+        let prolonged = rule_for(
+            &["A1"],
+            &["cloridrato de oxicodona"],
+            "COMPRIMIDO REVESTIDO LIBERACAO PROLONGADA",
+            Some(20.0),
+        );
+        assert_eq!(prolonged.status, Status::Indeterminate);
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A1"],
+                &["cloridrato de oxicodona"],
+                "COMPRIMIDO LIBERACAO CONTROLADA",
+                Some(20.0)
+            )),
+            set(&["RCE"])
+        );
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A1"],
+                &["cloridrato de oxicodona"],
+                "COMPRIMIDO",
+                Some(20.0)
+            )),
+            set(&["NRA"])
+        );
+        assert_eq!(
+            rule_for(&["A1"], &["buprenorfina"], "ADESIVO TRANSDERMICO", None).status,
+            Status::Indeterminate
+        );
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A1"],
+                &["buprenorfina"],
+                "COMPRIMIDO SUBLINGUAL",
+                None
+            )),
+            set(&["NRA"])
+        );
+        // A1 substances outside the addenda stay NRA whatever the form.
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["A1"],
+                &["fentanil"],
+                "ADESIVO TRANSDERMICO",
+                None
+            )),
+            set(&["NRA"])
+        );
+    }
+
+    #[test]
+    fn portaria_rule_needs_route_evidence_for_special_lists() {
+        assert_eq!(
+            resolved_types(&rule_for(&["C2"], &["isotretinoína"], "CAPSULA DURA", None)),
+            set(&["NRR"])
+        );
+        assert!(resolved_types(&rule_for(&["C2"], &["tretinoína"], "CREME", None)).is_empty());
+        let unknown = rule_for(&["C5"], &["testosterona"], "SOLUCAO", None);
+        assert_eq!(unknown.status, Status::Indeterminate);
+        assert_eq!(unknown.candidate_types, set(&["RCE"]));
+        assert_eq!(
+            resolved_types(&rule_for(
+                &["C5"],
+                &["testosterona"],
+                "SOLUCAO INJETAVEL",
+                None
+            )),
+            set(&["RCE"])
+        );
+        assert_eq!(
+            resolved_types(&rule_for(&["C3"], &["talidomida"], "CAPSULA DURA", None)),
+            set(&["NRT"])
+        );
+        assert!(
+            resolved_types(&rule_for(&["C3"], &["lenalidomida"], "CAPSULA DURA", None)).is_empty()
+        );
+    }
+
+    #[test]
+    fn check_reports_agreement_difference_and_compatibility() {
+        let c1 = rule_for(&["C1"], &["buspirona"], "COMPRIMIDO", None);
+        assert_eq!(check_against_portaria(&set(&["RCE"]), &c1).result, "agrees");
+        let differs = check_against_portaria(&set(&["NRA"]), &c1);
+        assert_eq!(differs.result, "differs");
+        assert_eq!(differs.expected, set(&["RCE"]));
+        assert_eq!(differs.rules, ["C1"]);
+        let c4 = rule_for(&["C4"], &["substancia"], "COMPRIMIDO", None);
+        assert_eq!(
+            check_against_portaria(&set(&["RCE"]), &c4).result,
+            "differs"
+        );
+        let indeterminate = rule_for(&["A2"], &["cloridrato de tramadol"], "SOLUCAO ORAL", None);
+        assert_eq!(
+            check_against_portaria(&set(&["NRA"]), &indeterminate).result,
+            "compatible"
+        );
+        assert_eq!(
+            check_against_portaria(&set(&["NRB"]), &indeterminate).result,
+            "differs"
+        );
+        let none = rule_for(&[], &["amoxicilina"], "COMPRIMIDO", None);
+        assert_eq!(
+            check_against_portaria(&set(&["RET"]), &none).result,
+            "not_applicable"
+        );
+    }
+
+    fn vote_of(
+        codes: &[&str],
+        count: usize,
+        declared: usize,
+        fallback: usize,
+        matches: bool,
+    ) -> Vote {
+        Vote {
+            types: set(codes),
+            count,
+            declared,
+            portaria_fallback: fallback,
+            matches_portaria: matches,
+        }
+    }
+
+    fn counts_of(registrations: usize, with: usize, without: usize, fallback: usize) -> Counts {
+        Counts {
+            registrations,
+            with_type: with,
+            without_type: without,
+            portaria_fallback: fallback,
+        }
+    }
+
+    fn c1() -> Suggestion {
+        rule_for(&["C1"], &["buspirona"], "COMPRIMIDO", None)
+    }
+
+    fn declared(options: &[(&[&str], usize)]) -> Vec<Types> {
+        options
+            .iter()
+            .flat_map(|(codes, count)| std::iter::repeat_n(set(codes), *count))
+            .collect()
+    }
+
+    #[test]
+    fn without_declared_votes_the_portaria_rule_is_the_suggestion() {
+        let result = resolve_by_registrations(&[], 3, &c1());
+        assert_eq!(result.status, Status::Resolved);
+        assert_eq!(result.types, set(&["RCE"]));
+        assert_eq!(result.basis, "portaria_344_list");
+        assert_eq!(result.counts, Some(counts_of(3, 0, 3, 3)));
+        assert_eq!(result.votes, Some(vec![vote_of(&["RCE"], 3, 0, 3, true)]));
+        assert!(result.portaria_check.is_none());
+
+        let indeterminate = rule_for(&["A2"], &["cloridrato de tramadol"], "SOLUCAO ORAL", None);
+        let result = resolve_by_registrations(&[], 2, &indeterminate);
+        assert_eq!(result.status, Status::Indeterminate);
+        assert_eq!(result.basis, "portaria_344_dose");
+        assert_eq!(result.counts, Some(counts_of(2, 0, 2, 0)));
+        assert_eq!(result.votes, Some(Vec::new()));
+    }
+
+    #[test]
+    fn unanimous_declared_votes_win_even_against_the_portaria() {
+        let result = resolve_by_registrations(&declared(&[(&["RCE"], 3)]), 0, &c1());
+        assert_eq!(result.types, set(&["RCE"]));
+        assert_eq!(result.basis, "registrations_unanimous");
+        assert_eq!(result.portaria_check.as_ref().unwrap().result, "agrees");
+        let result = resolve_by_registrations(&declared(&[(&["NRA"], 2)]), 0, &c1());
+        assert_eq!(result.types, set(&["NRA"]));
+        assert_eq!(result.basis, "registrations_unanimous");
+        assert_eq!(result.portaria_check.as_ref().unwrap().result, "differs");
+        let result = resolve_by_registrations(&declared(&[(&["RCE"], 1)]), 3, &c1());
+        assert_eq!(result.basis, "registrations_unanimous");
+        assert_eq!(result.votes, Some(vec![vote_of(&["RCE"], 4, 1, 3, true)]));
+    }
+
+    #[test]
+    fn buspirone_case_the_reserve_outvotes_a_single_declared_type() {
+        let result = resolve_by_registrations(&declared(&[(&["NRA"], 1)]), 4, &c1());
+        assert_eq!(result.status, Status::Resolved);
+        assert_eq!(result.types, set(&["RCE"]));
+        assert_eq!(result.basis, "registrations_portaria_tiebreak");
+        assert_eq!(
+            result.votes,
+            Some(vec![
+                vote_of(&["RCE"], 4, 0, 4, true),
+                vote_of(&["NRA"], 1, 1, 0, false)
+            ])
+        );
+        assert_eq!(result.counts, Some(counts_of(5, 1, 4, 4)));
+        assert_eq!(result.portaria_check.as_ref().unwrap().result, "agrees");
+    }
+
+    #[test]
+    fn the_coinciding_option_wins_over_the_majority() {
+        let result = resolve_by_registrations(&declared(&[(&["RCE"], 1), (&["NRA"], 5)]), 0, &c1());
+        assert_eq!(result.types, set(&["RCE"]));
+        assert_eq!(result.basis, "registrations_portaria_tiebreak");
+        // The whole set of types is the option.
+        let b1 = rule_for(&["B1"], &["clonazepam"], "COMPRIMIDO", None);
+        let result =
+            resolve_by_registrations(&declared(&[(&["NRB"], 1), (&["NRB", "RCE"], 1)]), 0, &b1);
+        assert_eq!(result.types, set(&["NRB"]));
+        assert_eq!(result.basis, "registrations_portaria_tiebreak");
+    }
+
+    #[test]
+    fn without_a_rule_the_majority_wins_and_a_tie_is_indeterminate() {
+        let none = rule_for(&[], &["amoxicilina"], "COMPRIMIDO", None);
+        let result = resolve_by_registrations(&declared(&[(&["RET"], 2), (&["RCE"], 1)]), 4, &none);
+        assert_eq!(result.types, set(&["RET"]));
+        assert_eq!(result.basis, "registrations_majority");
+        assert_eq!(
+            result.portaria_check.as_ref().unwrap().result,
+            "not_applicable"
+        );
+        assert_eq!(result.counts.as_ref().unwrap().portaria_fallback, 0);
+
+        let tie = resolve_by_registrations(&declared(&[(&["RET"], 1), (&["RCE"], 1)]), 0, &none);
+        assert_eq!(tie.status, Status::Indeterminate);
+        assert!(tie.types.is_empty());
+        assert_eq!(tie.candidate_types, set(&["RCE", "RET"]));
+        assert_eq!(tie.basis, "registrations_tie");
+        assert_eq!(
+            tie.portaria_check.as_ref().unwrap().result,
+            "not_comparable"
+        );
+    }
+
+    #[test]
+    fn an_indeterminate_rule_lets_every_contained_option_coincide() {
+        let rule = rule_for(
+            &["A2"],
+            &["cloridrato de tramadol"],
+            "SOLUCAO INJETAVEL",
+            None,
+        );
+        let result = resolve_by_registrations(&declared(&[(&["NRA"], 2), (&["RCE"], 1)]), 5, &rule);
+        assert_eq!(result.types, set(&["NRA"]));
+        assert_eq!(result.basis, "registrations_majority");
+        // Registrations without a type abstain under an indeterminate rule.
+        assert_eq!(result.counts, Some(counts_of(8, 3, 5, 0)));
+        let tie = resolve_by_registrations(&declared(&[(&["NRA"], 1), (&["RCE"], 1)]), 0, &rule);
+        assert_eq!(tie.basis, "registrations_tie");
+    }
+
+    #[test]
+    fn a_rule_without_types_gives_no_reserve() {
+        let c4 = rule_for(&["C4"], &["substancia"], "COMPRIMIDO", None);
+        let result = resolve_by_registrations(&declared(&[(&["RCE"], 1), (&["NRA"], 1)]), 3, &c4);
+        assert_eq!(result.basis, "registrations_tie");
+        assert_eq!(result.counts.as_ref().unwrap().portaria_fallback, 0);
+    }
+
+    #[test]
+    fn with_a_resolved_rule_and_an_untyped_registration_the_suggestion_is_the_rule() {
+        for (rule, expected) in [
+            (c1(), "RCE"),
+            (
+                rule_for(&["B1"], &["clonazepam"], "COMPRIMIDO", None),
+                "NRB",
+            ),
+            (
+                rule_for(&["A1"], &["morfina"], "SOLUCAO INJETAVEL", None),
+                "NRA",
+            ),
+        ] {
+            let others = ["RCE", "NRA", "NRB", "NRB2", "RET"];
+            for first in others {
+                for second in others {
+                    for (a, b) in [(1, 0), (1, 1), (2, 1), (1, 3)] {
+                        let votes = declared(&[(&[first], a), (&[second], b)]);
+                        let result = resolve_by_registrations(&votes, 1, &rule);
+                        assert_eq!(
+                            result.types,
+                            set(&[expected]),
+                            "{first}x{a} {second}x{b} against {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn votes_are_ordered_by_count_and_then_by_types() {
+        let result = resolve_by_registrations(
+            &declared(&[(&["RCE"], 1), (&["NRA"], 1), (&["NRB"], 3)]),
+            0,
+            &rule_for(&[], &["amoxicilina"], "COMPRIMIDO", None),
+        );
+        let order = result
+            .votes
+            .unwrap()
+            .iter()
+            .map(|vote| vote.types.iter().next().unwrap().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["NRB", "NRA", "RCE"]);
+    }
+
+    #[test]
+    fn suggestion_json_publishes_votes_counts_and_the_check_only_when_present() {
+        let result = resolve_by_registrations(&declared(&[(&["NRA"], 1)]), 4, &c1());
+        let json = result.to_json();
+        assert_eq!(json["status"], "resolved");
+        assert_eq!(json["types"], serde_json::json!(["RCE"]));
+        assert_eq!(json["votes"][0]["portaria_fallback"], 4);
+        assert_eq!(json["counts"]["without_type"], 4);
+        assert_eq!(json["portaria_check"]["result"], "agrees");
+        let rule = c1().to_json();
+        assert!(rule.get("votes").is_none());
+        assert!(rule.get("counts").is_none());
+        assert!(rule.get("portaria_check").is_none());
     }
 }
