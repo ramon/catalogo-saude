@@ -38,6 +38,51 @@ fn routes(forms: &BTreeSet<String>, presentations: &[Value]) -> (bool, bool) {
     (topical, systemic)
 }
 
+/// What the restriction texts of a registration say about the prescription.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestrictionText {
+    /// Types named by the text ("Notificação de Receita A/B/B2", "Receita de
+    /// Controle Especial").
+    pub(crate) explicit: BTreeSet<&'static str>,
+    /// The text only says "retenção de receita", which is not an SNCR type.
+    pub(crate) retention: bool,
+}
+
+/// The single reading of the restriction texts, shared by the `medicines`
+/// classification and by the clinical medicines catalog.
+pub(crate) fn restriction_text_types(restrictions: &BTreeSet<String>) -> RestrictionText {
+    let mut explicit = BTreeSet::new();
+    let mut retention = false;
+    for restriction in restrictions {
+        let text = normalize_text(restriction);
+        let words = text.split_whitespace().collect::<Vec<_>>();
+        for pair in words.windows(2) {
+            if pair[0] == "RECEITA" {
+                match pair[1] {
+                    "A" => {
+                        explicit.insert("NRA");
+                    }
+                    "B" => {
+                        explicit.insert("NRB");
+                    }
+                    "B2" => {
+                        explicit.insert("NRB2");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if text.contains("RECEITA DE CONTROLE ESPECIAL") {
+            explicit.insert("RCE");
+        }
+        retention |= text.contains("RETENCAO DE RECEITA");
+    }
+    RestrictionText {
+        explicit,
+        retention,
+    }
+}
+
 pub(crate) fn classify_prescriptions(
     restrictions: &BTreeSet<String>,
     lists: &BTreeSet<String>,
@@ -48,6 +93,10 @@ pub(crate) fn classify_prescriptions(
     if restrictions.is_empty() {
         return BTreeSet::new();
     }
+    let RestrictionText {
+        explicit,
+        retention,
+    } = restriction_text_types(restrictions);
     let has_list = |code| lists.iter().any(|list| list == code);
     let (topical, systemic) = routes(forms, presentations);
     // These medicines have a specific prescription outside the SNCR categories.
@@ -86,40 +135,10 @@ pub(crate) fn classify_prescriptions(
         if topical {
             return BTreeSet::new();
         }
-        if systemic
-            || restrictions
-                .iter()
-                .any(|text| normalize_text(text).contains("RECEITA DE CONTROLE ESPECIAL"))
-        {
+        if systemic || explicit.contains("RCE") {
             return BTreeSet::from(["RCE"]);
         }
         return BTreeSet::new();
-    }
-    let mut explicit = BTreeSet::new();
-    let mut retention = false;
-    for restriction in restrictions {
-        let text = normalize_text(restriction);
-        let words = text.split_whitespace().collect::<Vec<_>>();
-        for pair in words.windows(2) {
-            if pair[0] == "RECEITA" {
-                match pair[1] {
-                    "A" => {
-                        explicit.insert("NRA");
-                    }
-                    "B" => {
-                        explicit.insert("NRB");
-                    }
-                    "B2" => {
-                        explicit.insert("NRB2");
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if text.contains("RECEITA DE CONTROLE ESPECIAL") {
-            explicit.insert("RCE");
-        }
-        retention |= text.contains("RETENCAO DE RECEITA");
     }
     if !explicit.is_empty() {
         return explicit;
@@ -194,6 +213,41 @@ mod tests {
             &[],
         )
     }
+    fn text_types(restrictions: &[&str]) -> RestrictionText {
+        restriction_text_types(&restrictions.iter().map(|text| text.to_string()).collect())
+    }
+
+    #[test]
+    fn restriction_text_reads_explicit_types_and_retention() {
+        let notice_a =
+            text_types(&["Venda Sob Prescrição Médica Sujeita a Notificação de Receita \"A\""]);
+        assert_eq!(notice_a.explicit, BTreeSet::from(["NRA"]));
+        assert!(!notice_a.retention);
+        // "B2" is its own type and must not be read as "B".
+        let notice_b2 =
+            text_types(&["Venda Sob Prescrição Médica Sujeita a Notificação de Receita \"B2\""]);
+        assert_eq!(notice_b2.explicit, BTreeSet::from(["NRB2"]));
+        assert_eq!(
+            text_types(&["Venda Sob Receita de Controle Especial"]).explicit,
+            BTreeSet::from(["RCE"])
+        );
+        let retention = text_types(&["Venda sob prescrição médica com retenção de receita"]);
+        assert!(retention.explicit.is_empty());
+        assert!(retention.retention);
+        assert_eq!(
+            text_types(&[
+                "Notificação de Receita \"A\"",
+                "Notificação de Receita \"B\""
+            ])
+            .explicit,
+            BTreeSet::from(["NRA", "NRB"])
+        );
+        assert_eq!(
+            text_types(&["Venda sob Prescrição Médica", "Adulto"]),
+            RestrictionText::default()
+        );
+    }
+
     #[test]
     fn distinguishes_retention_and_controlled_prescriptions() {
         assert_eq!(
