@@ -2252,19 +2252,18 @@ mod tests {
         assert_eq!(dose_mg(NO_CONCENTRATION), None);
     }
 
-    #[test]
-    fn a_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
-        // Every registration offers its own concentration: the shape that made the
-        // per-member lookups quadratic. A quadratic build takes minutes here.
+    /// Builds one group of 20.000 registrations, each with its own concentration,
+    /// and checks that it takes linear time. A quadratic build takes minutes.
+    fn assert_large_group_is_built_in_linear_time(ingredient: &str, lists: &[&str]) {
         let rows = (0..20_000)
             .map(|index| {
                 medicine(
                     &format!("process:{index}"),
                     &format!("P{index}"),
-                    "amoxicilina",
+                    ingredient,
                     &["COMPRIMIDO"],
                     &[],
-                    &[],
+                    lists,
                     &[],
                     &[(&format!("{} MG", index + 1), "Comprimido")],
                 )
@@ -2282,6 +2281,17 @@ mod tests {
             elapsed < std::time::Duration::from_secs(20),
             "building took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn a_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+        assert_large_group_is_built_in_linear_time("amoxicilina", &[]);
+    }
+
+    #[test]
+    fn a_dose_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+        // Dose groups vote per presentation, which needs the position of each member.
+        assert_large_group_is_built_in_linear_time("cloridrato de tramadol", &["A2"]);
     }
 
     #[test]
