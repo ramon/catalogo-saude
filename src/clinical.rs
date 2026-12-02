@@ -292,7 +292,8 @@ fn compatible_forms(a: &str, b: &str) -> bool {
 }
 
 /// Gives each presentation of a registration the canonical form of the group
-/// it belongs to (plan step 5, rules 1 to 4).
+/// it belongs to: the declared form, the only compatible declared form, the
+/// single form of the registration, the unknown form, or nowhere.
 fn assign_presentations(
     presentation_forms: &[Option<String>],
     declared: &BTreeSet<String>,

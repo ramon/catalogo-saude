@@ -19,7 +19,11 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   difere da Portaria. O catálogo `medicines` não muda. As regras de grafia e de
   forma ficam em `references/clinical_medicines.json`, que deve acompanhar o
   executável; sem ele, só `clinical_medicines` falha. O `id` de um grupo muda
-  quando muda a sua `key`.
+  quando muda a sua `key` (por exemplo, com uma nova versão das regras). O
+  registro sem tipo declarado vota com a reserva da Portaria 344, inclusive a
+  opção "sem receita especial" (`[]`) quando a regra não atribui tipo SNCR. Só
+  números DCB formados por dígitos entram no casamento, e um número repetido
+  com nomes diferentes é conflito e não casa nenhuma substância.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -40,10 +44,11 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado
 
-- A numeração das etapas da coleta completa passa de `[n/8]` para `[n/9]`. As
-  listas da Portaria 344 ficam em memória até a etapa de medicamentos clínicos,
-  a última consumidora, e a falha de Portaria 344, Medicamentos ou DCB também
-  interrompe `clinical_medicines`.
+- A numeração das etapas da coleta completa passa de `[n/7]` (v0.7.0) para
+  `[n/9]`, com as etapas novas de DCB e de medicamentos clínicos. As listas da
+  Portaria 344 ficam em memória até a etapa de medicamentos clínicos, a última
+  consumidora, e a falha de Portaria 344, Medicamentos ou DCB também interrompe
+  `clinical_medicines`.
 - Ordem das etapas da coleta completa segue as dependências: `[1/9]` Portaria
   344, `[2/9]` Medicamentos, `[3/9]` DCB, `[4/9]` Medicamentos clínicos, depois
   Cosméticos, Cannabis, SIGTAP, MAPA e Biomarcadores.

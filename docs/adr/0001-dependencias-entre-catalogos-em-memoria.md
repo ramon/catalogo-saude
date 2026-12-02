@@ -3,6 +3,7 @@
 - Status: Aceito
 - Data: 2026-11-30 (revisado em 2026-12-01: ordem das etapas pelas dependências e carregamento único, por decisão do humano)
 - Tarefa: 2026-11-30-catalogo-dcb
+- Atualizado por: [0003](0003-catalogo-medicamentos-clinicos-agrupados.md): o catálogo `clinical_medicines` é a etapa 4 e a última consumidora; o descarte das listas da Portaria 344 (e da projeção dos medicamentos e das linhas DCB retidas para ele) passa de "logo após o DCB" para depois dessa etapa. Onde este texto diz que `main` descarta as listas após a etapa DCB, leia "após a etapa de medicamentos clínicos".
 
 ## Contexto
 
