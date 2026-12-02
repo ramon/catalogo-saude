@@ -440,3 +440,74 @@ fn clinical_medicines_of_a_full_run_equal_the_isolated_run() {
         fs::read(isolated.0.join(path)).unwrap()
     );
 }
+
+/// Copies the repository `references/` without the clinical rules next to a copy
+/// of the executable, which is the first place the program looks for them.
+struct PackageWithoutClinicalRules(PathBuf);
+impl Drop for PackageWithoutClinicalRules {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_references(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_references(&entry.path(), &target);
+        } else if entry.file_name() != "clinical_medicines.json" {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_missing_clinical_rules_file_fails_only_the_clinical_medicines() {
+    let package = PackageWithoutClinicalRules(std::env::temp_dir().join(format!(
+        "catalogo-package-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    copy_references(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("references"),
+        &package.0.join("references"),
+    );
+    let executable = package.0.join("catalogo-saude");
+    fs::copy(env!("CARGO_BIN_EXE_catalogo-saude"), &executable).unwrap();
+
+    let fixture = fixture(None);
+    let output = Command::new(&executable)
+        .arg("--output")
+        .arg(&fixture.0)
+        .arg("--reuse-sources")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
+    let error = manifest["catalog_errors"]["clinical_medicines"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        error.contains("references/clinical_medicines.json"),
+        "{error}"
+    );
+    // The catalogs the clinical medicines depend on are not affected.
+    for catalog in ["medicines", "dcb", "portaria_344"] {
+        assert!(
+            manifest["catalog_errors"].get(catalog).is_none(),
+            "{catalog}: {logs}"
+        );
+    }
+    assert_eq!(manifest["counts"]["medicines"], 1);
+    assert_eq!(manifest["counts"]["dcb"], 2);
+    assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
+    assert!(manifest["counts"].get("clinical_medicines").is_none());
+    assert!(!fixture.0.join("clinical-medicines").exists());
+    assert!(fixture.0.join("dcb/batch-000001.json").exists());
+}
