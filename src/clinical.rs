@@ -4,7 +4,7 @@ use crate::{
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
         DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
-        resolve_by_registrations, restriction_text_types,
+        resolve_by_registrations, restriction_text_types, types_json,
     },
     substance_match::{MatchLayer, MatchRules, SubstanceIndex},
 };
@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fs,
     path::Path,
@@ -480,10 +480,6 @@ pub(crate) struct Built {
     pub(crate) summary: Summary,
 }
 
-struct Context<'a> {
-    classifier: &'a PortariaClassifier,
-}
-
 fn lists_json(lists: &BTreeSet<String>) -> Value {
     Value::from(lists.iter().cloned().collect::<Vec<_>>())
 }
@@ -633,7 +629,6 @@ pub(crate) fn build(
         }
     }
 
-    let context = Context { classifier };
     let mut groups = Vec::with_capacity(builders.len());
     let mut ids = BTreeSet::new();
     for (key, builder) in &builders {
@@ -641,7 +636,7 @@ pub(crate) fn build(
         if !ids.insert(id.clone()) {
             return Err(format!("Identificador de grupo duplicado: {id} ({key})").into());
         }
-        let group = finalize_group(&context, key, &id, builder, &registrations);
+        let group = finalize_group(classifier, key, &id, builder, &registrations);
         if group["divergences"]["has_divergence"] == true {
             summary.groups_with_divergence += 1;
         }
@@ -715,7 +710,7 @@ fn declared_disagreement(suggestion: &Suggestion) -> bool {
 }
 
 fn finalize_group(
-    context: &Context,
+    classifier: &PortariaClassifier,
     key: &str,
     id: &str,
     builder: &GroupBuilder,
@@ -727,11 +722,7 @@ fn finalize_group(
     let mut substances_json = Vec::new();
     for substance in &substances {
         let mut substance_lists = substance.dcb_lists.clone();
-        substance_lists.extend(
-            context
-                .classifier
-                .classify_substances(&substance.source_names),
-        );
+        substance_lists.extend(classifier.classify_substances(&substance.source_names));
         lists.extend(substance_lists.iter().cloned());
         ingredients.extend(substance.source_names.iter().cloned());
         ingredients.extend(substance.dcb_name.iter().cloned());
@@ -822,13 +813,22 @@ fn finalize_group(
         let without = members.len() - votes.len();
         (votes, without)
     };
-    let member_position = |registration: usize| {
-        builder
-            .members
-            .iter()
-            .position(|member| member.registration == registration)
-            .expect("a presentation belongs to a member")
-    };
+    // Position of each registration among the members and the concentrations it
+    // offers, computed once: scanning the members or the concentrations for every
+    // registration is quadratic in the size of the group.
+    let positions = builder
+        .members
+        .iter()
+        .enumerate()
+        .map(|(position, member)| (member.registration, position))
+        .collect::<HashMap<_, _>>();
+    let member_position = |registration: usize| positions[&registration];
+    let mut keys_of: HashMap<usize, Vec<&String>> = HashMap::new();
+    for key in &keys {
+        for &registration in &aggregates[key].registrations {
+            keys_of.entry(registration).or_default().push(key);
+        }
+    }
 
     // Suggestion of the group and of each presentation.
     let mut presentation_suggestions: BTreeMap<String, Suggestion> = BTreeMap::new();
@@ -895,14 +895,11 @@ fn finalize_group(
             .entry(own.clone())
             .or_default()
             .push(registration.id.to_string());
-        let own_rules = keys
-            .iter()
-            .filter(|key| {
-                aggregates[*key]
-                    .registrations
-                    .contains(&member.registration)
-            })
-            .filter_map(|key| presentation_rules.get(key))
+        let own_rules = keys_of
+            .get(&member.registration)
+            .into_iter()
+            .flatten()
+            .filter_map(|key| presentation_rules.get(*key))
             .collect::<Vec<_>>();
         let reference_rule = if !dose_group {
             group_rule.clone()
@@ -943,9 +940,9 @@ fn finalize_group(
         {
             differs.push(serde_json::json!({
                 "registration": registration.id,
-                "indicated": types_to_json(own),
-                "expected": types_to_json(&check.expected),
-                "candidate_types": types_to_json(&check.candidate_types),
+                "indicated": types_json(own),
+                "expected": types_json(&check.expected),
+                "candidate_types": types_json(&check.candidate_types),
                 "rules": check.rules,
             }));
         }
@@ -981,7 +978,7 @@ fn finalize_group(
             "regulatory_restrictions": row["regulatory_restrictions"],
             "portaria_344_lists": row["portaria_344_lists"],
             "sncr_prescription_types": row["sncr_prescription_types"],
-            "declared_prescription_types": types_to_json(own),
+            "declared_prescription_types": types_json(own),
             "sncr_suggestion": suggestion.to_json(),
             "concentrations": concentrations,
             "unassigned_presentations": registration
@@ -1033,7 +1030,7 @@ fn finalize_group(
     let indicated_json = indicated
         .iter()
         .map(|(types, ids)| {
-            serde_json::json!({"types": types_to_json(types), "count": ids.len(), "registrations": ids})
+            serde_json::json!({"types": types_json(types), "count": ids.len(), "registrations": ids})
         })
         .collect::<Vec<_>>();
     let has_divergence = disagree || !differs.is_empty() || !divergent_lists.is_empty();
@@ -1066,10 +1063,6 @@ fn finalize_group(
             "portaria_344_lists": {"divergent": divergent_lists},
         },
     })
-}
-
-fn types_to_json(types: &Types) -> Value {
-    Value::from(types.iter().cloned().collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -2133,6 +2126,38 @@ mod tests {
         assert_eq!(dose_mg("37,5MG+325MG"), None);
         assert_eq!(dose_mg("2%"), None);
         assert_eq!(dose_mg(NO_CONCENTRATION), None);
+    }
+
+    #[test]
+    fn a_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+        // Every registration offers its own concentration: the shape that made the
+        // per-member lookups quadratic. A quadratic build takes minutes here.
+        let rows = (0..20_000)
+            .map(|index| {
+                medicine(
+                    &format!("process:{index}"),
+                    &format!("P{index}"),
+                    "amoxicilina",
+                    &["COMPRIMIDO"],
+                    &[],
+                    &[],
+                    &[],
+                    &[(&format!("{} MG", index + 1), "Comprimido")],
+                )
+            })
+            .collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        let built = build_with(&rows);
+        let elapsed = started.elapsed();
+        assert_eq!(built.groups.len(), 1);
+        assert_eq!(
+            built.groups[0]["presentations"].as_array().unwrap().len(),
+            20_000
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "building took {elapsed:?}"
+        );
     }
 
     #[test]

@@ -262,7 +262,7 @@ pub(crate) struct Suggestion {
     pub(crate) portaria_check: Option<Check>,
 }
 
-fn types_json(types: &Types) -> Value {
+pub(crate) fn types_json(types: &Types) -> Value {
     Value::from(types.iter().cloned().collect::<Vec<_>>())
 }
 
