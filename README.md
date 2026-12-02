@@ -170,14 +170,14 @@ O tipo sugerido segue primeiro o que o cadastro de cada registro informa, e a Po
 |---|---|
 | `registration` | Tipo informado no cadastro deste registro. |
 | `registrations_unanimous` | Todos os votos do escopo indicam o mesmo tipo. |
-| `registrations_portaria_tiebreak` | Os votos divergem e vence o tipo que coincide com a Portaria. |
+| `registrations_portaria_tiebreak` | Os votos divergem e vence o tipo que coincide com a Portaria, que pode ser `[]` ("sem receita especial"), quando a regra é resolvida sem tipo SNCR e os registros sem tipo votam nela. |
 | `registrations_majority` | Os votos divergem e vence o mais votado: entre todos, quando nenhum coincide com a Portaria, ou entre os que coincidem, quando mais de um coincide. |
 | `registrations_tie` | Os votos empatam; o médico escolhe entre `candidate_types`. |
 | `portaria_344_list` | Nenhum registro do escopo declara tipo; vale a lista da Portaria. |
 | `portaria_344_dose` | Vale o adendo de dose ou formulação da Portaria (ou depende da apresentação). |
 | `no_rule` | Nenhum registro declara tipo e nenhuma lista 344 se aplica. |
 
-`status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`, e `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem no grupo e na apresentação, não no registro.
+`status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`; dentro de `resolved`, `types: []` é a sugestão "sem receita especial" (regra sem tipo SNCR, como C4, ou voto dos registros sem tipo pela reserva `[]`), e não ausência de dado. `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem no grupo e na apresentação, não no registro.
 
 Uso pelo sistema de prescrição: a busca por marca indexa `registrations[].name`. Em "qualquer fabricante", depois de escolhida a apresentação, vale `presentations[].sncr_suggestion` (antes disso, a do grupo é uma prévia). Para uma marca específica, as apresentações são filtradas por `presentations[].registrations` e vale `registrations[].sncr_suggestion`; quando ela é `by_presentation` (marca sem tipo declarado em grupo de dose), vale a `presentations[].portaria_rule` da apresentação escolhida, e `indeterminate` pede a escolha do médico.
 
@@ -202,7 +202,7 @@ As divergências ficam dentro de cada grupo (`divergences`); não há arquivo se
 
 ### Regras de referência
 
-`references/clinical_medicines.json` reúne as tabelas revisáveis: substituição e remoção de tokens de forma, prefixos de hidratação, grafias, forma do nome de sais (`de sódio` e `sódico`) e qualificadores ignorados. Cada entrada exige `reason`, e o arquivo é validado ao ser carregado. Ele acompanha o executável no pacote de release, junto de `references/dcb_classifications.json`, que o carregamento da DCB (usado por `clinical_medicines`) também lê. O arquivo de regras é lido antes de qualquer dependência: se estiver ausente ou inválido, só `clinical_medicines` falha, e os demais catálogos seguem. Em `--catalog clinical_medicines` isolado, nenhuma fonte é obtida nesse caso; sem `dcb_classifications.json`, a falha vem do carregamento da DCB, depois da obtenção das fontes.
+`references/clinical_medicines.json` reúne as tabelas revisáveis: substituição e remoção de tokens de forma, prefixos de hidratação, grafias, forma do nome de sais (`de sódio` e `sódico`) e qualificadores ignorados. Cada entrada exige `reason`, e o arquivo é validado ao ser carregado. Ele acompanha o executável no pacote de release, junto de `references/dcb_classifications.json`, que o carregamento da DCB (usado por `clinical_medicines`) também lê. O arquivo de regras é lido antes de qualquer dependência: se estiver ausente ou inválido, só `clinical_medicines` falha, e os demais catálogos seguem. Em `--catalog clinical_medicines` isolado, nenhuma fonte é obtida nesse caso; sem `dcb_classifications.json`, a falha vem do carregamento da DCB, depois de obtidas as listas da Portaria 344 e as fontes de medicamentos e antes de obter a planilha DCB.
 
 ## Arquivos gerados
 
