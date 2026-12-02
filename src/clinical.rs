@@ -1160,6 +1160,7 @@ mod tests {
             list("C1", &["escitalopram", "buspirona"]),
             list("A2", &["tramadol"]),
             list("B1", &["fenobarbital"]),
+            list("C3", &["lenalidomida"]),
         ])
     }
 
@@ -1176,6 +1177,7 @@ mod tests {
             dcb_row("2900", "paracetamol", &[]),
             dcb_row("2050", "fenobarbital", &["B1"]),
             dcb_row("100", "amoxicilina", &[]),
+            dcb_row("4100", "lenalidomida", &["C3"]),
         ]
     }
 
@@ -1762,6 +1764,73 @@ mod tests {
         assert_eq!(suggestion["types"], serde_json::json!(["NRA"]));
         assert_eq!(suggestion["basis"], "registrations_unanimous");
         assert_eq!(suggestion["counts"], counts_json(2, 1, 1, 0));
+    }
+
+    #[test]
+    fn untyped_registrations_vote_no_special_recipe_under_a_rule_resolved_without_types() {
+        // Lenalidomide is C3 without the thalidomide addendum: the Portaria gives no SNCR type.
+        let ingredient = "lenalidomida";
+        let mut rows = vec![medicine(
+            "process:rev",
+            "REV",
+            ingredient,
+            &["CAPSULA DURA"],
+            &[RCE_TEXT],
+            &["C3"],
+            &[],
+            &[("25 MG", "Cápsula Dura")],
+        )];
+        for id in ["a", "b"] {
+            rows.push(medicine(
+                &format!("process:{id}"),
+                &id.to_uppercase(),
+                ingredient,
+                &["CAPSULA DURA"],
+                &[],
+                &["C3"],
+                &[],
+                &[("25 MG", "Cápsula Dura")],
+            ));
+        }
+        let groups = groups_of(&rows);
+        let capsule = group(&groups, "dcb:4100|CAPSULA DURA");
+        assert_eq!(capsule["portaria_rule"]["status"], "resolved");
+        assert_eq!(capsule["portaria_rule"]["types"], serde_json::json!([]));
+        let suggestion = &capsule["sncr_suggestion"];
+        assert_eq!(suggestion["status"], "resolved");
+        assert_eq!(suggestion["types"], serde_json::json!([]));
+        assert_eq!(suggestion["basis"], "registrations_portaria_tiebreak");
+        assert_eq!(suggestion["portaria_check"]["result"], "agrees");
+        assert_eq!(suggestion["counts"], counts_json(3, 1, 2, 2));
+        assert_eq!(
+            suggestion["votes"],
+            serde_json::json!([
+                vote_json(&[], 2, 0, 2, true),
+                vote_json(&["RCE"], 1, 1, 0, false)
+            ])
+        );
+        // The chosen brand keeps its own declared type, with the warning.
+        let brand = registration(capsule, "process:rev");
+        assert_eq!(
+            brand["sncr_suggestion"]["types"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(
+            brand["sncr_suggestion"]["portaria_check"]["result"],
+            "differs"
+        );
+        let differs = &capsule["divergences"]["sncr_types"]["differs_from_portaria"];
+        assert_eq!(differs.as_array().unwrap().len(), 1);
+        assert_eq!(differs[0]["registration"], "process:rev");
+        // An untyped brand follows the rule.
+        assert_eq!(
+            registration(capsule, "process:a")["sncr_suggestion"]["types"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            presentation(capsule, "25MG")["sncr_suggestion"]["types"],
+            serde_json::json!([])
+        );
     }
 
     #[test]

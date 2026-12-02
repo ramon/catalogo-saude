@@ -620,13 +620,14 @@ pub(crate) fn check_against_portaria(types: &Types, rule: &Suggestion) -> Check 
 ///
 /// `votes` has one item per registration with a declared type (its whole set
 /// of types is the option). `without_type` registrations vote with the Portaria
-/// reserve when `rule` resolves a non-empty set of types, and abstain otherwise.
+/// reserve when `rule` is resolved, including the empty set of types ("no
+/// special recipe", e.g. C4), and abstain otherwise.
 pub(crate) fn resolve_by_registrations(
     votes: &[Types],
     without_type: usize,
     rule: &Suggestion,
 ) -> Suggestion {
-    let reserve = rule.status == Status::Resolved && !rule.types.is_empty();
+    let reserve = rule.status == Status::Resolved;
     let fallback = if reserve { without_type } else { 0 };
     let mut options: BTreeMap<Types, (usize, usize)> = BTreeMap::new();
     for vote in votes.iter().filter(|vote| !vote.is_empty()) {
@@ -640,7 +641,7 @@ pub(crate) fn resolve_by_registrations(
         options.entry(rule.types.clone()).or_default().1 += fallback;
     }
     let matches = |option: &Types| match rule.status {
-        Status::Resolved => !rule.types.is_empty() && *option == rule.types,
+        Status::Resolved => *option == rule.types,
         Status::Indeterminate | Status::ByPresentation => option.is_subset(&rule.candidate_types),
         Status::None => false,
     };
@@ -1235,25 +1236,53 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_without_types_gives_no_reserve() {
+    fn a_rule_resolved_without_types_gives_the_empty_reserve() {
         let c4 = rule_for(&["C4"], &["substancia"], "COMPRIMIDO", None);
+        assert_eq!(c4.status, Status::Resolved);
+        assert!(c4.types.is_empty());
+        // 1 x 1 declared plus 3 untyped: the empty option coincides and wins.
         let result = resolve_by_registrations(&declared(&[(&["RCE"], 1), (&["NRA"], 1)]), 3, &c4);
-        assert_eq!(result.basis, "registrations_tie");
-        assert_eq!(result.counts.as_ref().unwrap().portaria_fallback, 0);
+        assert_eq!(result.status, Status::Resolved);
+        assert!(result.types.is_empty());
+        assert_eq!(result.basis, "registrations_portaria_tiebreak");
+        assert_eq!(result.counts, Some(counts_of(5, 2, 3, 3)));
+        assert_eq!(result.portaria_check.as_ref().unwrap().result, "agrees");
+        assert_eq!(
+            result.votes.unwrap()[0],
+            vote_of(&[], 3, 0, 3, true),
+            "the reserve option is the empty set"
+        );
+        // One declared type against one untyped registration is not a tie.
+        let one = resolve_by_registrations(&declared(&[(&["NRA"], 1)]), 1, &c4);
+        assert!(one.types.is_empty());
+        assert_eq!(one.basis, "registrations_portaria_tiebreak");
+        // Nobody declares a type: the rule itself, with the reserve votes published.
+        let none = resolve_by_registrations(&[], 3, &c4);
+        assert_eq!(none.basis, "portaria_344_list");
+        assert_eq!(none.counts, Some(counts_of(3, 0, 3, 3)));
+        assert_eq!(none.votes.unwrap(), vec![vote_of(&[], 3, 0, 3, true)]);
+        // Nobody is untyped: the declared type stands, with a warning.
+        let alone = resolve_by_registrations(&declared(&[(&["RCE"], 1)]), 0, &c4);
+        assert_eq!(alone.types, set(&["RCE"]));
+        assert_eq!(alone.basis, "registrations_unanimous");
+        assert_eq!(alone.portaria_check.as_ref().unwrap().result, "differs");
+        assert_eq!(alone.counts, Some(counts_of(1, 1, 0, 0)));
     }
 
     #[test]
     fn with_a_resolved_rule_and_an_untyped_registration_the_suggestion_is_the_rule() {
         for (rule, expected) in [
-            (c1(), "RCE"),
+            (c1(), &["RCE"][..]),
             (
                 rule_for(&["B1"], &["clonazepam"], "COMPRIMIDO", None),
-                "NRB",
+                &["NRB"],
             ),
             (
                 rule_for(&["A1"], &["morfina"], "SOLUCAO INJETAVEL", None),
-                "NRA",
+                &["NRA"],
             ),
+            // Resolved without an SNCR type: the suggestion is "no special recipe".
+            (rule_for(&["C4"], &["substancia"], "COMPRIMIDO", None), &[]),
         ] {
             let others = ["RCE", "NRA", "NRB", "NRB2", "RET"];
             for first in others {
@@ -1263,8 +1292,8 @@ mod tests {
                         let result = resolve_by_registrations(&votes, 1, &rule);
                         assert_eq!(
                             result.types,
-                            set(&[expected]),
-                            "{first}x{a} {second}x{b} against {expected}"
+                            set(expected),
+                            "{first}x{a} {second}x{b} against {expected:?}"
                         );
                     }
                 }
