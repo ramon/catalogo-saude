@@ -15,7 +15,7 @@ O médico escolhe o medicamento, depois a apresentação; o tipo de receita é s
 
 1. Criar um catálogo novo, `clinical_medicines` (saída `clinical-medicines/`), derivado em memória dos registros ativos de `medicines`, da lista DCB e das listas da Portaria 344. O catálogo `medicines` não muda (campos, lotes e ordem).
 2. Grupo = conjunto de substâncias + forma farmacêutica canônica.
-   - Substância: número DCB quando a denominação casa com a lista DCB (casamento por chave normalizada em camadas: exata, grafia, qualificador); sem casamento, o nome normalizado da fonte. Sais e hidratos são denominações DCB distintas e não são reduzidos à base.
+   - Substância: número DCB quando a denominação casa com a lista DCB (casamento por chave normalizada em camadas: exata, grafia, qualificador); sem casamento, o nome normalizado da fonte. Só entra no casamento número DCB formado apenas por dígitos; número repetido com nomes normalizados diferentes é conflito e nenhuma das denominações dele casa (ficam como nome da fonte). Sais e hidratos são denominações DCB distintas e não são reduzidos à base.
    - Forma: forma física declarada no registro (`CO_FORMA_FISICA`), canonicalizada só como chave de agrupamento por uma tabela revisável em `references/`; a via entra quando faz parte da forma (ex.: "SOLUCAO INJETAVEL"). Não há campo de via inferido, e grafias distintas da fonte ("SOLUCAO" e "SOLUCAO ORAL") não são unidas.
    - Regras revisáveis (formas, grafias de hidratação, forma do nome de sais, qualificadores) em `references/clinical_medicines.json`, cada entrada com justificativa. Seguindo o critério do ADR 0002, o arquivo fica fora da lista obrigatória de `reference_root()`: ausente ou inválido, só `clinical_medicines` falha.
    - Escopo: só registros ativos com princípio ativo.
@@ -49,7 +49,7 @@ As dependências do catálogo seguem o [ADR 0001](0001-dependencias-entre-catalo
 ## Consequências
 
 - O consumidor ganha uma entrada por medicamento clínico, com marcas vinculadas para busca e prescrição de marca.
-- O identificador muda quando muda a chave: alteração da tabela de formas ou de grafias, nova denominação DCB que passe a casar com uma substância antes sem casamento, ou mudança do conjunto de substâncias. Essas mudanças entram no CHANGELOG como alteração de identificadores.
+- O identificador muda quando muda a chave: alteração da tabela de formas ou de grafias, nova edição das fontes (Medicamentos ou DCB), nova denominação DCB que passe a casar com uma substância antes sem casamento, número DCB que passe a ter nomes conflitantes (as substâncias passam de `dcb:<n>` a `nome:<chave>`), ou mudança do conjunto de substâncias. Essas mudanças entram no CHANGELOG como alteração de identificadores.
 - Grafias de forma distintas na fonte ("SOLUCAO" e "SOLUCAO ORAL") e hidratos com número DCB próprio continuam em grupos separados: o catálogo não infere equivalências.
 - A sugestão é apoio à decisão: os campos de origem de cada registro continuam publicados para auditoria.
 - A sugestão respeita o cadastro de cada fabricante: escolhida a marca, vale o cadastro dela. Em "qualquer fabricante", a Portaria entra como voto dos registros sem tipo declarado e como desempate; um cadastro unânime (ou majoritário sem coincidência) que contraria a Portaria só vira a sugestão quando todos os registros do escopo declaram tipo, e sempre com aviso visível. A Portaria não impõe um tipo que nenhum registro do escopo indicou, nem por cadastro nem pela reserva.
