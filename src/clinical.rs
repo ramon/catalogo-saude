@@ -760,8 +760,7 @@ fn finalize_group(
     };
     let base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
     let has_no_list = base_rule.status == Status::None;
-    let dose_group =
-        base_rule.status == Status::Indeterminate && base_rule.basis == "portaria_344_dose";
+    let dose_group = base_rule.dose_dependent;
 
     // Concentrations of the group.
     let mut aggregates: BTreeMap<String, PresentationAggregate> = BTreeMap::new();

@@ -8,6 +8,22 @@ fn has_substance(ingredients: &BTreeSet<String>, substance: &str) -> bool {
     })
 }
 
+/// B1 substances that need the special control prescription (`RCE`) instead of
+/// the B notification (`NRB`).
+const B1_RCE_SUBSTANCES: [&str; 5] = [
+    "FENOBARBITAL",
+    "METILFENOBARBITAL",
+    "BARBITAL",
+    "BARBEXACLONA",
+    "PERAMPANEL",
+];
+
+fn is_b1_rce(ingredients: &BTreeSet<String>) -> bool {
+    B1_RCE_SUBSTANCES
+        .iter()
+        .any(|name| has_substance(ingredients, name))
+}
+
 // Evidence is limited to dosage forms/routes, never indication or product names.
 fn routes(forms: &BTreeSet<String>, presentations: &[Value]) -> (bool, bool) {
     let mut topical = false;
@@ -112,16 +128,7 @@ pub(crate) fn classify_prescriptions(
     if has_list("C3") {
         return BTreeSet::new();
     }
-    let b1_special = [
-        "FENOBARBITAL",
-        "METILFENOBARBITAL",
-        "BARBITAL",
-        "BARBEXACLONA",
-        "PERAMPANEL",
-    ]
-    .iter()
-    .any(|name| has_substance(ingredients, name));
-    if has_list("B1") && b1_special && lists.len() == 1 {
+    if has_list("B1") && is_b1_rce(ingredients) && lists.len() == 1 {
         return BTreeSet::from(["RCE"]);
     }
     if has_list("C2") {
@@ -166,16 +173,7 @@ pub(crate) fn classify_prescriptions(
                 result.insert("NRA");
             }
             "B1" => {
-                let special = [
-                    "FENOBARBITAL",
-                    "METILFENOBARBITAL",
-                    "BARBITAL",
-                    "BARBEXACLONA",
-                    "PERAMPANEL",
-                ]
-                .iter()
-                .any(|name| has_substance(ingredients, name));
-                result.insert(if special { "RCE" } else { "NRB" });
+                result.insert(if is_b1_rce(ingredients) { "RCE" } else { "NRB" });
             }
             "B2" => {
                 result.insert("NRB2");
@@ -255,6 +253,10 @@ pub(crate) struct Suggestion {
     pub(crate) candidate_types: Types,
     pub(crate) basis: &'static str,
     pub(crate) rules: Vec<String>,
+    /// Set by [`portaria_rule`] when a dose or formulation addendum leaves the
+    /// type undetermined without the evidence of a presentation. Internal: it is
+    /// not published.
+    pub(crate) dose_dependent: bool,
     pub(crate) votes: Option<Vec<Vote>>,
     pub(crate) counts: Option<Counts>,
     pub(crate) portaria_check: Option<Check>,
@@ -278,6 +280,7 @@ impl Suggestion {
             candidate_types,
             basis,
             rules,
+            dose_dependent: false,
             votes: None,
             counts: None,
             portaria_check: None,
@@ -550,22 +553,11 @@ pub(crate) fn portaria_rule(
             "C5" if systemic => Component::Resolved(types_of(&["RCE"])),
             "C5" => Component::Pending(types_of(&["RCE"])),
             "A1" | "A2" | "A3" => Component::Resolved(types_of(&["NRA"])),
-            "B1" => Component::Resolved(types_of(&[
-                if [
-                    "FENOBARBITAL",
-                    "METILFENOBARBITAL",
-                    "BARBITAL",
-                    "BARBEXACLONA",
-                    "PERAMPANEL",
-                ]
-                .iter()
-                .any(|name| has_substance(ingredients, name))
-                {
-                    "RCE"
-                } else {
-                    "NRB"
-                },
-            ])),
+            "B1" => Component::Resolved(types_of(&[if is_b1_rce(ingredients) {
+                "RCE"
+            } else {
+                "NRB"
+            }])),
             "B2" => Component::Resolved(types_of(&["NRB2"])),
             "C1" => Component::Resolved(types_of(&["RCE"])),
             // C4, D, E, F and precursors do not imply an SNCR recipe.
@@ -590,7 +582,9 @@ pub(crate) fn portaria_rule(
         Suggestion::resolved(resolved, basis, rules)
     } else {
         pending.extend(resolved);
-        Suggestion::indeterminate(pending, basis, rules)
+        let mut rule = Suggestion::indeterminate(pending, basis, rules);
+        rule.dose_dependent = by_dose;
+        rule
     }
 }
 
@@ -1037,6 +1031,39 @@ mod tests {
             )),
             set(&["NRA"])
         );
+    }
+
+    #[test]
+    fn only_an_undetermined_dose_addendum_marks_the_rule_as_dose_dependent() {
+        let flag = |lists: &[&str], ingredient: &str, form: &str, dose: Option<f64>| {
+            rule_for(lists, &[ingredient], form, dose).dose_dependent
+        };
+        // Tramadol without the dose of a presentation: the type depends on it.
+        assert!(flag(&["A2"], "cloridrato de tramadol", "COMPRIMIDO", None));
+        // The same addendum with the dose is resolved, so nothing depends on it.
+        assert!(!flag(
+            &["A2"],
+            "cloridrato de tramadol",
+            "COMPRIMIDO",
+            Some(50.0)
+        ));
+        // Plain oxycodone tablets resolve without a dose even though a row applies.
+        assert!(!flag(
+            &["A1"],
+            "cloridrato de oxicodona",
+            "COMPRIMIDO",
+            None
+        ));
+        assert!(flag(
+            &["A1"],
+            "cloridrato de oxicodona",
+            "COMPRIMIDO DE LIBERACAO PROLONGADA",
+            None
+        ));
+        // A route-dependent list is undetermined but not dose dependent.
+        assert!(!flag(&["C5"], "substancia", "SOLUCAO", None));
+        assert!(!flag(&["C1"], "buspirona", "COMPRIMIDO", None));
+        assert!(!flag(&[], "amoxicilina", "COMPRIMIDO", None));
     }
 
     #[test]
