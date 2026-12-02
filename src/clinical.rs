@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
     fs,
     path::Path,
@@ -968,12 +968,15 @@ fn finalize_group(
                 "expected": lists_json(&lists),
             }));
         }
+        // The set only answers "seen already" in constant time; the vector keeps the
+        // order of the presentations.
         let mut concentrations = Vec::new();
+        let mut seen_concentrations = HashSet::new();
         for &presentation in &member.presentations {
             if let Some(text) = registration.presentations()[presentation]["concentration"].as_str()
             {
                 let text = text.trim().to_string();
-                if !text.is_empty() && !concentrations.contains(&text) {
+                if !text.is_empty() && seen_concentrations.insert(text.clone()) {
                     concentrations.push(text);
                 }
             }
@@ -2290,8 +2293,48 @@ mod tests {
 
     #[test]
     fn a_dose_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
-        // Dose groups vote per presentation, which needs the position of each member.
+        // Covers the per-presentation vote of a dose group, whose cost is dominated
+        // by `keys_of`. A linear scan in `member_position` (about 2 x 10^8
+        // comparisons at this size) would stay under the limit, so the time limit
+        // does not protect it.
         assert_large_group_is_built_in_linear_time("cloridrato de tramadol", &["A2"]);
+    }
+
+    #[test]
+    fn a_registration_with_twenty_thousand_distinct_concentrations_is_built_in_linear_time() {
+        let mut offered = (0..20_000)
+            .map(|index| format!("{} MG", index + 1))
+            .collect::<Vec<_>>();
+        // Repeats, with and without padding, must not be published twice.
+        offered.push("5 MG".to_string());
+        offered.push(" 7 MG ".to_string());
+        let presentations = offered
+            .iter()
+            .map(|concentration| (concentration.as_str(), "Comprimido"))
+            .collect::<Vec<_>>();
+        let rows = [medicine(
+            "process:a",
+            "A",
+            "amoxicilina",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &presentations,
+        )];
+        let started = std::time::Instant::now();
+        let built = build_with(&rows);
+        let elapsed = started.elapsed();
+        let published = built.groups[0]["registrations"][0]["concentrations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(published.len(), 20_000);
+        assert_eq!(published[0], "1 MG");
+        assert_eq!(published[19_999], "20000 MG");
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "building took {elapsed:?}"
+        );
     }
 
     #[test]
