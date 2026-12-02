@@ -253,9 +253,11 @@ pub(crate) struct Suggestion {
     pub(crate) candidate_types: Types,
     pub(crate) basis: &'static str,
     pub(crate) rules: Vec<String>,
-    /// Set by [`portaria_rule`] when a dose or formulation addendum leaves the
-    /// type undetermined without the evidence of a presentation. Internal: it is
-    /// not published.
+    /// Set by [`portaria_rule`] when a dose or formulation addendum applies to the
+    /// substance and leaves the rule undetermined for the evidence it was given.
+    /// It marks the group as one with a dose rule, whether or not the dose of a
+    /// presentation can settle it (addenda that never resolve, as for propiram,
+    /// are included). Internal: it is not published.
     pub(crate) dose_dependent: bool,
     pub(crate) votes: Option<Vec<Vote>>,
     pub(crate) counts: Option<Counts>,
@@ -1034,10 +1036,12 @@ mod tests {
     }
 
     #[test]
-    fn only_an_undetermined_dose_addendum_marks_the_rule_as_dose_dependent() {
+    fn a_dose_or_formulation_addendum_left_undetermined_marks_the_rule_as_dose_dependent() {
         let flag = |lists: &[&str], ingredient: &str, form: &str, dose: Option<f64>| {
             rule_for(lists, &[ingredient], form, dose).dose_dependent
         };
+        // An addendum that never resolves is dose dependent for any dose.
+        assert!(flag(&["A2"], "propiram", "COMPRIMIDO", Some(50.0)));
         // Tramadol without the dose of a presentation: the type depends on it.
         assert!(flag(&["A2"], "cloridrato de tramadol", "COMPRIMIDO", None));
         // The same addendum with the dose is resolved, so nothing depends on it.
