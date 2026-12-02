@@ -1166,6 +1166,7 @@ mod tests {
             list("A2", &["tramadol"]),
             list("B1", &["fenobarbital"]),
             list("C3", &["lenalidomida"]),
+            list("A1", &["oxicodona"]),
         ])
     }
 
@@ -1183,6 +1184,7 @@ mod tests {
             dcb_row("2050", "fenobarbital", &["B1"]),
             dcb_row("100", "amoxicilina", &[]),
             dcb_row("4100", "lenalidomida", &["C3"]),
+            dcb_row("5000", "cloridrato de oxicodona", &["A1"]),
         ]
     }
 
@@ -1750,6 +1752,70 @@ mod tests {
         assert_eq!(item["votes"], serde_json::json!([]));
     }
 
+    fn oxycodone(id: &str, form: &str, concentration: &str) -> Value {
+        medicine(
+            id,
+            &id.to_uppercase(),
+            "cloridrato de oxicodona",
+            &[form],
+            &[],
+            &["A1"],
+            &[],
+            &[(concentration, form)],
+        )
+    }
+
+    #[test]
+    fn plain_oxycodone_tablets_have_no_dose_rule_and_inherit_the_group() {
+        // The addendum only concerns controlled release: plain tablets are NRA at any dose.
+        let groups = groups_of(&[
+            oxycodone("process:o1", "COMPRIMIDO", "10 MG"),
+            oxycodone("process:o2", "COMPRIMIDO", "80 MG"),
+        ]);
+        let tablet = group(&groups, "dcb:5000|COMPRIMIDO");
+        assert_eq!(tablet["portaria_rule"]["status"], "resolved");
+        assert_eq!(tablet["portaria_rule"]["types"], serde_json::json!(["NRA"]));
+        assert_eq!(tablet["portaria_rule"]["basis"], "portaria_344_dose");
+        assert_eq!(
+            tablet["sncr_suggestion"]["types"],
+            serde_json::json!(["NRA"])
+        );
+        for key in ["10MG", "80MG"] {
+            let item = presentation(tablet, key);
+            assert_eq!(item["portaria_rule"]["types"], serde_json::json!(["NRA"]));
+            assert_eq!(item["sncr_suggestion"]["types"], serde_json::json!(["NRA"]));
+            assert_eq!(item["sncr_suggestion"]["basis"], "portaria_344_dose");
+        }
+    }
+
+    #[test]
+    fn controlled_release_oxycodone_is_decided_by_dose_and_prolonged_release_is_not() {
+        let groups = groups_of(&[
+            oxycodone("process:c1", "COMPRIMIDO DE LIBERACAO CONTROLADA", "20 MG"),
+            oxycodone("process:c2", "COMPRIMIDO DE LIBERACAO CONTROLADA", "80 MG"),
+            oxycodone("process:p1", "COMPRIMIDO DE LIBERACAO PROLONGADA", "20 MG"),
+        ]);
+        let controlled = group(&groups, "dcb:5000|COMPRIMIDO DE LIBERACAO CONTROLADA");
+        assert_eq!(controlled["portaria_rule"]["status"], "by_presentation");
+        assert_eq!(controlled["sncr_suggestion"]["status"], "by_presentation");
+        for (key, expected) in [("20MG", "RCE"), ("80MG", "NRA")] {
+            assert_eq!(
+                presentation(controlled, key)["sncr_suggestion"]["types"],
+                serde_json::json!([expected]),
+                "{key}"
+            );
+        }
+        let prolonged = group(&groups, "dcb:5000|COMPRIMIDO DE LIBERACAO PROLONGADA");
+        assert_eq!(prolonged["portaria_rule"]["status"], "by_presentation");
+        let item = presentation(prolonged, "20MG");
+        assert_eq!(item["portaria_rule"]["status"], "indeterminate");
+        assert_eq!(item["sncr_suggestion"]["status"], "indeterminate");
+        assert_eq!(
+            item["sncr_suggestion"]["candidate_types"],
+            serde_json::json!(["NRA", "RCE"])
+        );
+    }
+
     #[test]
     fn registrations_without_a_type_abstain_under_an_indeterminate_rule() {
         let mut rows = tramadol_rows();
@@ -2040,6 +2106,50 @@ mod tests {
         // Without a declared form, the single form of the presentations is used.
         let (assigned, _) = assign_presentations(&forms(&["Comprimido", ""]), &BTreeSet::new());
         assert_eq!(assigned["COMPRIMIDO"], [0, 1]);
+    }
+
+    #[test]
+    fn presentations_without_a_form_follow_the_rules_of_assignment() {
+        let forms = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let unknown = |names: &[Option<&str>]| {
+            names
+                .iter()
+                .map(|name| name.map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        // No form anywhere in the registration: the unknown form takes them all.
+        let (assigned, unassigned) = assign_presentations(&unknown(&[None, None]), &forms(&[]));
+        assert_eq!(
+            assigned,
+            BTreeMap::from([(UNKNOWN_FORM.to_string(), vec![0, 1])])
+        );
+        assert!(unassigned.is_empty());
+        // One own form and none declared: the form of the presentations.
+        let (assigned, unassigned) =
+            assign_presentations(&unknown(&[Some("COMPRIMIDO"), None]), &forms(&[]));
+        assert_eq!(
+            assigned,
+            BTreeMap::from([("COMPRIMIDO".to_string(), vec![0, 1])])
+        );
+        assert!(unassigned.is_empty());
+        // Several own forms and none declared: the presentation cannot choose.
+        let (assigned, unassigned) = assign_presentations(
+            &unknown(&[Some("COMPRIMIDO"), Some("CAPSULA"), None]),
+            &forms(&[]),
+        );
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(unassigned, vec![2]);
+        // One declared form: the presentation without a form takes it.
+        let (assigned, _) = assign_presentations(&unknown(&[None]), &forms(&["CAPSULA DURA"]));
+        assert_eq!(
+            assigned,
+            BTreeMap::from([("CAPSULA DURA".to_string(), vec![0])])
+        );
+        // Several declared forms: it stays unassigned.
+        let (assigned, unassigned) =
+            assign_presentations(&unknown(&[None]), &forms(&["CAPSULA DURA", "SOLUCAO"]));
+        assert!(assigned.is_empty());
+        assert_eq!(unassigned, vec![0]);
     }
 
     #[test]
