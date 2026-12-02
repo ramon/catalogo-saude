@@ -144,11 +144,21 @@ pub(crate) struct SubstanceIndex<'r> {
     exact: HashMap<String, BTreeSet<String>>,
     spelling: HashMap<String, BTreeSet<String>>,
     qualifier: HashMap<String, BTreeSet<String>>,
+    conflicts: BTreeSet<String>,
+}
+
+/// A DCB number is digits only: it becomes part of the group key
+/// (`dcb:<number>`), whose separators must not appear inside it.
+fn is_dcb_number(number: &str) -> bool {
+    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 impl<'r> SubstanceIndex<'r> {
-    /// Rows with an empty `dcb_number` are ignored; rows with the same number
-    /// count once (the DCB keeps duplicates and only warns about them).
+    /// Rows without a valid number (digits only) or without a name are ignored;
+    /// rows with the same number and the same name count once (the DCB keeps
+    /// duplicates and only warns about them). A number repeated with different
+    /// names is a conflict: it is not indexed, so its names stay unmatched
+    /// instead of merging two substances into one group.
     pub(crate) fn new(rules: &'r MatchRules, dcb_rows: &[Value]) -> Self {
         let mut index = Self {
             rules,
@@ -156,11 +166,27 @@ impl<'r> SubstanceIndex<'r> {
             exact: HashMap::new(),
             spelling: HashMap::new(),
             qualifier: HashMap::new(),
+            conflicts: BTreeSet::new(),
         };
+        let mut names: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut usable = Vec::new();
         for row in dcb_rows {
             let number = row["dcb_number"].as_str().unwrap_or_default().trim();
             let name = row["name"].as_str().unwrap_or_default();
-            if number.is_empty() || normalize_text(name).is_empty() {
+            let normalized = normalize_text(name);
+            if !is_dcb_number(number) || normalized.is_empty() {
+                continue;
+            }
+            names.entry(number).or_default().insert(normalized);
+            usable.push((number, name, row));
+        }
+        index.conflicts = names
+            .iter()
+            .filter(|(_, names)| names.len() > 1)
+            .map(|(number, _)| number.to_string())
+            .collect();
+        for (number, name, row) in usable {
+            if index.conflicts.contains(number) {
                 continue;
             }
             index
@@ -188,6 +214,11 @@ impl<'r> SubstanceIndex<'r> {
             }
         }
         index
+    }
+
+    /// Numbers that appear in the DCB with more than one name; they are not matched.
+    pub(crate) fn conflicting_numbers(&self) -> &BTreeSet<String> {
+        &self.conflicts
     }
 
     pub(crate) fn find(&self, name: &str) -> SubstanceMatch<'_> {
@@ -279,6 +310,68 @@ mod tests {
             rules.spelling_key("X triidratado")
         );
         assert_eq!(rules.spelling_key("X tri-hidratada"), "X TRIIDRATADO");
+    }
+
+    #[test]
+    fn a_number_repeated_with_different_names_is_a_conflict_and_matches_nothing() {
+        let rules = rules();
+        let dcb = [
+            row("1", "morfina", &["A1"]),
+            row("1", "paracetamol", &[]),
+            row("2", "amoxicilina", &[]),
+        ];
+        let index = SubstanceIndex::new(&rules, &dcb);
+        assert_eq!(
+            index.conflicting_numbers(),
+            &BTreeSet::from(["1".to_string()])
+        );
+        assert_eq!(matched(&index, "morfina"), (MatchLayer::Unmatched, None));
+        assert_eq!(
+            matched(&index, "paracetamol"),
+            (MatchLayer::Unmatched, None)
+        );
+        assert_eq!(
+            matched(&index, "amoxicilina"),
+            (MatchLayer::Exact, Some("2"))
+        );
+    }
+
+    #[test]
+    fn a_number_repeated_with_the_same_name_is_not_a_conflict() {
+        let rules = rules();
+        let dcb = [
+            row("1", "Morfina", &["A1"]),
+            row("1", "MORFINA", &["A1"]),
+            row(" 1 ", "morfína", &["A1"]),
+        ];
+        let index = SubstanceIndex::new(&rules, &dcb);
+        assert!(index.conflicting_numbers().is_empty());
+        assert_eq!(matched(&index, "morfina"), (MatchLayer::Exact, Some("1")));
+    }
+
+    #[test]
+    fn only_digit_numbers_are_indexed() {
+        let rules = rules();
+        let dcb = [
+            row("1+2", "morfina", &[]),
+            row("3|4", "codeína", &[]),
+            row("5a", "tramadol", &[]),
+            row("", "diazepam", &[]),
+            row("٣", "lorazepam", &[]),
+            row("06", "amoxicilina", &[]),
+        ];
+        let index = SubstanceIndex::new(&rules, &dcb);
+        for name in ["morfina", "codeína", "tramadol", "diazepam", "lorazepam"] {
+            assert_eq!(
+                matched(&index, name),
+                (MatchLayer::Unmatched, None),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            matched(&index, "amoxicilina"),
+            (MatchLayer::Exact, Some("06"))
+        );
     }
 
     #[test]

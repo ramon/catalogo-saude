@@ -455,6 +455,8 @@ pub(crate) struct Summary {
     pub(crate) fully_matched_registrations: usize,
     pub(crate) unassigned_presentations: usize,
     pub(crate) groups_with_divergence: usize,
+    /// DCB numbers repeated with different names; they match nothing.
+    pub(crate) dcb_conflicts: usize,
 }
 
 impl Summary {
@@ -464,8 +466,16 @@ impl Summary {
             .map(|layer| format!("{layer} {}", self.mentions.get(layer).copied().unwrap_or(0)))
             .collect::<Vec<_>>()
             .join(", ");
+        let conflicts = if self.dcb_conflicts > 0 {
+            format!(
+                "; {} números DCB repetidos com nomes diferentes (não casam com nenhuma substância)",
+                self.dcb_conflicts
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência",
+            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência{conflicts}",
             self.registrations,
             self.groups,
             self.fully_matched_registrations,
@@ -492,7 +502,10 @@ pub(crate) fn build(
     rules: &ClinicalRules,
 ) -> Result<Built, Box<dyn Error>> {
     let index = SubstanceIndex::new(rules.matching(), dcb);
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        dcb_conflicts: index.conflicting_numbers().len(),
+        ..Summary::default()
+    };
     let mut registrations = Vec::with_capacity(inputs.len());
     for row in inputs {
         let names = split_ingredients(row["active_ingredients"].as_str().unwrap_or_default());
@@ -2157,6 +2170,50 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(20),
             "building took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_dcb_number_with_two_names_is_reported_and_keeps_the_substances_apart() {
+        let rules = load_rules(repository_root()).unwrap();
+        let rows = [
+            medicine(
+                "process:m",
+                "M",
+                "morfina",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            medicine(
+                "process:p",
+                "P",
+                "paracetamol",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+        ];
+        let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+        let dcb = [
+            dcb_row("1", "morfina", &["A1"]),
+            dcb_row("1", "paracetamol", &[]),
+        ];
+        let built = build(&inputs, &dcb, &classifier(), &rules).unwrap();
+        assert_eq!(built.summary.dcb_conflicts, 1);
+        assert!(built.summary.log_line().contains("1 números DCB repetidos"));
+        let keys = built
+            .groups
+            .iter()
+            .map(|group| group["key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            ["nome:MORFINA|COMPRIMIDO", "nome:PARACETAMOL|COMPRIMIDO"]
         );
     }
 
