@@ -53,8 +53,10 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   `N-oxi<base>` quando a base é nome listado. Num par curado no código, hoje só
   A1 `N-oxicodeína` com A2 `codeína`, esse N-óxido prevalece sobre a base nos
   derivados (`cloridrato de óxido de codeína` é A1, não A1 e A2). Fora isso,
-  nomes de listas diferentes que se contêm somam as listas, e cada lista aplica
-  as suas exceções antes de procurar os nomes. A grafia `di-hidro` da DCB,
+  nomes de listas diferentes que se contêm somam as listas, inclusive na forma
+  nua `óxido de <base>` de um par não curado (`óxido de metadona` com
+  `N-oximetadona` numa lista menos restritiva soma a A1 da metadona), e cada
+  lista aplica as suas exceções antes de procurar os nomes. A grafia `di-hidro` da DCB,
   inclusive com hífens Unicode, passa a casar com a `diidro` da Portaria,
   inclusive no adendo de dose da di-hidrocodeína. Medido sobre as mesmas fontes
   (coleta de 2026-11-11 e DCB de 2026-11-30), contra a versão anterior:
