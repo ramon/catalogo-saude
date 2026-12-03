@@ -72,8 +72,12 @@ fn prescription_kind(text: &str) -> Option<String> {
 /// `(list of the N-oxide, base, list of the base)`. In a derivative, the
 /// N-oxide name of the first list hides the base name of the last one:
 /// `cloridrato de óxido de codeína` is A1 (`N-oxicodeína`), not also A2
-/// (`codeína`). Any other pair of lists adds up the lists of a derivative
-/// and is logged; a new pair is added here after review (ADR 0004).
+/// (`codeína`). Any other pair of lists adds up the lists of a derivative,
+/// and of the bare `óxido de <base>`, and is logged; a new pair is added
+/// here after review. It is a constant, not a discarded idea or a data
+/// file: it ranks two names the Portaria itself lists (`N-oxicodeína`,
+/// `codeína`), so it excludes nothing and needs no versioned reference
+/// file. Its support (1961 Convention) is recorded in ADR 0004, decision 2.
 const CURATED_N_OXIDE_PAIRS: &[(&str, &str, &str)] = &[("A1", "CODEINA", "A2")];
 
 fn is_curated_n_oxide_pair(oxide_list: &str, base: &str, base_list: &str) -> bool {
@@ -97,7 +101,9 @@ pub(crate) struct PortariaClassifier {
     lists: Vec<ControlledList>,
     /// Every name listed in any active list, used to give a nominal listing
     /// precedence over a derivative match. Computed once because the DCB
-    /// catalog classifies thousands of denominations.
+    /// catalog classifies thousands of denominations. The generated bare
+    /// name of an uncurated N-oxide pair is left out, so it adds up the
+    /// lists of its base like its salts do.
     exact_names: BTreeSet<String>,
 }
 
@@ -211,7 +217,19 @@ impl PortariaClassifier {
             .iter()
             .flat_map(|list| list.names.iter().cloned())
             .collect();
-        let classifier = Self { lists, exact_names };
+        let mut classifier = Self { lists, exact_names };
+        // The bare generated name of an uncurated pair is not a nominal
+        // listing: like its salts, it adds up the base's lists (the pair is
+        // logged below). A name the Portaria writes itself stays exact.
+        let summed = classifier
+            .uncurated_cross_list_n_oxides()
+            .into_iter()
+            .map(|(alias, ..)| alias)
+            .filter(|alias| !listed.contains(alias))
+            .collect::<Vec<_>>();
+        for alias in summed {
+            classifier.exact_names.remove(&alias);
+        }
         classifier.log_cross_list_n_oxides();
         classifier
     }
@@ -905,6 +923,10 @@ mod tests {
             set(&["A2", "B1"])
         );
         assert_eq!(
+            lists_of(&classifier, "óxido de codeína"),
+            set(&["A2", "B1"])
+        );
+        assert_eq!(
             classifier.uncurated_cross_list_n_oxides(),
             vec![(
                 "OXIDO DE CODEINA".to_string(),
@@ -937,6 +959,10 @@ mod tests {
             let found = lists_of(&classifier, "cloridrato de óxido de metadona");
             assert!(found.contains("A1"), "{code}: {found:?}");
             assert_eq!(found, set(&["A1", code]), "{code}");
+            // The bare form is the generated alias itself: the lists add up
+            // as they do for its salts, the base is not dropped.
+            let bare = lists_of(&classifier, "óxido de metadona");
+            assert_eq!(bare, set(&["A1", code]), "{code}: bare form");
         }
     }
 
