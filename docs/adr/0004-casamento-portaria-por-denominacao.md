@@ -7,7 +7,6 @@
   - [0002](0002-legendas-regulatorias-versionadas-com-fonte.md): referência regulatória versionada com fonte por entrada.
   - [0003](0003-catalogo-medicamentos-clinicos-agrupados.md): o clínico usa `classify_substances`. A decisão 6 precisa o que é "substância única" na regra de dose, sem substituir o 0003.
 
-
 ## Contexto
 
 `PortariaClassifier` (`src/portaria.rs`) é a regra única que dá `portaria_344_lists` a três catálogos:
@@ -46,7 +45,7 @@ Uma restrição por posição (aceitar o nome-base só no fim, depois de "de", o
    - A equivalência é derivada do texto da própria Portaria, como os nomes alternativos entre parênteses.
    - A Convenção de 1961 a apoia para a codeína.
 3. **Nome listado mais longo.**
-   - No casamento por derivado, quando dois nomes listados aparecem no ingrediente e um está contido no outro (`codeína` dentro de `óxido de codeína`), vale só o mais longo.
+   - No casamento por derivado, quando dois nomes listados aparecem no ingrediente e um está contido no outro (`codeína` dentro de `óxido de codeína`), vale só o mais longo. Só disputam o trecho os nomes das listas com adendo de sais, as mesmas que casam por derivado; as exclusões `EXCETO` e de isômeros registrados continuam valendo por lista, antes dos trechos.
    - A precedência do nome listado sobre o derivado, que já existia para o nome inteiro, passa a valer também para o trecho.
 4. **Pró-fármacos e conjugados continuam casando pela base.**
    - Sem fonte normativa, nenhuma exclusão é criada. O falso positivo pede receita a mais; o falso negativo dispensaria controle.
