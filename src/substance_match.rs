@@ -84,6 +84,30 @@ impl MatchRules {
             .join(" ")
     }
 
+    /// Layer 2 without the trailing hydration qualifiers (`HEMIIDRATADO`,
+    /// `HIDRATADO`, `ANIDRO`), so a hydrate and the same salt written without
+    /// a qualifier share a key. It never reduces a salt to its base, and it is
+    /// not used to group or identify anything: the dose rule counts substances
+    /// with it (an association is not one substance, a hydrate of a salt is).
+    pub(crate) fn hydration_free_key(&self, text: &str) -> String {
+        let key = self.spelling_key(text);
+        let mut tokens = key.split_whitespace().collect::<Vec<_>>();
+        while tokens.len() > 1 && tokens.last().is_some_and(|token| self.is_hydration(token)) {
+            tokens.pop();
+        }
+        tokens.join(" ")
+    }
+
+    /// A layer 2 token that only says how hydrated the substance is.
+    fn is_hydration(&self, token: &str) -> bool {
+        token == "ANIDRO"
+            || is_hydrate(token)
+            || self
+                .hydrate_prefixes
+                .iter()
+                .any(|prefix| token.strip_prefix(prefix.as_str()) == Some("IDRATADO"))
+    }
+
     fn hydrate_prefix_of(&self, token: &str) -> Option<&str> {
         self.hydrate_prefixes.iter().find_map(|prefix| {
             let rest = token.strip_prefix(prefix.as_str())?;
@@ -294,6 +318,42 @@ mod tests {
     fn matched<'a>(index: &'a SubstanceIndex, name: &str) -> (MatchLayer, Option<&'a str>) {
         let found = index.find(name);
         (found.layer, found.entry.map(|entry| entry.number.as_str()))
+    }
+
+    #[test]
+    fn hydration_free_key_drops_trailing_hydration_qualifiers() {
+        let rules = rules();
+        let codeine = rules.hydration_free_key("fosfato de codeína");
+        assert_eq!(codeine, "FOSFATO DE CODEINA");
+        for name in [
+            "fosfato de codeína hemi-hidratado",
+            "fosfato de codeína hemiidratado",
+            "fosfato de codeína hemi hidratado",
+            "fosfato de codeína hidratado",
+            "fosfato de codeína anidro",
+            "fosfato de codeína anidra",
+        ] {
+            assert_eq!(rules.hydration_free_key(name), codeine, "{name}");
+        }
+        assert_eq!(
+            rules.hydration_free_key("cafeína anidra"),
+            rules.hydration_free_key("cafeína")
+        );
+        // A salt and its base stay distinct, and so do different substances.
+        assert_ne!(
+            rules.hydration_free_key("cloridrato de tramadol"),
+            rules.hydration_free_key("tramadol")
+        );
+        assert_ne!(
+            rules.hydration_free_key("paracetamol"),
+            rules.hydration_free_key("fosfato de codeína")
+        );
+        // Only trailing qualifiers go, and never the whole text.
+        assert_eq!(
+            rules.hydration_free_key("sulfato anidro de exemplo"),
+            "SULFATO ANIDRO DE EXEMPLO"
+        );
+        assert_eq!(rules.hydration_free_key("anidro"), "ANIDRO");
     }
 
     #[test]
