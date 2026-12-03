@@ -17,11 +17,14 @@ pub(crate) fn normalize_text(text: &str) -> String {
 
 /// Comparison key for names: `normalize_text` after joining the `di-hidro`
 /// spelling to the `diidro` the Portaria uses (a hyphen and `h` between
-/// letters are dropped). Digits before the hyphen (`2-hidroxi`) and other
-/// letters after it (`n-oxicodeína`) are not touched.
+/// letters are dropped). The hyphen is the ASCII one or a Unicode look-alike
+/// that other sources paste in: U+2010, U+2011, U+2012, U+2013 and U+2212.
+/// Digits before the hyphen (`2-hidroxi`) and other letters after it
+/// (`n-oxicodeína`) are not touched.
 pub(crate) fn match_key(text: &str) -> String {
-    static HYPHEN_H: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(\p{L})-h(\p{L})").unwrap());
+    static HYPHEN_H: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\p{L})[-\u{2010}\u{2011}\u{2012}\u{2013}\u{2212}]h(\p{L})").unwrap()
+    });
     normalize_text(&HYPHEN_H.replace_all(text, "$1$2"))
 }
 
@@ -917,6 +920,24 @@ mod tests {
         for name in ["morfina glicoronida", "morfina glicuronida"] {
             assert_eq!(lists_of(&classifier, name), set(&["A1"]), "{name:?}");
         }
+    }
+
+    #[test]
+    fn match_key_joins_every_unicode_hyphen() {
+        // U+2010 hyphen, U+2011 non-breaking hyphen, U+2012 figure dash,
+        // U+2013 en dash and U+2212 minus sign, as pasted from other sources.
+        for hyphen in [
+            '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2212}',
+        ] {
+            assert_eq!(
+                match_key(&format!("di{hyphen}hidrocodeína")),
+                "DIIDROCODEINA",
+                "U+{:04X}",
+                hyphen as u32
+            );
+        }
+        // A dash between digits or after a digit is still not joined.
+        assert_eq!(match_key("2\u{2013}hidroxietil"), "2 HIDROXIETIL");
     }
 
     #[test]
