@@ -377,6 +377,10 @@ mod tests {
             ("codeína", &["A2"]),                           // 2545, 76-57-3
             ("fosfato de codeína", &["A2"]),                // 2557, 52-28-8
             ("fosfato de codeína hemi-hidratado", &["A2"]), // 10802, 41444-62-6
+            // The N-oxides as the Portaria lists them, and a named prodrug.
+            ("N-oxicodeína", &["A1"]),     // item 73 of the A1
+            ("N-oximorfina", &["A1"]),     // A1
+            ("lisdexanfetamina", &["A3"]), // item 11 of the A3
             // Case 1: the Portaria lists the N-oxide as "N-oxicodeína" (A1).
             ("óxido de codeína", &["A1"]), // 2560, 3688-65-1
             // Cases 2 to 6: no Anvisa source says the base name does not apply,
@@ -635,6 +639,33 @@ mod tests {
                 .classify_substances(&set(&["isômero de exemplo"]))
                 .is_empty()
         );
+    }
+
+    /// `match_key` changes a listed name only in the F1 and F2 lists (chemical
+    /// names such as `BETA-HIDROXI…`); the names that matter for controlled
+    /// medicines are spelled `diidro…` in the Portaria and are not affected.
+    #[test]
+    fn match_key_changes_listed_names_only_in_f1_and_f2() {
+        let lists = crate::anvisa::normalize_portaria(REAL_PORTARIA).unwrap();
+        let parenthetical = Regex::new(r"^([^()]+)\(([[:alpha:] -]{3,})\)$").unwrap();
+        let mut changed = BTreeSet::new();
+        for list in &lists {
+            for entry in list["entries"].as_array().into_iter().flatten() {
+                let name = entry["name"].as_str().unwrap_or_default();
+                let mut raws = vec![name.to_string()];
+                raws.extend(name.split(" ou ").map(String::from));
+                if let Some(alias) = parenthetical.captures(name) {
+                    raws.extend([alias[1].to_string(), alias[2].to_string()]);
+                }
+                for alias in entry["aliases"].as_array().into_iter().flatten() {
+                    raws.extend(alias.as_str().map(String::from));
+                }
+                if raws.iter().any(|raw| normalize_text(raw) != match_key(raw)) {
+                    changed.insert(list["code"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        assert_eq!(changed, set(&["F1", "F2"]));
     }
 
     fn entries(code: &str, names: &[&str], addendum: &str) -> Value {
