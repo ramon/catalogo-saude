@@ -55,7 +55,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   derivados (`cloridrato de óxido de codeína` é A1, não A1 e A2). Fora isso,
   nomes de listas diferentes que se contêm somam as listas, inclusive na forma
   nua `óxido de <base>` de um par não curado (`óxido de metadona` com
-  `N-oximetadona` numa lista menos restritiva soma a A1 da metadona), e cada
+  `N-oximetadona` numa lista menos restritiva soma a A1 da metadona e a lista do N-óxido), e cada
   lista aplica as suas exceções antes de procurar os nomes. A grafia `di-hidro` da DCB,
   inclusive com hífens Unicode, passa a casar com a `diidro` da Portaria,
   inclusive no adendo de dose da di-hidrocodeína. Medido sobre as mesmas fontes

@@ -74,10 +74,10 @@ fn prescription_kind(text: &str) -> Option<String> {
 /// `cloridrato de óxido de codeína` is A1 (`N-oxicodeína`), not also A2
 /// (`codeína`). Any other pair of lists adds up the lists of a derivative,
 /// and of the bare `óxido de <base>`, and is logged; a new pair is added
-/// here after review. It is a constant, not a discarded idea or a data
-/// file: it ranks two names the Portaria itself lists (`N-oxicodeína`,
-/// `codeína`), so it excludes nothing and needs no versioned reference
-/// file. Its support (1961 Convention) is recorded in ADR 0004, decision 2.
+/// here after review. It lives in code, not in a data file: it ranks two
+/// names the Portaria itself lists (`N-oxicodeína`, `codeína`), so it
+/// excludes nothing and needs no sourced exclusions file (ADR 0004,
+/// decisions 2 and 3). Its support (1961 Convention) is in decision 2.
 const CURATED_N_OXIDE_PAIRS: &[(&str, &str, &str)] = &[("A1", "CODEINA", "A2")];
 
 fn is_curated_n_oxide_pair(oxide_list: &str, base: &str, base_list: &str) -> bool {
