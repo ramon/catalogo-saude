@@ -351,7 +351,8 @@ impl Suggestion {
 
 /// What the dose-dependent addenda need to know about a presentation.
 pub(crate) struct DoseEvidence<'a> {
-    /// Number of substances of the group (an association is never resolved).
+    /// Number of distinct substances of the group, hydrates of one salt counted
+    /// once (an association is never resolved).
     pub(crate) substances: usize,
     /// Canonical dosage form of the group.
     pub(crate) form: &'a str,
