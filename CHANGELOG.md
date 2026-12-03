@@ -50,13 +50,14 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Casamento por denominação com as listas da Portaria 344 (regra compartilhada
   por `medicines`, `dcb` e `clinical_medicines`, ADR 0004). Uma equivalência
   nova: `óxido de <base>` vale como o N-óxido que a Portaria lista como
-  `N-oxi<base>` quando a base é nome listado, e esse N-óxido prevalece sobre a
-  sua base nos derivados (`cloridrato de óxido de codeína` é A1, não A1 e A2).
-  Fora isso, nomes de listas diferentes que se contêm somam as listas, e cada
-  lista aplica as suas exceções antes de procurar os nomes. A grafia `di-hidro`
-  da DCB, inclusive com hífens Unicode, passa a casar com a `diidro` da Portaria, inclusive no adendo de dose da
-  di-hidrocodeína. Medido sobre as mesmas fontes (coleta de 2026-11-11 e DCB de
-  2026-11-30), contra a versão anterior:
+  `N-oxi<base>` quando a base é nome listado. Num par curado no código, hoje só
+  A1 `N-oxicodeína` com A2 `codeína`, esse N-óxido prevalece sobre a base nos
+  derivados (`cloridrato de óxido de codeína` é A1, não A1 e A2). Fora isso,
+  nomes de listas diferentes que se contêm somam as listas, e cada lista aplica
+  as suas exceções antes de procurar os nomes. A grafia `di-hidro` da DCB,
+  inclusive com hífens Unicode, passa a casar com a `diidro` da Portaria,
+  inclusive no adendo de dose da di-hidrocodeína. Medido sobre as mesmas fontes
+  (coleta de 2026-11-11 e DCB de 2026-11-30), contra a versão anterior:
   - `dcb`: 13 de 12.760 denominações mudam em `portaria_344_lists`.
     `óxido de codeína` passa de `["A2"]` para `["A1"]`. Passam de `[]` para uma
     lista: A2, `acetildi-hidrocodeína`, `di-hidrocodeína` e os quatro sais de
@@ -77,14 +78,15 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     `cloridrato de tramadol celecoxibe`, `sulfato de sódio decaidratado` e
     `sulfato de sódio (35 S)` ficam como estavam, com teste e justificativa no
     README.
-- Regra de dose do `clinical_medicines`: um hidrato e a forma sem qualificador
-  do mesmo sal (`fosfato de codeína hemi-hidratado` e `fosfato de codeína`)
-  contam como uma substância, não como associação (exceto em sais escritos "de
-  sódio" ou "de potássio", cujo hidrato segue como associação). Agrupamento,
-  `key` e `id` não mudam. O grupo `cm-56141ddfdfe36dc2` (CODEIN, comprimido) passa a ter
-  `portaria_rule` `RCE` nas apresentações de 30 MG e 60 MG (A2, adendo 2). O
-  registro declara NRA, e a sugestão continua NRA; o grupo e o registro passam
-  a aparecer como divergentes da Portaria (`portaria_check` `differs`,
+- Regra de dose do `clinical_medicines`: um hidrato ou forma anidra e a forma
+  sem qualificador do mesmo sal (`fosfato de codeína hemi-hidratado` e
+  `fosfato de codeína`) contam como uma substância, não como associação
+  (exceto em sais escritos "de sódio" ou "de potássio", cujo hidrato segue
+  como associação). Agrupamento, `key` e `id` não mudam. O grupo
+  `cm-56141ddfdfe36dc2` (CODEIN, comprimido) passa a ter `portaria_rule` `RCE`
+  nas apresentações de 30 MG e 60 MG (A2, adendo 2). O registro declara NRA, e
+  a sugestão continua NRA; o grupo e o registro passam a aparecer como
+  divergentes da Portaria (`portaria_check` `differs`,
   `divergences.has_divergence` `true`). Solução e injetável seguem
   `indeterminate`.
 - A seção "Listas da Portaria 344 no DCB" do README troca a limitação genérica
