@@ -1,0 +1,2 @@
+# Byte-exact copy of a downloaded source: keep line endings and whitespace untouched.
+/tests/fixtures/portaria_344/*.html -text -whitespace

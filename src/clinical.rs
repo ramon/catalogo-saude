@@ -663,7 +663,14 @@ pub(crate) fn build(
         if !ids.insert(id.clone()) {
             return Err(format!("Identificador de grupo duplicado: {id} ({key})").into());
         }
-        let group = finalize_group(classifier, key, &id, builder, &registrations);
+        let group = finalize_group(
+            classifier,
+            rules.matching(),
+            key,
+            &id,
+            builder,
+            &registrations,
+        );
         if group["divergences"]["has_divergence"] == true {
             summary.groups_with_divergence += 1;
         }
@@ -738,6 +745,7 @@ fn declared_disagreement(suggestion: &Suggestion) -> bool {
 
 fn finalize_group(
     classifier: &PortariaClassifier,
+    matching: &MatchRules,
     key: &str,
     id: &str,
     builder: &GroupBuilder,
@@ -771,8 +779,16 @@ fn finalize_group(
         .iter()
         .all(|substance| substance.number.is_some());
     let forms = BTreeSet::from([builder.form.clone()]);
+    // The grouping keeps a hydrate and its salt apart (distinct DCB numbers),
+    // but the dose addenda speak of preparations of a substance, so for the
+    // dose rule they are one substance.
+    let dose_substances = substances
+        .iter()
+        .map(|substance| matching.hydration_free_key(&substance.display_name()))
+        .collect::<BTreeSet<_>>()
+        .len();
     let evidence = |dose_mg| DoseEvidence {
-        substances: substances.len(),
+        substances: dose_substances,
         form: &builder.form,
         dose_mg,
     };
@@ -1197,7 +1213,7 @@ mod tests {
     fn classifier() -> PortariaClassifier {
         PortariaClassifier::new(&[
             list("C1", &["escitalopram", "buspirona"]),
-            list("A2", &["tramadol"]),
+            list("A2", &["tramadol", "codeína"]),
             list("B1", &["fenobarbital"]),
             list("C3", &["lenalidomida"]),
             list("A1", &["oxicodona"]),
@@ -1219,6 +1235,8 @@ mod tests {
             dcb_row("100", "amoxicilina", &[]),
             dcb_row("4100", "lenalidomida", &["C3"]),
             dcb_row("5000", "cloridrato de oxicodona", &["A1"]),
+            dcb_row("2557", "fosfato de codeína", &["A2"]),
+            dcb_row("10802", "fosfato de codeína hemi-hidratado", &["A2"]),
         ]
     }
 
@@ -2470,6 +2488,43 @@ mod tests {
         assert_eq!(divergent[0]["indicated"], serde_json::json!(["A1", "C1"]));
         assert_eq!(divergent[0]["expected"], serde_json::json!(["C1"]));
         assert_eq!(tablet["divergences"]["has_divergence"], true);
+    }
+
+    #[test]
+    fn hydrate_and_plain_salt_count_as_one_substance_for_the_dose_rule() {
+        let codeine = |id: &str, ingredients: &str| {
+            medicine(
+                id,
+                &id.to_uppercase(),
+                ingredients,
+                &["COMPRIMIDO"],
+                &[],
+                &["A2"],
+                &[],
+                &[("30 MG", "COMPRIMIDO"), ("150 MG", "COMPRIMIDO")],
+            )
+        };
+        let groups = groups_of(&[codeine(
+            "process:h",
+            "fosfato de codeína hemi-hidratado; fosfato de codeína",
+        )]);
+        // The grouping still keeps the two DCB denominations apart.
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["key"], "dcb:10802+dcb:2557|COMPRIMIDO");
+        assert_eq!(groups[0]["substances"].as_array().unwrap().len(), 2);
+        // The dose rule reads them as one substance: A2 addendum 2 (up to 100 mg).
+        let low = &presentation(&groups[0], "30MG")["portaria_rule"];
+        assert_eq!(low["status"], "resolved");
+        assert_eq!(low["types"], serde_json::json!(["RCE"]));
+        let high = &presentation(&groups[0], "150MG")["portaria_rule"];
+        assert_eq!(high["status"], "resolved");
+        assert_eq!(high["types"], serde_json::json!(["NRA"]));
+
+        // A real association of two substances stays undecided.
+        let groups = groups_of(&[codeine("process:a", "fosfato de codeína; paracetamol")]);
+        let low =
+            &presentation(group(&groups, "dcb:2557+dcb:2900|COMPRIMIDO"), "30MG")["portaria_rule"];
+        assert_eq!(low["status"], "indeterminate");
     }
 
     #[test]

@@ -38,14 +38,63 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - `portaria_344_lists` em cada registro DCB: lista ordenada das listas da
   Portaria 344 em que a denominação se enquadra (ex.: `["C1"]`), com a mesma
   fonte e regra de casamento por substância do catálogo `portaria_344`. Vazio
-  (`[]`) quando não se enquadra. Limitação conhecida: a comparação não
-  identifica todos os sais, hidratos e isótopos, e pode marcar derivados que
-  não são o mesmo composto.
+  (`[]`) quando não se enquadra. É uma classificação por nome e derivados, não
+  um enquadramento legal: pró-fármacos e conjugados casam pelo nome-base, e
+  hidratos de nomes listados em listas sem adendo de sais não recebem a lista
+  (ver "Listas da Portaria 344 no DCB" no README).
 - `dcb/classifications/`: legenda publicada com a contagem de registros por
   sigla.
 
 ### Alterado
 
+- Casamento por denominação com as listas da Portaria 344 (regra compartilhada
+  por `medicines`, `dcb` e `clinical_medicines`, ADR 0004). Uma equivalência
+  nova: `óxido de <base>` vale como o N-óxido que a Portaria lista como
+  `N-oxi<base>` quando a base é nome listado. Num par curado no código, hoje só
+  A1 `N-oxicodeína` com A2 `codeína`, esse N-óxido prevalece sobre a base nos
+  derivados (`cloridrato de óxido de codeína` é A1, não A1 e A2). Fora isso,
+  nomes de listas diferentes que se contêm somam as listas, inclusive na forma
+  nua `óxido de <base>` de um par não curado (`óxido de metadona` com
+  `N-oximetadona` numa lista menos restritiva soma a A1 da metadona e a lista do N-óxido), e cada
+  lista aplica as suas exceções antes de procurar os nomes. A grafia `di-hidro` da DCB,
+  inclusive com hífens Unicode, passa a casar com a `diidro` da Portaria,
+  inclusive no adendo de dose da di-hidrocodeína. Medido sobre as mesmas fontes
+  (coleta de 2026-11-11 e DCB de 2026-11-30), contra a versão anterior:
+  - `dcb`: 13 de 12.760 denominações mudam em `portaria_344_lists`.
+    `óxido de codeína` passa de `["A2"]` para `["A1"]`. Passam de `[]` para uma
+    lista: A2, `acetildi-hidrocodeína`, `di-hidrocodeína` e os quatro sais de
+    di-hidrocodeína (`hemitartarato`, `cloridrato`, `fosfato`, `tiocianato`);
+    A1, `di-hidromorfina` e `metildi-hidromorfina`; D1, `di-hidroergotamina`,
+    `mesilato de di-hidroergotamina`, `tartarato de di-hidroergotamina` e
+    `di-hidroergometrina`.
+  - `medicines`: 11 de 43.665 registros (5 ativos e 6 inativos), todos com
+    `mesilato de di-hidroergotamina`, passam de `[]` para `["D1"]`.
+    `sncr_prescription_types` não muda (a D1 não gera tipo SNCR).
+  - `clinical_medicines`: os conjuntos de `key` e `id` não mudam. Dois grupos
+    ativos (`dcb:1642+dcb:3021+dcb:3121|COMPRIMIDO` e
+    `dcb:1642+dcb:3021+dcb:9564|COMPRIMIDO`) passam de sem regra (`none`) para
+    D1, `resolved` sem tipo SNCR, e a sugestão passa a seguir a reserva `[]`
+    (sem receita especial).
+  - `portaria-344/` não muda. `gabapentina enacarbila`, `aripiprazol cavoxila`,
+    `aripiprazol lauroxila`, `morfina glicoronida`, `tocoferila de tretinoína`,
+    `cloridrato de tramadol celecoxibe`, `sulfato de sódio decaidratado` e
+    `sulfato de sódio (35 S)` ficam como estavam, com teste e justificativa no
+    README.
+- Regra de dose do `clinical_medicines`: um hidrato ou forma anidra e a forma
+  sem qualificador do mesmo sal (`fosfato de codeína hemi-hidratado` e
+  `fosfato de codeína`) contam como uma substância, não como associação
+  (exceto em sais escritos "de sódio" ou "de potássio", cujo hidrato segue
+  como associação). Agrupamento, `key` e `id` não mudam. O grupo
+  `cm-56141ddfdfe36dc2` (CODEIN, comprimido) passa a ter `portaria_rule` `RCE`
+  nas apresentações de 30 MG e 60 MG (A2, adendo 2). O registro declara NRA, e
+  a sugestão continua NRA; o grupo e o registro passam a aparecer como
+  divergentes da Portaria (`portaria_check` `differs`,
+  `divergences.has_divergence` `true`). Solução e injetável seguem
+  `indeterminate`.
+- A seção "Listas da Portaria 344 no DCB" do README troca a limitação genérica
+  pelas regras novas, pelas limitações que ficam e pela proveniência dos
+  exemplos: a Portaria 344 usada nos testes está versionada em
+  `tests/fixtures/portaria_344/` com o SHA-256 conferido por teste.
 - A numeração das etapas da coleta completa passa de `[n/7]` (v0.7.0) para
   `[n/9]`, com as etapas novas de DCB e de medicamentos clínicos. As listas da
   Portaria 344 ficam em memória até a etapa de medicamentos clínicos, a última
