@@ -1,10 +1,14 @@
-use crate::portaria::normalize_text;
+use crate::portaria::{match_key, normalize_text};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Whether `substance` (a Portaria spelling, such as `DIIDROCODEINA`) is a
+/// word sequence of an ingredient, also when the ingredient writes `di-hidro`.
 fn has_substance(ingredients: &BTreeSet<String>, substance: &str) -> bool {
     ingredients.iter().any(|ingredient| {
-        format!(" {} ", normalize_text(ingredient)).contains(&format!(" {substance} "))
+        let needle = format!(" {substance} ");
+        format!(" {} ", normalize_text(ingredient)).contains(&needle)
+            || format!(" {} ", match_key(ingredient)).contains(&needle)
     })
 }
 
@@ -970,6 +974,16 @@ mod tests {
         assert_eq!(association.status, Status::Indeterminate);
         assert_eq!(association.candidate_types, set(&["NRA", "RCE"]));
         assert_eq!(association.basis, "portaria_344_dose");
+    }
+
+    #[test]
+    fn dihydrocodeine_dose_addendum_reads_the_hyphenated_spelling() {
+        // The DCB writes "di-hidro"; the dose table uses the Portaria's "DIIDRO".
+        for name in ["di-hidrocodeína", "diidrocodeína", "acetildi-hidrocodeína"] {
+            let rule = rule_for(&["A2"], &[name], "COMPRIMIDO", Some(30.0));
+            assert_eq!(resolved_types(&rule), set(&["RCE"]), "{name}");
+            assert_eq!(rule.basis, "portaria_344_dose", "{name}");
+        }
     }
 
     #[test]
