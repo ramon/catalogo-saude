@@ -170,6 +170,19 @@ fn string_set(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// Reads the CMED hospital-restriction flag (`ST_REST_HOSP`, kept as text in
+/// `medicines`): "S" is `true`, "N" is `false`. Case and surrounding spaces are
+/// ignored; an empty text, any other value or a non-text value is `None`
+/// (unknown), never a guess. Only the clinical catalog converts it; the
+/// published `medicines` rows keep the original text.
+fn hospital_restricted(value: &Value) -> Option<bool> {
+    match value.as_str()?.trim().to_ascii_uppercase().as_str() {
+        "S" => Some(true),
+        "N" => Some(false),
+        _ => None,
+    }
+}
+
 /// Compact copy of an active `medicines` row with a principal ingredient: only
 /// what the grouping needs, plus the reading of the restriction text. The
 /// published `medicines` rows do not change.
@@ -1024,7 +1037,7 @@ fn finalize_group(
                         "description": item["description"],
                         "expanded_description": item["expanded_description"],
                         "physical_form": item["physical_form"],
-                        "hospital_restricted": item["hospital_restricted"],
+                        "hospital_restricted": hospital_restricted(&item["hospital_restricted"]),
                         "maximum_price": item["maximum_price"],
                     })
                 })
@@ -1097,6 +1110,23 @@ mod tests {
 
     fn repository_root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn hospital_restriction_flag_reads_only_s_and_n() {
+        use serde_json::json;
+        assert_eq!(hospital_restricted(&json!("S")), Some(true));
+        assert_eq!(hospital_restricted(&json!("N")), Some(false));
+        // Case and surrounding whitespace do not change the reading.
+        assert_eq!(hospital_restricted(&json!(" s ")), Some(true));
+        assert_eq!(hospital_restricted(&json!("n\t")), Some(false));
+        // Anything else is unknown, never guessed.
+        assert_eq!(hospital_restricted(&json!("")), None);
+        assert_eq!(hospital_restricted(&json!("  ")), None);
+        assert_eq!(hospital_restricted(&json!("SIM")), None);
+        assert_eq!(hospital_restricted(&json!("X")), None);
+        assert_eq!(hospital_restricted(&Value::Null), None);
+        assert_eq!(hospital_restricted(&json!(true)), None);
     }
 
     #[test]

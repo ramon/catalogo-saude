@@ -144,7 +144,7 @@ O exemplo abaixo é ilustrativo e não é JSON válido: `…`, `{}` e `"..."` ab
 Formatos dos objetos abreviados no exemplo:
 
 - `registrations[]` traz, além dos campos do exemplo, `regulatory_identifier`, `manufacturer_cnpj`, `reference`, `therapeutic_classes`, `regulatory_restrictions` (textos de restrição) e `portaria_344_lists` (as listas do próprio registro, só para conferência). Os campos `manufacturer`, `regulatory_category`, `tarja` e `sncr_prescription_types` vêm de `medicines` sem alteração.
-- `presentations[].items[]` traz uma linha por apresentação do registro (CMED): `registration` (`source_identifier`), `registration_number`, `ean`, `ggrem`, `description`, `expanded_description`, `physical_form`, `hospital_restricted` e `maximum_price`.
+- `presentations[].items[]` traz uma linha por apresentação do registro (CMED): `registration` (`source_identifier`), `registration_number`, `ean`, `ggrem`, `description`, `expanded_description`, `physical_form`, `hospital_restricted` e `maximum_price`. `hospital_restricted` é booleano (`true` para "S", `false` para "N" no cadastro; maiúsculas, minúsculas e espaços nas pontas não importam) e `null` quando o cadastro vem vazio ou com outro valor; em `medicines` continua o texto original.
 - `portaria_rule` e `sncr_suggestion`: ver "Sugestão de tipo de receita". Ambos têm `status`, `types`, `candidate_types`, `basis` e `rules`; `votes` e `counts` existem na `sncr_suggestion` do grupo e da apresentação; `portaria_check` existe quando a sugestão vem do cadastro.
 - `votes[]`: `{types, count, declared, portaria_fallback, matches_portaria}`.
 - `portaria_check`: `{result, expected, candidate_types, rules}`, em que `expected` é o tipo resolvido pela regra da Portaria do escopo.
