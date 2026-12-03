@@ -89,6 +89,11 @@ impl MatchRules {
     /// a qualifier share a key. It never reduces a salt to its base, and it is
     /// not used to group or identify anything: the dose rule counts substances
     /// with it (an association is not one substance, a hydrate of a salt is).
+    ///
+    /// Limit: a salt written `de sódio` or `de potássio` is not joined to its
+    /// hydrate, because `spelling_key` only turns that ending into `sódico` or
+    /// `potássico` at the end of the text and the qualifier moves it. Such a
+    /// group stays an association (`indeterminate`), as before this key.
     pub(crate) fn hydration_free_key(&self, text: &str) -> String {
         let key = self.spelling_key(text);
         let mut tokens = key.split_whitespace().collect::<Vec<_>>();
@@ -354,6 +359,15 @@ mod tests {
             "SULFATO ANIDRO DE EXEMPLO"
         );
         assert_eq!(rules.hydration_free_key("anidro"), "ANIDRO");
+        // Known limit: `spelling_key` turns a trailing `de sódio` into
+        // `sódico`, but a hydration qualifier after it hides the pair, so a
+        // sodium (or potassium) hydrate is not joined to its plain salt. The
+        // error is conservative: the group stays an association. Change this
+        // assertion together with the README and ADR 0004 if it is fixed.
+        assert_ne!(
+            rules.hydration_free_key("diclofenaco de sódio hidratado"),
+            rules.hydration_free_key("diclofenaco de sódio")
+        );
     }
 
     #[test]

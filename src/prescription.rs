@@ -352,7 +352,8 @@ impl Suggestion {
 /// What the dose-dependent addenda need to know about a presentation.
 pub(crate) struct DoseEvidence<'a> {
     /// Number of distinct substances of the group, hydrates of one salt counted
-    /// once (an association is never resolved).
+    /// once (an association is never resolved). Not for sodium and potassium
+    /// salts: see `MatchRules::hydration_free_key`.
     pub(crate) substances: usize,
     /// Canonical dosage form of the group.
     pub(crate) form: &'a str,

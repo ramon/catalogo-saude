@@ -464,8 +464,10 @@ mod tests {
             ("aripiprazol cavoxila", &["C1"]), // 11129, 1259305-26-4
             ("aripiprazol lauroxila", &["C1"]), // 11130, 1259305-29-7
             ("cloridrato de tramadol celecoxibe", &["A2", "C1"]), // 12992, 1221565-82-7
-            // Cases 7 and 8: the Polícia Federal controls "sulfato de sódio
-            // (anidro)", and the name is listed in a list without a salts addendum.
+            // Cases 7 and 8: the name is listed in a list without a salts
+            // addendum. Annex I of Portaria MJSP 204/2022 (updated by 223/2022),
+            // read in an unofficial mirror, lists only "sulfato de sódio (anidro)"
+            // for the Polícia Federal; no Anvisa or PF act on hydrates was found.
             ("sulfato de sódio decaidratado", &[]), // 9841, 7727-73-3
             ("sulfato de sódio (35 S)", &[]),       // 9755, 14262-80-7
             // Spelling: the Portaria writes "diidro", the DCB "di-hidro".
@@ -814,6 +816,11 @@ mod tests {
     /// of the Portaria that adds one must be reviewed (it is also logged).
     #[test]
     fn real_lists_have_one_cross_list_n_oxide() {
+        // The consequence in the real lists: a salt of the oxide is A1 only.
+        assert_eq!(
+            lists_of(&real_classifier(), "cloridrato de óxido de codeína"),
+            set(&["A1"])
+        );
         assert_eq!(
             real_classifier().cross_list_n_oxides(),
             vec![(
