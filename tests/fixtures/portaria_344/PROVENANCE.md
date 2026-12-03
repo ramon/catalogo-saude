@@ -13,7 +13,7 @@
 
 ## Por que o arquivo está no repositório
 
-Os exemplos do README (`portaria_344_lists` de `óxido de codeína`, `sulfato de sódio decaidratado` e outros) são classificações contra uma versão específica da Portaria. Os testes de `src/portaria.rs` (`real_lists_fixture_matches_its_provenance` e `real_lists_classify_the_reviewed_denominations`) classificam a partir desta fonte, normalizada com `normalize_portaria`. O teste `real_lists_fixture_matches_its_provenance` confere o SHA-256 do arquivo; os demais testes não o repetem. Cada exemplo é reproduzível sem rede e sem depender da versão vigente.
+Os exemplos do README (`portaria_344_lists` de `óxido de codeína`, `sulfato de sódio decaidratado` e outros) são classificações contra uma versão específica da Portaria. Os testes de `src/portaria.rs` que usam esta fonte (como `real_lists_classify_the_reviewed_denominations`) a normalizam com `normalize_portaria` e classificam. Só `real_lists_fixture_matches_its_provenance` confere o SHA-256 do arquivo; os demais não o repetem. Cada exemplo é reproduzível sem rede e sem depender da versão vigente.
 
 A fixture não acompanha a Portaria vigente: uma revisão nova da norma pode mudar a saída real sem mudar os testes. Para atualizar, substitua o arquivo, o SHA-256 do teste e esta tabela, e reconfira os exemplos.
 

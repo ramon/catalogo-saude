@@ -809,6 +809,17 @@ mod tests {
             set(&["A1", "A2"])
         );
         assert!(classifier.cross_list_n_oxides().is_empty());
+        // Same when the list also has the `N-oxi` entry: the alias is not
+        // generated because the name is already listed, so it hides nothing.
+        let classifier = PortariaClassifier::new(&[
+            entries("A1", &["N-oxicodeína", "óxido de codeína"], SALTS),
+            entries("A2", &["codeína"], SALTS),
+        ]);
+        assert_eq!(
+            lists_of(&classifier, "cloridrato de óxido de codeína"),
+            set(&["A1", "A2"])
+        );
+        assert!(classifier.cross_list_n_oxides().is_empty());
     }
 
     /// The only N-oxide that hides a base of another list in the Portaria of
@@ -918,9 +929,9 @@ mod tests {
         );
     }
 
-    /// The Portaria and the sources write the morphine conjugate as
-    /// `glicoronida` (DCB 11182) and `glicuronida` (the usual spelling); the
-    /// base name makes both match, as documented for the prodrugs.
+    /// The DCB writes the morphine conjugate as `glicoronida` (11182); the
+    /// usual spelling is `glicuronida`. The Portaria does not name it, so the
+    /// base name makes both spellings match, as documented for the prodrugs.
     #[test]
     fn both_spellings_of_the_glucuronide_match_by_the_base() {
         let classifier = real_classifier();
