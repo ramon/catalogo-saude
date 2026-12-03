@@ -23,7 +23,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   registro sem tipo declarado vota com a reserva da Portaria 344, inclusive a
   opção "sem receita especial" (`[]`) quando a regra não atribui tipo SNCR. Só
   números DCB formados por dígitos entram no casamento, e um número repetido
-  com nomes diferentes é conflito e não casa nenhuma substância.
+  com nomes diferentes é conflito e não casa nenhuma substância. Em `presentations[].items[]`, o
+  campo `hospital_restricted` é booleano ("S" vira `true`, "N" vira `false`,
+  vazio ou outro valor vira `null`); em `medicines` segue o texto da fonte.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
