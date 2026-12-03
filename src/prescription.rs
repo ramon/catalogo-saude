@@ -360,7 +360,9 @@ enum DoseKind {
     Unit { limit_mg: f64 },
     /// The addendum needs an association or a concentration that is not modeled.
     Never,
-    /// A1 addendum 5: controlled-release tablets up to 40 mg are RCE.
+    /// A1 addendum 5: the rule speaks of controlled-release tablets, but any
+    /// form of the group with both "LIBERACAO" and "CONTROLADA" uses the 40 mg
+    /// threshold (RCE up to it, NRA above), without checking for a unit form.
     ControlledRelease,
     /// A1 addendum 8: the transdermal patch matrix cannot be proven.
     Patch,
