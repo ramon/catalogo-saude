@@ -68,6 +68,7 @@ Uma restrição por posição (aceitar o nome-base só no fim, depois de "de", o
   - No clínico, mudam também `portaria_rule`, `sncr_suggestion` (votos pela reserva), `divergences` e as regras das apresentações dos grupos afetados.
   - `key` e `id` não mudam, porque não dependem das listas.
   - Na medição, as decisões 2 e 3 só mudam o `óxido de codeína` (A2 → A1).
+- A `match_key` une `-h` entre letras sem olhar a palavra, então também gera grafias sem uso para alguns nomes F1 e F2 da Portaria (`beta-hidroxifentanila` vira `BETAIDROXIFENTANILA`, `ciclo-hexil` vira `CICLOEXIL`). Os nomes continuam listados na forma literal, e a união vale nos dois lados da comparação; no dado real, o efeito medido nos três catálogos é só o das denominações `di-hidro`.
 - O campo continua sendo uma classificação por nome e derivados, não um enquadramento legal.
   - Pró-fármacos e conjugados que contêm o nome-base casam pela base, e o README diz isso.
   - Um hidrato de nome listado em lista sem adendo de sais fica sem a lista até que a fonte diga o contrário (`sulfato de sódio decaidratado`).
