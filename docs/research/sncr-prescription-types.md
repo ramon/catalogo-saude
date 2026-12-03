@@ -38,7 +38,7 @@ O índice oficial identifica a RDC 1.036/2026 como versão vigente. [Histórico 
 Os adendos A2 2–6 determinam RCE para:
 
 - Tramadol até 100 mg/unidade posológica.
-- Acetildiidrocodeína, codeína, diidrocodeína, etilmorfina, folcodina, nicodicodina, norcodeína e dextropropoxifeno até 100 mg/unidade; nas formas indivisíveis, também concentração até 2,5%.
+- Acetildiidrocodeína, codeína, diidrocodeína, etilmorfina, folcodina, nicodicodina, norcodeína e dextropropoxifeno: "quantidade de entorpecentes [...] não exceda 100 miligramas por unidade posológica" e "concentração não ultrapasse a 2,5% nas preparações de formas indivisíveis" (adendo 2; no adendo 4, do dextropropoxifeno, "nas preparações indivisíveis"). A norma não define o termo. A leitura adotada vem da Convenção Única de 1961, Lista III (Decreto 54.216/1964): "preparados não divididos" ("undivided preparations"), isto é, não divididos em unidades posológicas. A de 100 mg vale para a forma unitária e a de 2,5%, para a não dividida; nenhuma fonte consultada classifica supositório ou óvulo como indivisível, e o código os trata como unidade posológica. Inferência, não definição da Anvisa.
 - Nalbufina até 10 mg de cloridrato/unidade.
 - Propiram até 100 mg/unidade associado a pelo menos igual quantidade de metilcelulose.
 

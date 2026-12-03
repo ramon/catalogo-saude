@@ -161,20 +161,24 @@ O tipo sugerido segue primeiro o que o cadastro de cada registro informa, e a Po
 | Adendo | Substâncias | Condição | Resultado | Condição da norma que o código não verifica |
 |---|---|---|---|---|
 | A2 adendo 3 | tramadol | forma unitária (comprimido, cápsula, drágea, supositório, óvulo, pastilha, goma) e dose por unidade | até 100 mg `RCE`; acima, `NRA`; outra forma ou sem dose, `indeterminate` | nenhuma |
-| A2 adendo 2 | codeína, diidrocodeína, acetildiidrocodeína, etilmorfina, folcodina, nicodicodina e norcodeína | idem | idem | concentração até 2,5% nas formas indivisíveis; por isso a forma não unitária fica `indeterminate` mesmo com concentração |
-| A2 adendo 4 | dextropropoxifeno | idem | idem | concentração até 2,5% nas formas indivisíveis (como acima) |
+| A2 adendo 2 | codeína, diidrocodeína, acetildiidrocodeína, etilmorfina, folcodina, nicodicodina e norcodeína | idem | idem | "não exceda 100 miligramas por unidade posológica" e "concentração não ultrapasse a 2,5% nas preparações de formas indivisíveis"; o código verifica só os 100 mg e não verifica a concentração em % (ver nota abaixo da tabela) |
+| A2 adendo 4 | dextropropoxifeno | idem | idem | "concentração não ultrapasse 2,5% nas preparações indivisíveis" (a leitura e o que o código verifica são os da nota abaixo da tabela) |
 | A2 adendo 5 | nalbufina | idem | até 10 mg `RCE`; acima, `NRA`; outra forma ou sem dose, `indeterminate` | nenhuma |
 | A2 adendo 6 | propiram | qualquer | sempre `indeterminate`, mesmo com dose | até 100 mg/unidade só se associado a pelo menos igual quantidade de metilcelulose |
 | A1 adendo 2 | difenoxilato | qualquer | sempre `indeterminate`, mesmo com dose | até 2,5 mg/unidade com atropina equivalente a pelo menos 1% |
 | A1 adendo 3 | ópio | qualquer | sempre `indeterminate`, mesmo com dose | até 5 mg de morfina anidra/mL (mg/mL não é convertido em dose por unidade) |
-| A1 adendo 5 | oxicodona | descrição com "liberação" e "controlada", e dose por unidade (a forma unitária não é checada) | até 40 mg `RCE`; acima, `NRA`; sem dose, `indeterminate` | a norma fala em comprimido de liberação controlada |
-| A1 adendo 5 | oxicodona | forma unitária sem "liberação" (comprimido comum) | `NRA`, sem dose | nenhuma |
-| A1 adendo 5 | oxicodona | "liberação" sem "controlada" (por exemplo, prolongada) | `indeterminate` | nenhuma |
-| A1 adendo 5 | oxicodona | forma não unitária sem "liberação" (por exemplo, solução oral) | `indeterminate` | nenhuma |
+| A1 adendo 5 | oxicodona | forma do grupo com "liberação" e "controlada", e dose por unidade (a forma unitária não é checada) | até 40 mg `RCE`; acima, `NRA`; sem dose, `indeterminate` | a norma fala só em comprimido de liberação controlada; o código resolve por dose em qualquer forma do grupo com "liberação" e "controlada" (cápsula, solução etc.) |
+| A1 adendo 5 | oxicodona | forma do grupo unitária sem "liberação" (comprimido comum) | `NRA`, sem dose | nenhuma |
+| A1 adendo 5 | oxicodona | forma do grupo com "liberação" sem "controlada" (por exemplo, prolongada) | `indeterminate` | nenhuma |
+| A1 adendo 5 | oxicodona | forma do grupo não unitária sem "liberação" (por exemplo, solução oral) | `indeterminate` | nenhuma |
 | A1 adendo 8 | buprenorfina | forma que não é adesivo | `NRA` | nenhuma |
 | A1 adendo 8 | buprenorfina | adesivo | `indeterminate` | matriz sem reservatório (não se prova pela descrição) |
 
-Os limiares são inclusivos. Em associação (mais de uma substância), toda linha da tabela é `indeterminate`. Quando um adendo se aplica à substância, o grupo só passa a `by_presentation` se a regra do grupo, sem dose, ficar `indeterminate`; oxicodona em comprimido comum resolve sem dose e o grupo não muda. Nas linhas `indeterminate` da tabela, a última coluna diz o que a norma exige e o código não verifica: o caso fica sem tipo resolvido em vez de receber um tipo por suposição.
+A numeração dos adendos ("A2 adendo 3" etc.) é a da página da Anvisa com as listas da Portaria 344, que o projeto baixa (fonte `portaria_344`): ela numera os itens do ADENDO de cada lista.
+
+**"Preparações de formas indivisíveis" (codeína e afins, dextropropoxifeno).** A norma não define o termo. A leitura adotada vem do texto da Convenção Única sobre Entorpecentes de 1961 (Lista III, promulgada pelo Decreto 54.216/1964), de onde o adendo parece derivar: "preparados não divididos" ("undivided preparations", em inglês), isto é, preparações não divididas em unidades posológicas (solução, xarope, pó a granel). Assim, a condição de 100 mg por unidade posológica vale para a forma unitária, e a de 2,5% vale para a não dividida. O código segue essa leitura: em forma unitária (inclusive supositório e óvulo, que contam como unidade posológica) a dose de 100 mg decide, `RCE` até e `NRA` acima; em forma não unitária o resultado é `indeterminate`, porque o código não verifica a concentração em %. Como a norma não define o termo, a leitura é uma inferência e pode mudar se a Anvisa esclarecer.
+
+Os limiares são inclusivos. Em associação (mais de uma substância), toda linha da tabela é `indeterminate`. Quando um adendo se aplica à substância, o grupo só passa a `by_presentation` se a regra do grupo, sem dose, ficar `indeterminate`; oxicodona em comprimido comum resolve sem dose e o grupo não muda. Nas linhas `indeterminate` da tabela, a última coluna diz o que a norma exige e o código não verifica ("nenhuma" quando a indeterminação vem só da forma ou da dose que o código verifica): o caso fica sem tipo resolvido em vez de receber um tipo por suposição.
 
 **Votação em "qualquer fabricante".** No grupo e na apresentação, cada registro com tipo declarado vota uma vez, e a opção é o conjunto inteiro de tipos (`["NRB","RCE"]` é uma opção própria). O registro sem tipo declarado vota com a reserva da Portaria, isto é, com o que a regra do escopo daria a ele. Se a regra está resolvida, a reserva é o seu tipo; se está resolvida sem tipo SNCR (C4, C3 sem talidomida, C2 e C5 tópicos, precursores), a reserva é a opção `[]`, "sem receita especial"; se não está resolvida (indeterminada, por apresentação ou sem lista), ele se abstém. `votes[].declared` conta os votos de cadastro e `votes[].portaria_fallback`, os votos pela reserva. A opção `[]` só aparece em `votes` como voto pela reserva (`declared: 0`): nenhum registro declara `[]`. Sem nenhum voto declarado, vale a própria regra da Portaria. Com uma única opção, há unanimidade. Com várias, vence a que coincide com a Portaria; sem coincidência, vence a maioria; empate na maior contagem dá `indeterminate`, com as opções empatadas em `candidate_types` (não há desempate arbitrário). Como o registro sem tipo vota com a Portaria, com regra resolvida (com ou sem tipo) um único cadastro contra a Portaria não decide o grupo: o grupo e as apresentações seguem a Portaria, e o cadastro divergente aparece como aviso no registro. Por exemplo, na lenalidomida em cápsula (C3, sem tipo SNCR) um cadastro declara `RCE`, mas o grupo sugere `[]`. O consumidor deve tratar `types: []` com `status: "resolved"` como sugestão válida ("sem receita especial"), e não como ausência de dado.
 
@@ -196,7 +200,7 @@ Os limiares são inclusivos. Em associação (mais de uma substância), toda lin
 | `registrations_majority` | Os votos divergem e vence o mais votado: entre todos, quando nenhum coincide com a Portaria, ou entre os que coincidem, quando mais de um coincide. |
 | `registrations_tie` | Os votos empatam; o médico escolhe entre `candidate_types`. |
 | `portaria_344_list` | Nenhum registro do escopo declara tipo; vale a lista da Portaria. |
-| `portaria_344_dose` | Vale o adendo de dose ou formulação da Portaria (ou depende da apresentação). |
+| `portaria_344_dose` | Vale o adendo de dose ou formulação da Portaria (ou depende da apresentação); também vale para o grupo de dose sem apresentação, quando nenhum registro declara tipo (regra do grupo, `indeterminate`). |
 | `no_rule` | Nenhum registro declara tipo e nenhuma lista 344 se aplica. |
 
 `status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`; dentro de `resolved`, `types: []` é a sugestão "sem receita especial" (regra sem tipo SNCR, como C4, ou voto dos registros sem tipo pela reserva `[]`), e não ausência de dado. `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem no grupo e na apresentação, não no registro.
@@ -217,8 +221,9 @@ As divergências ficam dentro de cada grupo (`divergences`); não há arquivo se
 
 - Associações com regra de dose (tramadol com paracetamol, por exemplo) ficam `indeterminate`: a concentração não é atribuída a uma substância pela posição.
 - "Liberação prolongada" não equivale a "liberação controlada" do adendo da oxicodona; o tipo fica `indeterminate`.
-- Oxicodona: a descrição com "liberação" e "controlada" usa o limiar de 40 mg sem checar se a forma é unitária (a norma cita comprimido); forma não unitária sem "liberação" fica `indeterminate`.
-- Condições da norma não verificadas (concentração até 2,5% nas formas indivisíveis de codeína e afins e dextropropoxifeno, metilcelulose do propiram, atropina do difenoxilato, mg/mL de morfina do ópio): o caso fica `indeterminate`, como mostra a tabela de adendos.
+- Oxicodona: a forma do grupo com "liberação" e "controlada" usa o limiar de 40 mg sem checar se a forma é unitária (a norma cita comprimido); forma não unitária sem "liberação" fica `indeterminate`.
+- Condições da norma não verificadas (metilcelulose do propiram, atropina do difenoxilato, mg/mL de morfina do ópio): o caso fica `indeterminate`, como mostra a tabela de adendos.
+- Codeína e afins e dextropropoxifeno: a norma exige também concentração até 2,5% nas preparações "de formas indivisíveis", termo que ela não define (lido como não divididas em unidades posológicas). O código não verifica a concentração em %: a forma unitária (inclusive supositório e óvulo) é decidida só pelos 100 mg (`RCE` até, `NRA` acima), e a forma não unitária fica `indeterminate`.
 - O limite de dose é comparado com o valor declarado, sem converter o sal em base.
 - Sal e base são denominações distintas, e hidratos com número DCB próprio ficam em grupos separados.
 - Grafias de forma distintas ficam em grupos separados.
