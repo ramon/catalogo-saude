@@ -1457,6 +1457,38 @@ mod tests {
     }
 
     #[test]
+    fn items_carry_the_hospital_restriction_as_a_boolean_or_null() {
+        let mut rows = escitalopram_rows();
+        rows[0]["presentations"][0]["hospital_restricted"] = "S".into();
+        rows[0]["presentations"][1]["hospital_restricted"] = "".into();
+        rows[1]["presentations"][0]["hospital_restricted"] = "N".into();
+        let groups = groups_of(&rows);
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        let flag = |registration: &str, description: &str| -> Value {
+            tablet["presentations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|presentation| presentation["items"].as_array().unwrap())
+                .find(|item| {
+                    item["registration"] == registration && item["description"] == description
+                })
+                .unwrap_or_else(|| panic!("no item {registration} {description}"))
+                ["hospital_restricted"]
+                .clone()
+        };
+        assert_eq!(
+            flag("process:a", "10 MG Comprimido Revestido"),
+            Value::Bool(true)
+        );
+        assert_eq!(flag("process:a", "20 MG Comprimido Revestido"), Value::Null);
+        assert_eq!(
+            flag("process:b", "10 MG Comprimido Revestido"),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
     fn escitalopram_solution_is_a_separate_group() {
         let groups = groups_of(&escitalopram_rows());
         let solution = group(&groups, "dcb:3513|SOLUCAO");
