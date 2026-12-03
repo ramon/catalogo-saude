@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "form_token_replacements": [
+    {"from": "P", "to": "PARA", "reason": "A fonte abrevia \"para\" como \"P\" (ex.: \"SOLUCAO P DILUICAO INJETAVEL\"); a grafia por extenso aparece em outros registros da mesma forma."},
+    {"from": "LIOFILO", "to": "LIOFILIZADO", "reason": "\"PO LIOFILO INJETAVEL\" e \"PO LIOFILIZADO INJETAVEL\" descrevem a mesma forma na fonte."},
+    {"from": "DERMATOLOGICO", "to": "DERMATOLOGICA", "reason": "A concordância de gênero varia entre registros da mesma forma (\"CREME DERMATOLOGICO\", \"POMADA DERMATOLOGICA\")."}
+  ],
+  "form_tokens_ignored": [
+    {"token": "SIMPLES", "reason": "\"COMPRIMIDO SIMPLES\" e \"COMPRIMIDO\" são a mesma forma; o adjetivo só distingue de revestido e de liberação modificada."},
+    {"token": "GELATINOSA", "reason": "\"CAPSULA GELATINOSA DURA\" e \"CAPSULA DURA\" são a mesma forma; a cápsula é gelatinosa por padrão."}
+  ],
+  "hydrate_prefixes": [
+    {"prefix": "MONO", "reason": "A DCB e a fonte alternam \"mono-hidratado\", \"monoidratado\" e \"mono hidratado\"."},
+    {"prefix": "DI", "reason": "A DCB e a fonte alternam \"di-hidratado\", \"diidratado\" e \"di hidratado\"."},
+    {"prefix": "TRI", "reason": "A DCB e a fonte alternam \"tri-hidratado\", \"triidratado\" e \"tri hidratado\"."},
+    {"prefix": "TETRA", "reason": "A DCB e a fonte alternam \"tetra-hidratado\", \"tetraidratado\" e \"tetra hidratado\"."},
+    {"prefix": "PENTA", "reason": "A DCB e a fonte alternam \"penta-hidratado\", \"pentaidratado\" e \"penta hidratado\"."},
+    {"prefix": "HEXA", "reason": "A DCB e a fonte alternam \"hexa-hidratado\", \"hexaidratado\" e \"hexa hidratado\"."},
+    {"prefix": "HEMI", "reason": "A DCB e a fonte alternam \"hemi-hidratado\", \"hemiidratado\" e \"hemi hidratado\"."},
+    {"prefix": "SESQUI", "reason": "A DCB e a fonte alternam \"sesqui-hidratado\", \"sesquiidratado\" e \"sesqui hidratado\"."}
+  ],
+  "spelling_replacements": [
+    {"from": "ANIDRA", "to": "ANIDRO", "reason": "A concordância de gênero de \"anidro\" varia entre a fonte e a DCB (\"cafeína anidra\", \"lactose anidro\")."}
+  ],
+  "salt_name_forms": [
+    {"noun": "SODIO", "adjective": "SODICO", "reason": "A DCB usa \"diclofenaco sódico\" onde a fonte usa \"diclofenaco de sódio\"."},
+    {"noun": "POTASSIO", "adjective": "POTASSICO", "reason": "A DCB usa a forma adjetiva (\"X potássico\") onde a fonte usa \"X de potássio\"."},
+    {"noun": "CALCIO", "adjective": "CALCICO", "reason": "A DCB usa a forma adjetiva (\"X cálcico\") onde a fonte usa \"X de cálcio\"."},
+    {"noun": "MAGNESIO", "adjective": "MAGNESICO", "reason": "A DCB usa a forma adjetiva (\"X magnésico\") onde a fonte usa \"X de magnésio\"."}
+  ],
+  "ignored_qualifiers": [
+    {"token": "ANIDRO", "reason": "Qualificador de hidratação: a DCB lista a denominação sem ele quando não há denominação própria (ex.: \"cafeína anidra\" casa com \"cafeína\")."},
+    {"token": "MICRONIZADO", "reason": "Qualificador de processo físico que não muda a substância."},
+    {"token": "MICRONIZADA", "reason": "Qualificador de processo físico que não muda a substância (forma feminina)."}
+  ]
+}

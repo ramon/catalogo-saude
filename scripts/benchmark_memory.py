@@ -72,14 +72,15 @@ def main():
     phase_rss = Counter()
     peak_rss = 0
     markers = {
-        "[1/8]": "portaria",
-        "[2/8]": "medicines",
-        "[3/8]": "dcb",
-        "[4/8]": "cosmetics",
-        "[5/8]": "cannabis",
-        "[6/8]": "sigtap",
-        "[7/8]": "mapa_veterinary",
-        "[8/8]": "biomarkers",
+        "[1/9]": "portaria",
+        "[2/9]": "medicines",
+        "[3/9]": "dcb",
+        "[4/9]": "clinical_medicines",
+        "[5/9]": "cosmetics",
+        "[6/9]": "cannabis",
+        "[7/9]": "sigtap",
+        "[8/9]": "mapa_veterinary",
+        "[9/9]": "biomarkers",
     }
     started = time.monotonic()
     with log_path.open("w") as log, log_path.open() as observed:
