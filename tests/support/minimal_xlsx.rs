@@ -58,8 +58,50 @@ fn sheet_xml(rows: &[&[Cell]]) -> String {
     xml
 }
 
+/// XML of a sheet whose cells have explicit `(row, column)` positions, both
+/// zero-based. Each cell goes in its own `row` element, in the order given, so
+/// a test can build sparse boxes and cells out of order. Empty cells are left
+/// out.
+fn sheet_xml_cells(cells: &[(u32, u32, Cell)]) -> String {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for (row, column, cell) in cells {
+        let reference = format!("{}{}", column_letters(*column as usize), row + 1);
+        let inner = match cell {
+            Cell::Text(text) => format!(
+                r#"<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#,
+                escape(text)
+            ),
+            Cell::Number(value) => format!(r#"<c r="{reference}"><v>{value}</v></c>"#),
+            Cell::Empty => continue,
+        };
+        xml.push_str(&format!(r#"<row r="{}">{inner}</row>"#, row + 1));
+    }
+    xml.push_str("</sheetData></worksheet>");
+    xml
+}
+
 /// Builds a workbook with one worksheet per `(name, rows)` pair.
 pub fn workbook(sheets: &[(&str, &[&[Cell]])]) -> Vec<u8> {
+    let sheets = sheets
+        .iter()
+        .map(|(name, rows)| (*name, sheet_xml(rows)))
+        .collect::<Vec<_>>();
+    package(&sheets)
+}
+
+/// Builds a workbook with one worksheet per `(name, cells)` pair, where each
+/// cell is `(row, column, value)` with zero-based positions.
+pub fn workbook_cells(sheets: &[(&str, &[(u32, u32, Cell)])]) -> Vec<u8> {
+    let sheets = sheets
+        .iter()
+        .map(|(name, cells)| (*name, sheet_xml_cells(cells)))
+        .collect::<Vec<_>>();
+    package(&sheets)
+}
+
+fn package(sheets: &[(&str, String)]) -> Vec<u8> {
     let mut content_types = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
     );
@@ -99,11 +141,8 @@ pub fn workbook(sheets: &[(&str, &[&[Cell]])]) -> Vec<u8> {
     );
     add("xl/workbook.xml", &workbook_xml);
     add("xl/_rels/workbook.xml.rels", &relationships);
-    for (index, (_, rows)) in sheets.iter().enumerate() {
-        add(
-            &format!("xl/worksheets/sheet{}.xml", index + 1),
-            &sheet_xml(rows),
-        );
+    for (index, (_, xml)) in sheets.iter().enumerate() {
+        add(&format!("xl/worksheets/sheet{}.xml", index + 1), xml);
     }
     archive.finish().unwrap().into_inner()
 }

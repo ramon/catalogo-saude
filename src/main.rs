@@ -10,6 +10,7 @@ mod output;
 mod portaria;
 mod prescription;
 mod sigtap;
+mod source_limits;
 mod substance_match;
 
 use anvisa::{normalize_cannabis, normalize_medicines, normalize_portaria};

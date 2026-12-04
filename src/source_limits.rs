@@ -1,0 +1,937 @@
+//! Limits and guarded readers for every external source (ADR 0005).
+//!
+//! Anything that comes from outside the process (a download, a preserved
+//! source or a spreadsheet inside one) is measured here before it is
+//! materialized in memory. A source over a limit fails alone, with a message
+//! that names the source, the limit and the value found.
+//!
+//! Outside this module no code may open a workbook or a ZIP archive of a
+//! source, nor read an HTTP body without a limit. The limits are fixed in the
+//! code, with a margin of at least 4.5 times over the real sources measured on
+//! 2026-11-11 and 2026-11-30 (see the README); when a real source grows past
+//! its margin, raise the limit here in a new release.
+
+use crate::log_text::log_text;
+use calamine::{Cell, Data, Range, Reader, Xlsx, XlsxError};
+use std::{
+    error::Error,
+    fmt,
+    io::{Cursor, Read},
+};
+use zip::ZipArchive;
+
+pub type BoxError = Box<dyn Error>;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+
+/// A source went over one of its limits.
+///
+/// `Debug` prints the same text as `Display`: errors are often shown with
+/// `{:?}`, and the limit message must stay readable there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LimitExceeded {
+    pub source: String,
+    pub what: &'static str,
+    pub found: u64,
+    pub limit: u64,
+}
+
+impl LimitExceeded {
+    pub fn new(source: &str, what: &'static str, found: u64, limit: u64) -> Self {
+        Self {
+            source: log_text(source),
+            what,
+            found,
+            limit,
+        }
+    }
+}
+
+impl fmt::Display for LimitExceeded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Fonte {}: {} excede o teto ({} > {}); os tetos ficam em src/source_limits.rs",
+            self.source, self.what, self.found, self.limit
+        )
+    }
+}
+
+impl fmt::Debug for LimitExceeded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl Error for LimitExceeded {}
+
+/// Bytes allowed for the pages that locate a source (DCB collection and item,
+/// GitHub directory listing) and for error previews.
+pub const DISCOVERY_LIMIT: u64 = 8 * MIB;
+
+/// Limit of a source whose name is not in the table.
+pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 64 * MIB;
+
+/// Limits of bytes per source name, with the real size measured on
+/// 2026-11-11 (the DCB on 2026-11-30) in the comment.
+const DOWNLOAD_LIMITS: &[(&str, u64)] = &[
+    // 230,0 MB
+    ("cosmetics", GIB),
+    // 114,9 MB
+    ("medicines_consultation", GIB),
+    // 46,1 MB
+    ("medicines_open", 512 * MIB),
+    // 10,7 MB
+    ("medicines_prices", 256 * MIB),
+    // 2,2 MB, 1,1 MB and 1,3 MB
+    ("sigtap", 64 * MIB),
+    ("ans_tuss_sigtap", 64 * MIB),
+    ("mapa_veterinary_pharmaceutical_products", 64 * MIB),
+    // 0,58 MB
+    ("dcb", 32 * MIB),
+    // 0,37 MB and 20 KB
+    ("portaria_344", 16 * MIB),
+    ("cannabis", 16 * MIB),
+];
+
+/// Limit of bytes for the source `name`: for the download, for the reuse of a
+/// preserved file and for what the MAPA export returns.
+pub fn download_limit(name: &str) -> u64 {
+    DOWNLOAD_LIMITS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map_or(DEFAULT_DOWNLOAD_LIMIT, |(_, limit)| *limit)
+}
+
+/// Reads at most `limit` bytes. A declared `content_length` over the limit
+/// fails before reading, and a body that grows past it fails as soon as it
+/// does.
+pub fn read_bounded(
+    reader: impl Read,
+    content_length: Option<u64>,
+    limit: u64,
+    source: &str,
+) -> Result<Vec<u8>, BoxError> {
+    if let Some(declared) = content_length.filter(|declared| *declared > limit) {
+        return Err(LimitExceeded::new(
+            source,
+            "bytes declarados (Content-Length)",
+            declared,
+            limit,
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(LimitExceeded::new(
+            source,
+            "bytes recebidos (ao menos)",
+            bytes.len() as u64,
+            limit,
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// Body of an HTTP response with a limit of bytes.
+pub fn bounded_bytes(
+    response: reqwest::blocking::Response,
+    limit: u64,
+    source: &str,
+) -> Result<Vec<u8>, BoxError> {
+    let content_length = response.content_length();
+    read_bounded(response, content_length, limit, source)
+}
+
+/// Body of an HTTP response as text, with a limit of bytes. It decodes like
+/// `Response::text`: by the charset of the `Content-Type` header, UTF-8 when
+/// there is none or it is unknown.
+pub fn bounded_text(
+    response: reqwest::blocking::Response,
+    limit: u64,
+    source: &str,
+) -> Result<String, BoxError> {
+    let charset = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(charset_of)
+        .map(str::to_owned);
+    let bytes = bounded_bytes(response, limit, source)?;
+    Ok(decode_text(&bytes, charset.as_deref()))
+}
+
+fn decode_text(bytes: &[u8], charset: Option<&str>) -> String {
+    let encoding = charset
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(bytes).0.into_owned()
+}
+
+/// The `charset` parameter of a `Content-Type` value, without quotes.
+fn charset_of(content_type: &str) -> Option<&str> {
+    content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// Limits for the entries of a ZIP archive, measured by decompressing them.
+#[derive(Clone, Copy, Debug)]
+pub struct ZipLimits {
+    pub max_entries: usize,
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+/// ZIP archives of the SIGTAP and of the ANS: 87 entries, 34,2 MB in total and
+/// 17,6 MB in the largest entry.
+pub const ARCHIVE: ZipLimits = ZipLimits {
+    max_entries: 1000,
+    max_entry_bytes: 256 * MIB,
+    max_total_bytes: 512 * MIB,
+};
+
+/// XLSX workbooks (DCB, MAPA and the ANS workbook): 22 entries, 11,5 MB in
+/// total and 4,2 MB in the largest entry.
+pub const WORKBOOK: ZipLimits = ZipLimits {
+    max_entries: 1000,
+    max_entry_bytes: 128 * MIB,
+    max_total_bytes: 256 * MIB,
+};
+
+/// Checks the entries of a ZIP archive by decompressing each one without
+/// keeping it. The size is the one measured, never the declared one: the zip
+/// crate does not hold the deflate stream to the size in the header.
+pub fn check_zip(bytes: &[u8], limits: &ZipLimits, source: &str) -> Result<(), BoxError> {
+    open_zip(bytes, limits, source).map(drop)
+}
+
+/// Opens a ZIP archive already checked by [`check_zip`].
+pub fn open_zip<'a>(
+    bytes: &'a [u8],
+    limits: &ZipLimits,
+    source: &str,
+) -> Result<ZipArchive<Cursor<&'a [u8]>>, BoxError> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    if archive.len() > limits.max_entries {
+        return Err(LimitExceeded::new(
+            source,
+            "entradas do ZIP",
+            archive.len() as u64,
+            limits.max_entries as u64,
+        )
+        .into());
+    }
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        // `take` bounds the work to one byte past the limit.
+        let measured = std::io::copy(
+            &mut entry.take(limits.max_entry_bytes + 1),
+            &mut std::io::sink(),
+        )?;
+        if measured > limits.max_entry_bytes {
+            return Err(LimitExceeded::new(
+                source,
+                "tamanho descompactado (ao menos) de uma entrada do ZIP",
+                measured,
+                limits.max_entry_bytes,
+            )
+            .into());
+        }
+        total += measured;
+        if total > limits.max_total_bytes {
+            return Err(LimitExceeded::new(
+                source,
+                "tamanho descompactado (ao menos) do ZIP",
+                total,
+                limits.max_total_bytes,
+            )
+            .into());
+        }
+    }
+    Ok(ZipArchive::new(Cursor::new(bytes))?)
+}
+
+/// Limits for one worksheet and for the workbook that holds it.
+#[derive(Clone, Copy, Debug)]
+pub struct SheetLimits {
+    /// Sheets read from one workbook.
+    pub max_sheets: usize,
+    /// Rows of the box that holds the non-empty cells of a sheet.
+    pub max_rows: u64,
+    /// Columns of that box.
+    pub max_columns: u64,
+    /// Rows times columns: what the dense `Range` allocates.
+    pub max_box_cells: u64,
+    /// Non-empty cells of the whole workbook.
+    pub max_cells: u64,
+    /// Characters of one cell.
+    pub max_cell_chars: usize,
+}
+
+/// Sheets: 2, 5 and 1 in the DCB, the ANS and the MAPA; boxes of at most
+/// 12.773 rows, 35 columns and 103.220 cells; at most 103.220 non-empty cells.
+pub const SHEETS: SheetLimits = SheetLimits {
+    max_sheets: 64,
+    max_rows: 250_000,
+    max_columns: 256,
+    max_box_cells: 10_000_000,
+    max_cells: 2_000_000,
+    // The limit of the Excel itself.
+    max_cell_chars: 32_767,
+};
+
+/// Limits of a workbook: its ZIP container and its sheets.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkbookLimits {
+    pub zip: ZipLimits,
+    pub sheets: SheetLimits,
+}
+
+pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
+    zip: WORKBOOK,
+    sheets: SHEETS,
+};
+
+/// A workbook opened by [`open_xlsx`].
+pub type Workbook<'a> = Xlsx<Cursor<&'a [u8]>>;
+
+/// Opens bytes as an XLSX workbook. Only XLSX is accepted (the DCB used to go
+/// through a format detector that also read XLS and ODS). The ZIP container is
+/// measured first, because `Xlsx::new` loads the shared strings whole.
+pub fn open_xlsx<'a>(
+    bytes: &'a [u8],
+    source: &str,
+    limits: &WorkbookLimits,
+) -> Result<Workbook<'a>, BoxError> {
+    if !matches!(bytes.get(..4), Some(b"PK\x03\x04" | b"PK\x05\x06")) {
+        return Err(format!(
+            "Fonte {}: formato não suportado (esperado XLSX), início {:?}",
+            log_text(source),
+            String::from_utf8_lossy(&bytes[..bytes.len().min(16)])
+                .chars()
+                .map(|character| log_text(&character.to_string()))
+                .collect::<String>()
+        )
+        .into());
+    }
+    check_zip(bytes, &limits.zip, source)?;
+    Ok(Xlsx::new(Cursor::new(bytes))?)
+}
+
+/// What the sheets of one workbook have used of its limits.
+pub struct SheetBudget {
+    source: String,
+    limits: SheetLimits,
+    sheets: usize,
+    cells: u64,
+}
+
+impl SheetBudget {
+    pub fn new(source: &str, limits: &SheetLimits) -> Self {
+        Self {
+            source: source.to_owned(),
+            limits: *limits,
+            sheets: 0,
+            cells: 0,
+        }
+    }
+
+    fn exceeded(&self, what: &'static str, found: u64, limit: u64) -> BoxError {
+        LimitExceeded::new(&self.source, what, found, limit).into()
+    }
+}
+
+/// Reads one sheet cell by cell, checking the limits on every cell, and only
+/// then builds the `Range` the way the calamine does it. The result is the same
+/// as `Reader::worksheet_range`, which allocates the box of the sheet from the
+/// first read cell to the last, however far apart they are; this reader refuses
+/// a box over the limits before that allocation. A limit over the sheet is an
+/// error, never an ignored sheet.
+pub fn read_sheet(
+    workbook: &mut Workbook<'_>,
+    sheet: &str,
+    budget: &mut SheetBudget,
+) -> Result<Range<Data>, BoxError> {
+    budget.sheets += 1;
+    if budget.sheets > budget.limits.max_sheets {
+        return Err(budget.exceeded(
+            "abas examinadas",
+            budget.sheets as u64,
+            budget.limits.max_sheets as u64,
+        ));
+    }
+    let mut reader = match workbook.worksheet_cells_reader(sheet) {
+        Ok(reader) => reader,
+        // Like `worksheet_range`: a part that is not a worksheet is empty.
+        Err(XlsxError::NotAWorksheet(_)) => return Ok(Range::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let limits = budget.limits;
+    let mut cells = Vec::new();
+    let (mut first_row, mut last_row) = (u32::MAX, 0u32);
+    let (mut first_column, mut last_column) = (u32::MAX, 0u32);
+    while let Some(cell) = reader.next_cell()? {
+        let value = cell.get_value();
+        if matches!(value, calamine::DataRef::Empty) {
+            continue;
+        }
+        budget.cells += 1;
+        if budget.cells > limits.max_cells {
+            return Err(budget.exceeded("células não vazias", budget.cells, limits.max_cells));
+        }
+        let text_length = match value {
+            calamine::DataRef::String(text)
+            | calamine::DataRef::DateTimeIso(text)
+            | calamine::DataRef::DurationIso(text) => Some(text.len()),
+            calamine::DataRef::SharedString(text) => Some(text.len()),
+            _ => None,
+        };
+        // A byte count over the limit may still be a short text in characters.
+        if let Some(length) = text_length.filter(|length| *length > limits.max_cell_chars) {
+            let chars = match value {
+                calamine::DataRef::String(text)
+                | calamine::DataRef::DateTimeIso(text)
+                | calamine::DataRef::DurationIso(text) => text.chars().count(),
+                calamine::DataRef::SharedString(text) => text.chars().count(),
+                _ => length,
+            };
+            if chars > limits.max_cell_chars {
+                return Err(budget.exceeded(
+                    "caracteres em uma célula",
+                    chars as u64,
+                    limits.max_cell_chars as u64,
+                ));
+            }
+        }
+        let (row, column) = cell.get_position();
+        first_row = first_row.min(row);
+        last_row = last_row.max(row);
+        first_column = first_column.min(column);
+        last_column = last_column.max(column);
+        let columns = u64::from(last_column - first_column) + 1;
+        let rows = u64::from(last_row - first_row) + 1;
+        if columns > limits.max_columns {
+            return Err(budget.exceeded("colunas da planilha", columns, limits.max_columns));
+        }
+        if rows > limits.max_rows {
+            return Err(budget.exceeded("linhas da planilha", rows, limits.max_rows));
+        }
+        if rows * columns > limits.max_box_cells {
+            return Err(budget.exceeded(
+                "linhas x colunas da planilha",
+                rows * columns,
+                limits.max_box_cells,
+            ));
+        }
+        cells.push(Cell::new((row, column), Data::from(value.clone())));
+    }
+    Ok(Range::from_sparse(cells))
+}
+
+/// Limits for a CSV read whole into memory.
+#[derive(Clone, Copy, Debug)]
+pub struct CsvLimits {
+    pub max_columns: usize,
+    /// Lines times columns, the number of cells the reader builds.
+    pub max_cells: u64,
+}
+
+/// Medicine and cannabis CSV: 50 columns at most and 11.757.700 cells at most
+/// (235.154 lines of the consultation).
+pub const CSV: CsvLimits = CsvLimits {
+    max_columns: 512,
+    max_cells: 100_000_000,
+};
+
+/// Checks the shape of a CSV before the rows are built. The lines are counted
+/// by their line feeds, which overestimates when a quoted field has line
+/// breaks: the error is on the safe side.
+pub fn check_csv_shape(
+    bytes: &[u8],
+    columns: usize,
+    limits: &CsvLimits,
+    source: &str,
+) -> Result<(), BoxError> {
+    if columns > limits.max_columns {
+        return Err(LimitExceeded::new(
+            source,
+            "colunas do cabeçalho",
+            columns as u64,
+            limits.max_columns as u64,
+        )
+        .into());
+    }
+    let lines = bytes.iter().filter(|byte| **byte == b'\n').count() as u64 + 1;
+    let cells = lines.saturating_mul(columns as u64);
+    if cells > limits.max_cells {
+        return Err(LimitExceeded::new(source, "linhas x colunas", cells, limits.max_cells).into());
+    }
+    Ok(())
+}
+
+/// Limits for a CSV read line by line.
+#[derive(Clone, Copy, Debug)]
+pub struct LineLimits {
+    pub max_line_bytes: usize,
+    pub max_lines: u64,
+    pub max_columns: usize,
+}
+
+/// Cosmetics: 401 bytes in the longest line, 1.215.965 lines, 34 columns.
+pub const COSMETICS_LINES: LineLimits = LineLimits {
+    max_line_bytes: 64 * KIB as usize,
+    max_lines: 10_000_000,
+    max_columns: 512,
+};
+
+/// Limits for the fixed-width tables of the SIGTAP ZIP.
+#[derive(Clone, Copy, Debug)]
+pub struct TableLimits {
+    /// Columns in the layout of one table.
+    pub max_layout_columns: usize,
+    /// Sum of lines times columns of all the tables.
+    pub max_cells: u64,
+}
+
+/// SIGTAP: 16 columns in the widest layout and 1.454.861 cells in 41 tables.
+pub const SIGTAP_TABLES: TableLimits = TableLimits {
+    max_layout_columns: 64,
+    max_cells: 20_000_000,
+};
+
+#[cfg(test)]
+#[path = "../tests/support/minimal_xlsx.rs"]
+mod minimal_xlsx;
+
+#[cfg(test)]
+mod tests {
+    use super::minimal_xlsx::{Cell as Fixture, workbook, workbook_cells};
+    use super::*;
+    use calamine::open_workbook_auto_from_rs;
+    use std::{io::Write, time::Instant};
+
+    fn small_zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, contents) in entries {
+            archive.start_file(*name, options).unwrap();
+            archive.write_all(contents).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    fn message(result: Result<impl Sized, BoxError>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn limit_message_names_source_limit_and_value_and_debug_matches() {
+        let error = LimitExceeded::new("dcb", "colunas da planilha", 300, 256);
+        assert_eq!(
+            error.to_string(),
+            "Fonte dcb: colunas da planilha excede o teto (300 > 256); os tetos ficam em src/source_limits.rs"
+        );
+        assert_eq!(format!("{error:?}"), error.to_string());
+    }
+
+    #[test]
+    fn download_limit_covers_every_fetched_source() {
+        let pattern = regex::Regex::new(
+            r#"(?:fetch(?:_file)?|save_source_bytes)\(\s*(?:&?client,\s*)?"([a-z_0-9]+)""#,
+        )
+        .unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        for source in [
+            include_str!("main.rs"),
+            include_str!("dcb.rs"),
+            include_str!("mapa.rs"),
+        ] {
+            for capture in pattern.captures_iter(source) {
+                names.insert(capture[1].to_string());
+            }
+        }
+        assert_eq!(names.len(), 10, "{names:?}");
+        for name in &names {
+            assert!(
+                DOWNLOAD_LIMITS.iter().any(|(known, _)| known == name),
+                "{name} has no explicit limit"
+            );
+        }
+        assert_eq!(download_limit("cosmetics"), GIB);
+        assert_eq!(download_limit("unknown"), DEFAULT_DOWNLOAD_LIMIT);
+    }
+
+    #[test]
+    fn read_bounded_rejects_declared_and_streamed_excess() {
+        let body = vec![b'x'; 100];
+        let error = message(read_bounded(&body[..], Some(101), 100, "dcb"));
+        assert!(error.contains("101 > 100"), "{error}");
+        // No Content-Length: the body is cut one byte past the limit.
+        let error = message(read_bounded(&body[..], None, 99, "dcb"));
+        assert!(error.contains("100 > 99"), "{error}");
+        assert_eq!(
+            read_bounded(&body[..], Some(100), 100, "dcb").unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn text_decoding_follows_the_declared_charset() {
+        assert_eq!(
+            charset_of("text/html; charset=ISO-8859-1"),
+            Some("ISO-8859-1")
+        );
+        assert_eq!(charset_of("text/html; Charset=\"utf-8\""), Some("utf-8"));
+        assert_eq!(charset_of("application/json"), None);
+        assert_eq!(decode_text(b"a\xe7\xe3o", Some("iso-8859-1")), "ação");
+        assert_eq!(decode_text("ação".as_bytes(), None), "ação");
+        assert_eq!(decode_text(b"abc", Some("unknown-charset")), "abc");
+    }
+
+    #[test]
+    fn check_zip_rejects_entry_count_entry_size_and_total() {
+        let zip = small_zip(&[
+            ("a", vec![b'a'; 600]),
+            ("b", vec![b'b'; 600]),
+            ("c", vec![b'c'; 600]),
+        ]);
+        let limits = ZipLimits {
+            max_entries: 3,
+            max_entry_bytes: 1000,
+            max_total_bytes: 2000,
+        };
+        assert!(check_zip(&zip, &limits, "sigtap").is_ok());
+        let error = message(check_zip(
+            &zip,
+            &ZipLimits {
+                max_entries: 2,
+                ..limits
+            },
+            "sigtap",
+        ));
+        assert!(
+            error.contains("entradas do ZIP") && error.contains("3 > 2"),
+            "{error}"
+        );
+        let error = message(check_zip(
+            &zip,
+            &ZipLimits {
+                max_entry_bytes: 500,
+                ..limits
+            },
+            "sigtap",
+        ));
+        assert!(
+            error.contains("uma entrada") && error.contains("501 > 500"),
+            "{error}"
+        );
+        let error = message(check_zip(
+            &zip,
+            &ZipLimits {
+                max_total_bytes: 1500,
+                ..limits
+            },
+            "sigtap",
+        ));
+        assert!(error.contains("1800 > 1500"), "{error}");
+    }
+
+    /// Overwrites the uncompressed size in the local header and in the
+    /// central directory of the only entry of a ZIP archive.
+    fn declare_uncompressed_size(zip: &mut [u8], size: u32) {
+        let find = |signature: &[u8; 4]| zip.windows(4).position(|window| window == signature);
+        let local = find(b"PK\x03\x04").unwrap();
+        let central = find(b"PK\x01\x02").unwrap();
+        zip[local + 22..local + 26].copy_from_slice(&size.to_le_bytes());
+        zip[central + 24..central + 28].copy_from_slice(&size.to_le_bytes());
+    }
+
+    #[test]
+    fn check_zip_measures_real_size_not_declared() {
+        // 4 MiB of zeros compress to a few KiB; the headers say 1 byte.
+        let mut zip = small_zip(&[("big", vec![0u8; 4 * 1024 * 1024])]);
+        declare_uncompressed_size(&mut zip, 1);
+        let limits = ZipLimits {
+            max_entries: 10,
+            max_entry_bytes: 1000,
+            max_total_bytes: 1000,
+        };
+        let started = Instant::now();
+        let result = check_zip(&zip, &limits, "dcb");
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+        // Either the limit trips or the zip crate refuses the lie; never success.
+        assert!(result.is_err());
+    }
+
+    fn cells<'a>(items: &'a [(u32, u32, Fixture<'a>)]) -> Vec<(u32, u32, Fixture<'a>)> {
+        items.to_vec()
+    }
+
+    fn production_budget() -> SheetBudget {
+        SheetBudget::new("dcb", &SHEETS)
+    }
+
+    fn calamine_range(bytes: &[u8], sheet: &str) -> Range<Data> {
+        match open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap() {
+            calamine::Sheets::Xlsx(mut workbook) => workbook.worksheet_range(sheet).unwrap(),
+            _ => panic!("not an XLSX"),
+        }
+    }
+
+    #[test]
+    fn read_sheet_matches_calamine_worksheet_range() {
+        let bytes = workbook_cells(&[
+            (
+                "Planilha1",
+                &cells(&[
+                    (0, 0, Fixture::Text("Nº DCB")),
+                    (0, 1, Fixture::Text("Ação")),
+                    (1, 0, Fixture::Number(7.0)),
+                    (1, 1, Fixture::Empty),
+                    (3, 1, Fixture::Number(1.5)),
+                ]),
+            ),
+            // Starts away from A1 and has its cells out of order.
+            (
+                "Planilha2",
+                &cells(&[
+                    (9, 4, Fixture::Text("fim")),
+                    (4, 2, Fixture::Text("início")),
+                    (6, 3, Fixture::Number(3.0)),
+                ]),
+            ),
+            ("Vazia", &cells(&[])),
+        ]);
+        let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+        let mut budget = production_budget();
+        for sheet in ["Planilha1", "Planilha2", "Vazia"] {
+            let guarded = read_sheet(&mut book, sheet, &mut budget).unwrap();
+            let expected = calamine_range(&bytes, sheet);
+            assert_eq!(guarded.start(), expected.start(), "{sheet}");
+            assert_eq!(guarded.end(), expected.end(), "{sheet}");
+            assert_eq!(guarded, expected, "{sheet}");
+        }
+        let plain = workbook(&[("P", &[&[Fixture::Text("x"), Fixture::Number(2.0)]])]);
+        let mut book = open_xlsx(&plain, "dcb", &WORKBOOK_LIMITS).unwrap();
+        assert_eq!(
+            read_sheet(&mut book, "P", &mut production_budget()).unwrap(),
+            calamine_range(&plain, "P")
+        );
+    }
+
+    #[test]
+    fn read_sheet_rejects_sparse_corner_with_production_limits() {
+        // A1 and XFD1048576: the dense box would hold about 17 billion cells.
+        let bytes = workbook_cells(&[(
+            "P",
+            &cells(&[
+                (0, 0, Fixture::Text("a")),
+                (1_048_575, 16_383, Fixture::Text("b")),
+            ]),
+        )]);
+        let started = Instant::now();
+        let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+        let error = message(read_sheet(&mut book, "P", &mut production_budget()));
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+        assert!(
+            error.contains("colunas da planilha") && error.contains("16384 > 256"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn read_sheet_rejects_rows_cells_box_and_long_cell() {
+        let limits = SheetLimits {
+            max_sheets: 4,
+            max_rows: 100,
+            max_columns: 10,
+            max_box_cells: 500,
+            max_cells: 6,
+            max_cell_chars: 5,
+        };
+        let run = |items: &[(u32, u32, Fixture)]| {
+            let bytes = workbook_cells(&[("P", &items.to_vec())]);
+            let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+            read_sheet(&mut book, "P", &mut SheetBudget::new("dcb", &limits))
+        };
+        let error = message(run(&[
+            (0, 0, Fixture::Text("a")),
+            (100, 0, Fixture::Text("b")),
+        ]));
+        assert!(
+            error.contains("linhas da planilha") && error.contains("101 > 100"),
+            "{error}"
+        );
+        let error = message(run(&[
+            (0, 0, Fixture::Text("a")),
+            (60, 9, Fixture::Text("b")),
+        ]));
+        assert!(
+            error.contains("linhas x colunas") && error.contains("610 > 500"),
+            "{error}"
+        );
+        let seven = (0..7)
+            .map(|column| (0, column, Fixture::Number(1.0)))
+            .collect::<Vec<_>>();
+        let error = message(run(&seven));
+        assert!(
+            error.contains("células não vazias") && error.contains("7 > 6"),
+            "{error}"
+        );
+        let error = message(run(&[(0, 0, Fixture::Text("abcdef"))]));
+        assert!(
+            error.contains("caracteres em uma célula") && error.contains("6 > 5"),
+            "{error}"
+        );
+        // Characters, not bytes: five accented letters are ten bytes.
+        assert!(run(&[(0, 0, Fixture::Text("ááááá"))]).is_ok());
+        // Empty cells do not count.
+        let empties = (0..20)
+            .map(|column| (0, column % 10, Fixture::Empty))
+            .collect::<Vec<_>>();
+        assert!(run(&empties).is_ok());
+    }
+
+    #[test]
+    fn sheet_budget_is_shared_across_sheets() {
+        let limits = SheetLimits {
+            max_sheets: 2,
+            max_cells: 5,
+            ..SHEETS
+        };
+        let three = (0..3)
+            .map(|column| (0, column, Fixture::Number(1.0)))
+            .collect::<Vec<_>>();
+        let bytes = workbook_cells(&[("A", &three), ("B", &three), ("C", &three)]);
+        let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+        let mut budget = SheetBudget::new("dcb", &limits);
+        assert!(read_sheet(&mut book, "A", &mut budget).is_ok());
+        let error = message(read_sheet(&mut book, "B", &mut budget));
+        assert!(
+            error.contains("células não vazias") && error.contains("6 > 5"),
+            "{error}"
+        );
+        let mut budget = SheetBudget::new(
+            "dcb",
+            &SheetLimits {
+                max_cells: 100,
+                ..limits
+            },
+        );
+        read_sheet(&mut book, "A", &mut budget).unwrap();
+        read_sheet(&mut book, "B", &mut budget).unwrap();
+        let error = message(read_sheet(&mut book, "C", &mut budget));
+        assert!(
+            error.contains("abas examinadas") && error.contains("3 > 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn open_xlsx_rejects_other_formats_and_inflated_containers() {
+        let error = message(open_xlsx(b"<html>\x1b[31m</html>", "dcb", &WORKBOOK_LIMITS));
+        assert!(
+            error.contains("esperado XLSX") && !error.contains('\u{1b}'),
+            "{error}"
+        );
+        let error = message(open_xlsx(
+            b"\xd0\xcf\x11\xe0 old xls",
+            "dcb",
+            &WORKBOOK_LIMITS,
+        ));
+        assert!(error.contains("esperado XLSX"), "{error}");
+        let bytes = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        let tight = WorkbookLimits {
+            zip: ZipLimits {
+                max_entries: 3,
+                ..WORKBOOK
+            },
+            sheets: SHEETS,
+        };
+        assert!(message(open_xlsx(&bytes, "dcb", &tight)).contains("entradas do ZIP"));
+    }
+
+    #[test]
+    fn check_csv_shape_rejects_columns_and_cells() {
+        let limits = CsvLimits {
+            max_columns: 4,
+            max_cells: 20,
+        };
+        let csv = b"a;b;c\n1;2;3\n4;5;6\n";
+        assert!(check_csv_shape(csv, 3, &limits, "medicines_open").is_ok());
+        let error = message(check_csv_shape(csv, 5, &limits, "medicines_open"));
+        assert!(
+            error.contains("colunas do cabeçalho") && error.contains("5 > 4"),
+            "{error}"
+        );
+        // Four line feeds, five lines of four columns.
+        let error = message(check_csv_shape(
+            b"\n\n\n\n",
+            4,
+            &CsvLimits {
+                max_cells: 19,
+                ..limits
+            },
+            "medicines_open",
+        ));
+        assert!(
+            error.contains("linhas x colunas") && error.contains("20 > 19"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the real sources of CATALOGO_REAL_SOURCES"]
+    fn guarded_reader_matches_calamine_on_real_sources() {
+        let folder = std::env::var("CATALOGO_REAL_SOURCES")
+            .expect("set CATALOGO_REAL_SOURCES to a folder with the preserved sources");
+        let mut compared = 0;
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(&path).unwrap();
+            let workbook_bytes = if name.ends_with(".xlsx") {
+                bytes
+            } else if name.starts_with("ans_tuss_sigtap") && name.ends_with(".zip") {
+                let mut archive = open_zip(&bytes, &ARCHIVE, "ans_tuss_sigtap").unwrap();
+                let inner = (0..archive.len())
+                    .map(|index| archive.by_index(index).unwrap().name().to_string())
+                    .find(|inner| inner.to_lowercase().ends_with(".xlsx"))
+                    .unwrap();
+                let mut contents = Vec::new();
+                archive
+                    .by_name(&inner)
+                    .unwrap()
+                    .read_to_end(&mut contents)
+                    .unwrap();
+                contents
+            } else {
+                continue;
+            };
+            let mut guarded = open_xlsx(&workbook_bytes, &name, &WORKBOOK_LIMITS).unwrap();
+            let mut expected = open_workbook_auto_from_rs(Cursor::new(&workbook_bytes)).unwrap();
+            let mut budget = SheetBudget::new(&name, &SHEETS);
+            for sheet in guarded.sheet_names() {
+                let actual = read_sheet(&mut guarded, &sheet, &mut budget).unwrap();
+                let wanted = expected.worksheet_range(&sheet).unwrap();
+                assert_eq!(actual.start(), wanted.start(), "{name} {sheet}");
+                assert_eq!(actual.end(), wanted.end(), "{name} {sheet}");
+                assert!(actual == wanted, "{name} {sheet}: cells differ");
+                compared += 1;
+            }
+        }
+        assert!(compared >= 3, "only {compared} sheets compared in {folder}");
+    }
+}
