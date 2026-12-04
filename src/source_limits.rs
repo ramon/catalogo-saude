@@ -135,6 +135,11 @@ const REFERENCE_2026_12_04_PRICES: Reference = Reference {
     bytes: 10_671_353,
     date: "2026-12-04",
 };
+/// The PMC list of the CMED of 2026-11-09 (`Content-Length` on 2026-12-04).
+const REFERENCE_2026_12_04_PMC: Reference = Reference {
+    bytes: 12_844_990,
+    date: "2026-12-04",
+};
 
 /// Limits of bytes per source name, with the real size measured on
 /// 2026-11-11 (the DCB on 2026-11-30) in the comment.
@@ -160,6 +165,12 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
         twice_in_mib(REFERENCE_2026_12_04_PRICES.bytes),
         Some(REFERENCE_2026_12_04_PRICES),
     ),
+    // The PMC list of the CMED is held to twice its size too (12,8 MB).
+    (
+        "medicines_pmc",
+        twice_in_mib(REFERENCE_2026_12_04_PMC.bytes),
+        Some(REFERENCE_2026_12_04_PMC),
+    ),
     // 2,2 MB, 1,1 MB and 1,3 MB
     ("sigtap", 64 * MIB, None),
     ("ans_tuss_sigtap", 64 * MIB, None),
@@ -171,6 +182,11 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     ("portaria_344", 2 * MIB, None),
     ("cannabis", 16 * MIB, None),
 ];
+
+/// Bytes allowed for the page of the CMED where the link of the PMC list is
+/// found. Measured: 467.203 bytes (2026-12-04). Limit: 4 MiB, which is 9 times
+/// that: the page is not held to the 2× rule, and 1 MiB would leave only 2,2×.
+pub const CMED_PAGE_LIMIT: u64 = 4 * MIB;
 
 /// Limit of bytes for the source `name`: for the download, for the reuse of a
 /// preserved file and for what the MAPA export returns.
@@ -437,11 +453,44 @@ pub const SHEETS: SheetLimits = SheetLimits {
 pub struct WorkbookLimits {
     pub zip: ZipLimits,
     pub sheets: SheetLimits,
+    /// Bytes `xl/sharedStrings.xml` may have once decompressed: the calamine
+    /// loads it whole when it opens the workbook.
+    pub max_shared_strings_bytes: u64,
 }
 
 pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
     zip: WORKBOOK,
     sheets: SHEETS,
+    // The limit of an entry: what the shared strings had before they had one of
+    // their own.
+    max_shared_strings_bytes: 32 * MIB,
+};
+
+/// The PMC list of the CMED (ADR 0006, decision 3), which is larger than the
+/// other workbooks. Measured on the list of 2026-11-09: 13 ZIP entries, 70.257.049
+/// bytes in the largest (`xl/worksheets/sheet2.xml`) and 79.194.524 in total;
+/// 8.891.810 bytes of shared strings; 26.695 rows, 74 columns, a box of
+/// 1.975.430 positions and 1.818.640 non-empty cells. Limits, 2,2 to 2,8 times
+/// those, so that the limit of bytes of the file (twice its size) is the first
+/// to trip when the list grows in proportion: 64 entries, 160 MiB an entry and
+/// 192 MiB in all; 20 MiB of shared strings; 60.000 rows, 128 columns, a box of
+/// 4.500.000 positions, 4.000.000 cells and 40 MiB of cell text.
+pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
+    zip: ZipLimits {
+        max_entries: 64,
+        max_entry_bytes: 160 * MIB,
+        max_total_bytes: 192 * MIB,
+    },
+    sheets: SheetLimits {
+        max_sheets: 4,
+        max_rows: 60_000,
+        max_columns: 128,
+        max_box_cells: 4_500_000,
+        max_cells: 4_000_000,
+        max_cell_chars: 32_767,
+        max_text_bytes: 40 * MIB,
+    },
+    max_shared_strings_bytes: 20 * MIB,
 };
 
 /// A workbook opened by [`open_xlsx`].
@@ -475,6 +524,23 @@ pub fn open_xlsx<'a>(
             log_text(source)
         )
         .into());
+    }
+    // The calamine loads the shared strings whole: measured by decompressing,
+    // like the entries, one byte past the limit.
+    if let Ok(entry) = archive.by_name("xl/sharedStrings.xml") {
+        let measured = std::io::copy(
+            &mut entry.take(limits.max_shared_strings_bytes + 1),
+            &mut std::io::sink(),
+        )?;
+        if measured > limits.max_shared_strings_bytes {
+            return Err(LimitExceeded::new(
+                source,
+                "tamanho descompactado (ao menos) de xl/sharedStrings.xml",
+                measured,
+                limits.max_shared_strings_bytes,
+            )
+            .into());
+        }
     }
     drop(archive);
     Ok(Xlsx::new(Cursor::new(bytes))?)
@@ -710,6 +776,10 @@ pub fn header_sha256(text: &str) -> String {
 /// A CSV source whose header is not the one the code was written for.
 pub struct HeaderMismatch {
     source: String,
+    /// What kind of header it is: "do CSV" or "da planilha".
+    what: &'static str,
+    /// The table of hashes to update.
+    table: &'static str,
     expected: String,
     found: String,
 }
@@ -718,10 +788,12 @@ impl fmt::Display for HeaderMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Fonte {}: cabeçalho do CSV diferente do esperado (SHA-256 esperado {}, encontrado {}); a fonte foi recusada. Revise o código que lê esta fonte para o novo cabeçalho e atualize o hash em src/source_limits.rs (CSV_HEADER_SHA256)",
+            "Fonte {}: cabeçalho {} diferente do esperado (SHA-256 esperado {}, encontrado {}); a fonte foi recusada. Revise o código que lê esta fonte para o novo cabeçalho e atualize o hash em src/source_limits.rs ({})",
             log_text(&self.source),
+            self.what,
             self.expected,
-            self.found
+            self.found,
+            self.table
         )
     }
 }
@@ -761,6 +833,62 @@ pub fn check_header(
     if found != expected {
         return Err(HeaderMismatch {
             source: source.to_owned(),
+            what: "do CSV",
+            table: "CSV_HEADER_SHA256",
+            expected: expected.to_owned(),
+            found,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// What the header row of a worksheet has to hash to (ADR 0006, decision 4).
+///
+/// Like [`CSV_HEADER_SHA256`], the code keeps only the SHA-256 (hex) of the
+/// header, never its columns. The row is serialized by [`sheet_header_sha256`].
+/// The PMC list of the CMED has a column that changes its name every year
+/// (`COMERCIALIZAÇÃO <ano>`): the new year refuses the source until the code
+/// that reads it is reviewed and the hash is updated here.
+pub const SHEET_HEADER_SHA256: &[(&str, &str)] = &[(
+    "medicines_pmc",
+    "d26aa277bc884f744fcb6d8276a5bbd6951a9d30e9ab621f6931193f97f18443",
+)];
+
+/// The header hash expected for `source`, a name of [`SHEET_HEADER_SHA256`].
+pub fn expected_sheet_header_sha256(source: &str) -> &'static str {
+    SHEET_HEADER_SHA256
+        .iter()
+        .find(|(known, _)| *known == source)
+        .map(|(_, hash)| *hash)
+        .unwrap_or_else(|| panic!("sheet source {source} has no header hash"))
+}
+
+/// SHA-256, in lowercase hex, of the header row of a worksheet: its cells from
+/// column A to the last non-empty one, each as the text read (an empty cell is
+/// the empty text), joined by U+0009 (tab), in UTF-8. Nothing is normalized, not
+/// even by `trim` (which in Rust also removes U+00A0).
+pub fn sheet_header_sha256(cells: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let used = cells
+        .iter()
+        .rposition(|cell| !cell.is_empty())
+        .map_or(0, |last| last + 1);
+    Sha256::digest(cells[..used].join("\t").as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Refuses the worksheet when its header row (`cells`, see
+/// [`sheet_header_sha256`]) does not hash to `expected`.
+pub fn check_sheet_header(source: &str, cells: &[String], expected: &str) -> Result<(), BoxError> {
+    let found = sheet_header_sha256(cells);
+    if found != expected {
+        return Err(HeaderMismatch {
+            source: source.to_owned(),
+            what: "da planilha",
+            table: "SHEET_HEADER_SHA256",
             expected: expected.to_owned(),
             found,
         }
@@ -1567,7 +1695,7 @@ mod tests {
                 max_entries: 3,
                 ..WORKBOOK
             },
-            sheets: SHEETS,
+            ..WORKBOOK_LIMITS
         };
         assert!(message(open_xlsx(&bytes, "dcb", &tight)).contains("entradas do ZIP"));
     }
@@ -1798,5 +1926,134 @@ mod tests {
             }
         }
         assert!(compared >= 3, "only {compared} sheets compared in {folder}");
+    }
+
+    #[test]
+    fn the_pmc_list_is_held_to_twice_its_reference_and_says_so() {
+        // 25 MiB, computed apart from the table: 2 x 12.844.990 B rounded up.
+        assert_eq!(download_limit("medicines_pmc"), 26_214_400);
+        assert!(download_limit("medicines_pmc") >= 2 * 12_844_990);
+        let error = LimitExceeded::download(
+            "medicines_pmc",
+            "bytes declarados (Content-Length)",
+            26_214_401,
+            download_limit("medicines_pmc"),
+        )
+        .to_string();
+        assert!(
+            error.contains("o teto é 2× o tamanho de referência (12844990 bytes em 2026-12-04)"),
+            "{error}"
+        );
+        assert_eq!(CMED_PAGE_LIMIT, 4 * MIB);
+    }
+
+    fn row(cells: &[&str]) -> Vec<String> {
+        cells.iter().map(|cell| cell.to_string()).collect()
+    }
+
+    #[test]
+    fn a_sheet_header_hashes_its_cells_joined_by_tabs_without_any_normalization() {
+        use sha2::{Digest, Sha256};
+        let hex = |text: &str| {
+            Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(sheet_header_sha256(&row(&["A", "B", "C"])), hex("A\tB\tC"));
+        // Nothing is trimmed: not even the no-break space, which `trim` removes.
+        assert_ne!(
+            sheet_header_sha256(&row(&["A", "B\u{a0}"])),
+            sheet_header_sha256(&row(&["A", "B"]))
+        );
+        // A trailing empty cell is not part of the row.
+        assert_eq!(
+            sheet_header_sha256(&row(&["A", "B", ""])),
+            sheet_header_sha256(&row(&["A", "B"]))
+        );
+        // An empty cell inside the row is.
+        assert_ne!(
+            sheet_header_sha256(&row(&["A", "", "B"])),
+            sheet_header_sha256(&row(&["A", "B"]))
+        );
+    }
+
+    #[test]
+    fn check_sheet_header_accepts_the_recorded_row_and_refuses_any_other() {
+        let expected = sheet_header_sha256(&row(&["A", "B", "C"]));
+        assert!(check_sheet_header("medicines_pmc", &row(&["A", "B", "C"]), &expected).is_ok());
+        for changed in [
+            row(&["A", "X", "C"]),
+            row(&["A", "C"]),
+            row(&["A", "C", "B"]),
+            row(&["A", "B", "C", "D"]),
+            row(&["A", "B", "C\u{a0}"]),
+            row(&["a", "B", "C"]),
+        ] {
+            let error = message(check_sheet_header("medicines_pmc", &changed, &expected));
+            assert!(
+                error.contains("Fonte medicines_pmc")
+                    && error.contains("cabeçalho da planilha diferente do esperado")
+                    && error.contains(&format!("esperado {expected}"))
+                    && error.contains(&format!("encontrado {}", sheet_header_sha256(&changed)))
+                    && error.contains("a fonte foi recusada")
+                    && error.contains("src/source_limits.rs (SHEET_HEADER_SHA256)"),
+                "{changed:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sheet_source_has_a_header_hash() {
+        assert_eq!(SHEET_HEADER_SHA256.len(), 1);
+        let hash = expected_sheet_header_sha256("medicines_pmc");
+        assert!(
+            hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{hash}"
+        );
+    }
+
+    fn shared_strings_bytes(bytes: &[u8]) -> u64 {
+        let mut archive = open_zip(bytes, &WORKBOOK, "dcb").unwrap();
+        let entry = archive.by_name("xl/sharedStrings.xml").unwrap();
+        std::io::copy(&mut entry.take(u64::MAX), &mut std::io::sink()).unwrap()
+    }
+
+    #[test]
+    fn open_xlsx_holds_the_shared_strings_to_their_own_limit() {
+        let long = "x".repeat(500);
+        let bytes = workbook(&[("P", &[&[Fixture::Shared(&long), Fixture::Shared("y")]])]);
+        let size = shared_strings_bytes(&bytes);
+        let with_limit = |max_shared_strings_bytes| WorkbookLimits {
+            max_shared_strings_bytes,
+            ..WORKBOOK_LIMITS
+        };
+        assert!(open_xlsx(&bytes, "dcb", &with_limit(size)).is_ok());
+        let error = message(open_xlsx(&bytes, "dcb", &with_limit(size - 1)));
+        assert!(
+            error.contains("tamanho descompactado (ao menos) de xl/sharedStrings.xml")
+                && error.contains(&format!("{size} > {}", size - 1)),
+            "{error}"
+        );
+        // The limit measures what is there, one byte past it, not the header.
+        // A workbook without shared strings has nothing to hold.
+        let plain = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        assert!(open_xlsx(&plain, "dcb", &with_limit(0)).is_ok());
+    }
+
+    #[test]
+    fn the_pmc_workbook_limits_are_tighter_than_the_common_ones_for_the_strings_only() {
+        // The shared strings of the common workbooks keep the 32 MiB they had.
+        assert_eq!(WORKBOOK_LIMITS.max_shared_strings_bytes, 32 * MIB);
+        assert_eq!(CMED_PMC_WORKBOOK.max_shared_strings_bytes, 20 * MIB);
+        assert_eq!(CMED_PMC_WORKBOOK.zip.max_entries, 64);
+        assert_eq!(CMED_PMC_WORKBOOK.zip.max_entry_bytes, 160 * MIB);
+        assert_eq!(CMED_PMC_WORKBOOK.zip.max_total_bytes, 192 * MIB);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_rows, 60_000);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_columns, 128);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_box_cells, 4_500_000);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_cells, 4_000_000);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_text_bytes, 40 * MIB);
+        assert_eq!(WORKBOOK_LIMITS.sheets.max_rows, SHEETS.max_rows);
     }
 }
