@@ -6,10 +6,18 @@
 //! that names the source, the limit and the value found.
 //!
 //! Outside this module no code may open a workbook or a ZIP archive of a
-//! source, nor read an HTTP body without a limit. The limits are fixed in the
-//! code, with a margin of at least 4.5 times over the real sources measured on
-//! 2026-11-11 and 2026-11-30 (see the README); when a real source grows past
-//! its margin, raise the limit here in a new release.
+//! source, nor read an HTTP body without a limit or parse HTML of a source.
+//! Beside the limits of units (rows, columns, cells) the readers keep a budget
+//! of the bytes they materialize ([`ByteBudget`]), because text copied per
+//! unit is what a unit limit does not bound.
+//!
+//! The limits are fixed in the code. Each one is documented with what was
+//! measured in the real sources (2026-11-11, the DCB on 2026-11-30, the medicine
+//! files also on 2026-12-04) and, apart from it, the limit. The margin over
+//! the real source is at least 4.5 times, except for the byte limits of the
+//! three medicine files, which are twice their size on 2026-12-04 (see
+//! `DOWNLOAD_LIMITS`). See the README; when a real source grows past its
+//! limit, raise it here in a new release.
 
 use crate::log_text::log_text;
 use calamine::{Cell, Data, Range, Reader, Xlsx, XlsxError};
@@ -72,7 +80,7 @@ impl fmt::Display for LimitExceeded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Fonte {}: {} excede o teto ({} > {}",
+            "Fonte {}: {} excede o teto ({} > {})",
             self.source, self.what, self.found, self.limit
         )?;
         if let Some(reference) = &self.reference {
@@ -82,7 +90,7 @@ impl fmt::Display for LimitExceeded {
                 reference.bytes, reference.date
             )?;
         }
-        write!(formatter, "); os tetos ficam em src/source_limits.rs")
+        write!(formatter, "; os tetos ficam em src/source_limits.rs")
     }
 }
 
@@ -94,8 +102,10 @@ impl fmt::Debug for LimitExceeded {
 
 impl Error for LimitExceeded {}
 
-/// Bytes allowed for the pages that locate a source (DCB collection and item,
-/// GitHub directory listing) and for error previews.
+/// Bytes allowed for what locates a source or answers the MAPA, apart from the
+/// pages of the DCB ([`HTML_PAGE_LIMIT`]): the GitHub directory listing
+/// (measured: 6.387 bytes), the MAPA responses and the error previews. Limit:
+/// 8 MiB.
 pub const DISCOVERY_LIMIT: u64 = 8 * MIB;
 
 /// Limit of a source whose name is not in the table.
@@ -248,10 +258,12 @@ fn charset_of(content_type: &str) -> Option<&str> {
     })
 }
 
-/// Bytes allowed for each page of the DCB. Measured: 120 to 128 KB.
+/// Bytes allowed for each page of the DCB (collection and item). Measured:
+/// 119.645 and 127.781 bytes. Limit: 1 MiB.
 pub const HTML_PAGE_LIMIT: u64 = MIB;
 
-/// Time allowed to parse one HTML page. The parser of the HTML is not linear
+/// Time allowed to parse one HTML page. Measured (release): 2 to 13 ms for the
+/// pages of the DCB and the Portaria. Limit: 10 s. The parser of the HTML is not linear
 /// in the nesting of the elements (200 KB of `<div>` inside each other take
 /// seconds, 800 KB take minutes), so the bytes limit is not enough.
 pub const HTML_PARSE_LIMIT: Duration = Duration::from_secs(10);
@@ -308,8 +320,9 @@ pub struct ZipLimits {
     pub max_total_bytes: u64,
 }
 
-/// ZIP archives of the SIGTAP and of the ANS: 87 entries, 34,2 MB in total and
-/// 17,6 MB in the largest entry.
+/// ZIP archives of the SIGTAP and of the ANS. Measured: 87 entries, 34,2 MB in
+/// total and 17,6 MB in the largest entry. Limits: 1.000 entries, 256 MiB for
+/// an entry and 512 MiB in total.
 pub const ARCHIVE: ZipLimits = ZipLimits {
     max_entries: 1000,
     max_entry_bytes: 256 * MIB,
@@ -654,7 +667,11 @@ pub const CSV_ROW_COST: u64 = 160;
 /// What one CSV field costs besides its text: its end index.
 pub const CSV_FIELD_COST: u64 = 8;
 
-/// CSV of the medicines and cannabis.
+/// The shape limits of the CSV of the medicines and cannabis. Measured: 45
+/// columns at most (the consultation), a header of 750 bytes, 229.540 records
+/// and 10.329.300 cells at most (records times columns of the consultation).
+/// Limits: 512 fields in a record, 16 KiB of header and 100 million cells.
+/// `max_materialized_bytes` is set by [`csv_limits`], per source.
 pub const CSV: CsvLimits = CsvLimits {
     max_columns: 512,
     max_header_bytes: 16 * KIB as usize,
@@ -772,7 +789,8 @@ pub struct LineLimits {
     pub max_columns: usize,
 }
 
-/// Cosmetics: 401 bytes in the longest line, 1.215.965 lines, 34 columns.
+/// Cosmetics. Measured: 401 bytes in the longest line, 1.215.965 lines and 34
+/// columns. Limits: 64 KiB, 10 million lines and 512 columns.
 pub const COSMETICS_LINES: LineLimits = LineLimits {
     max_line_bytes: 64 * KIB as usize,
     max_lines: 10_000_000,
