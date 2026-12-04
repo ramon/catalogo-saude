@@ -661,7 +661,11 @@ pub(crate) fn build(
     for (key, builder) in &builders {
         let id = group_id(key);
         if !ids.insert(id.clone()) {
-            return Err(format!("Identificador de grupo duplicado: {id} ({key})").into());
+            return Err(format!(
+                "Identificador de grupo duplicado: {id} ({})",
+                crate::log_text::log_text(key)
+            )
+            .into());
         }
         let group = finalize_group(
             classifier,

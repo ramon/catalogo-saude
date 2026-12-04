@@ -89,19 +89,26 @@ pub fn latest_sigtap_url(
         .filter(|entry| entry.name.starts_with("TabelaUnificada_") && entry.name.ends_with(".zip"))
         .max_by(|left, right| left.name.cmp(&right.name))
         .ok_or("Nenhum ZIP TabelaUnificada encontrado no diretório SIGTAP")?;
-    let url = latest.download_url.ok_or_else(|| {
-        format!(
-            "GitHub não informou URL para {}",
-            crate::log_text::log_text(&latest.name)
-        )
-    })?;
-    check_source_url(
-        &reqwest::Url::parse(&url)?,
-        SIGTAP_DOWNLOAD_HOST,
-        "download_url do SIGTAP",
-    )?;
+    let url = latest
+        .download_url
+        .ok_or_else(|| format!("GitHub não informou URL para {}", log_text(&latest.name)))?;
+    let url = sigtap_download_url(&url)?;
     eprintln!("ZIP SIGTAP mais recente: {}", log_text(&latest.name));
     Ok(url)
+}
+
+/// The `download_url` of the GitHub API as the URL that is requested, recorded
+/// and printed: parsed (which drops tabs and line feeds and percent-encodes
+/// control and bidirectional characters) and held to the allowed host.
+fn sigtap_download_url(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let url = reqwest::Url::parse(raw).map_err(|error| {
+        format!(
+            "download_url do SIGTAP inválida ({error}): {}",
+            log_text(raw)
+        )
+    })?;
+    check_source_url(&url, SIGTAP_DOWNLOAD_HOST, "download_url do SIGTAP")?;
+    Ok(url.into())
 }
 
 pub fn latest_dcb_url(
@@ -1207,6 +1214,24 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn sigtap_download_url_is_requested_in_its_parsed_form() {
+        let plain = "https://raw.githubusercontent.com/RenatoKR/SIGTAP/main/tabelas/TabelaUnificada_202611_v2611051737.zip";
+        assert_eq!(sigtap_download_url(plain).unwrap(), plain);
+        // A line feed and a bidirectional override must not reach the logs,
+        // the control or the manifest as they came.
+        let hostile =
+            "https://raw.githubusercontent.com/RenatoKR/SIGTAP/main/tabelas/a\n\u{202e}.zip";
+        let url = sigtap_download_url(hostile).unwrap();
+        assert!(!url.contains('\n') && !url.contains('\u{202e}'), "{url:?}");
+        assert!(url.is_ascii(), "{url:?}");
+        let error = sigtap_download_url("https://evil.example/\u{1b}[2J.zip")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(sigtap_download_url("not a url\n").is_err());
     }
 
     #[test]

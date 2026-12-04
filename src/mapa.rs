@@ -1,5 +1,5 @@
 use crate::downloads::{DownloadControl, Manifest, save_source_bytes};
-use crate::log_text::log_text;
+use crate::log_text::{log_excerpt, log_text};
 use crate::source_limits::{
     DISCOVERY_LIMIT, SheetBudget, WORKBOOK, WORKBOOK_LIMITS, bounded_bytes, bounded_text,
     download_limit, open_xlsx, open_zip, read_sheet,
@@ -25,7 +25,7 @@ const SOURCE: &str = "mapa_veterinary_pharmaceutical_products";
 /// Start of an HTTP error body, safe to put in an error message.
 fn error_preview(response: reqwest::blocking::Response) -> String {
     let body = bounded_text(response, DISCOVERY_LIMIT, "mapa (corpo de erro)").unwrap_or_default();
-    log_text(&body.chars().take(240).collect::<String>())
+    log_excerpt(&body, 240)
 }
 
 pub const PAGE: &str = "https://mapa-indicadores.agricultura.gov.br/publico/extensions/Produtos_Farmaceuticos/Produtos_Farmaceuticos.html";
@@ -179,7 +179,9 @@ fn normalize_products(rows: Vec<Value>) -> Result<Vec<Value>, Box<dyn std::error
             let product_name = field(&row, "Nome do Produto");
             if registration.is_empty() || product_name.is_empty() {
                 return Err(format!(
-                    "Produto MAPA sem nome ou registro: nome={product_name:?}, registro={registration:?}"
+                    "Produto MAPA sem nome ou registro: nome=\"{}\", registro=\"{}\"",
+                    log_text(&product_name),
+                    log_text(&registration)
                 )
                 .into());
             }
@@ -428,8 +430,13 @@ fn connect_websocket(
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    tungstenite::client_tls_with_config(request, stream, None, None)
-        .map_err(|error| format!("Handshake WebSocket do MAPA falhou: {error:?}").into())
+    tungstenite::client_tls_with_config(request, stream, None, None).map_err(|error| {
+        format!(
+            "Handshake WebSocket do MAPA falhou: {}",
+            log_excerpt(&format!("{error:?}"), 240)
+        )
+        .into()
+    })
 }
 
 fn csrf_cookie(header: &str) -> Option<&str> {
@@ -510,7 +517,11 @@ impl QlikRpc {
                         return Err(format!("Resposta JSON-RPC inválida para {method}").into());
                     }
                     if let Some(error) = response.get("error") {
-                        return Err(format!("Erro JSON-RPC em {method}: {error}").into());
+                        return Err(format!(
+                            "Erro JSON-RPC em {method}: {}",
+                            log_excerpt(&error.to_string(), 240)
+                        )
+                        .into());
                     }
                     let result = response
                         .get("result")
@@ -520,9 +531,11 @@ impl QlikRpc {
                 }
                 Message::Ping(data) => socket.send(Message::Pong(data))?,
                 Message::Close(frame) => {
-                    return Err(
-                        format!("WebSocket do Qlik fechou durante {method}: {frame:?}").into(),
-                    );
+                    return Err(format!(
+                        "WebSocket do Qlik fechou durante {method}: {}",
+                        log_excerpt(&format!("{frame:?}"), 240)
+                    )
+                    .into());
                 }
                 Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
@@ -537,7 +550,11 @@ fn check_warnings(value: &Value, method: &str) -> Result<(), Box<dyn std::error:
                 let has_warning = warnings.as_array().is_some_and(|items| !items.is_empty())
                     || (!warnings.is_null() && !warnings.as_array().is_some());
                 if has_warning {
-                    return Err(format!("Qlik retornou qWarnings em {method}: {warnings}").into());
+                    return Err(format!(
+                        "Qlik retornou qWarnings em {method}: {}",
+                        log_excerpt(&warnings.to_string(), 240)
+                    )
+                    .into());
                 }
             }
             for child in object.values() {
@@ -614,7 +631,10 @@ fn validate_xlsx(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         bytes.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
     ) {
-        let preview = log_text(&String::from_utf8_lossy(&bytes[..bytes.len().min(160)]));
+        let preview = log_excerpt(
+            &String::from_utf8_lossy(&bytes[..bytes.len().min(160)]),
+            160,
+        );
         return Err(format!("ExportData não retornou XLSX válido (início: {preview:?})").into());
     }
     let mut archive = open_zip(bytes, &WORKBOOK, SOURCE)?;
@@ -782,6 +802,21 @@ mod tests {
         assert_eq!(details["control_groups"], json!(["B", "C1"]));
         assert_eq!(details["controlled_ingredient_flags"], json!(["N", "S"]));
         assert_eq!(details["is_controlled"], true);
+    }
+
+    #[test]
+    fn product_without_name_reports_neutralized_source_text() {
+        let error = normalize_products(vec![json!({
+            "Registro do Produto": "R\u{202e}1\u{1b}",
+            "Nome do Produto": "",
+        })])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(r#"registro="R\u{202e}1\u{1b}""#), "{error}");
+        assert!(
+            !error.contains('\u{202e}') && !error.contains('\u{1b}'),
+            "{error}"
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::log_text::log_text;
 use crate::output::StatusBatchWriter;
 use crate::source_limits::{COSMETICS_LINES, LimitExceeded, LineLimits};
 use encoding_rs::WINDOWS_1252;
@@ -268,7 +269,7 @@ impl CosmeticProducts {
                 || previous.name.as_ref() != input.name
                 || self.manufacturers[previous.manufacturer_id].as_ref() != input.manufacturer
             {
-                return Err(format!("NU_PROCESSO {} conflitante", input.id).into());
+                return Err(format!("NU_PROCESSO {} conflitante", log_text(input.id)).into());
             }
             previous.is_active &= input.is_active;
         } else {
@@ -352,8 +353,10 @@ mod tests {
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
+        // The sources are Windows-1252, where U+00AD is the soft hyphen (Cf).
+        let encoded = encoding_rs::WINDOWS_1252.encode(text).0;
         let error = normalize_cosmetics_reader_with(
-            std::io::Cursor::new(text.as_bytes()),
+            std::io::Cursor::new(encoded.as_ref()),
             &output,
             1,
             limits,
@@ -380,6 +383,16 @@ mod tests {
         // A line without a line feed at the end of the file counts too.
         let error = limits_error(&format!("{HEADER_LINE}{}", long.trim_end()), &limits);
         assert!(error.contains("bytes em uma linha"), "{error}");
+    }
+
+    #[test]
+    fn conflicting_process_message_neutralizes_the_source_text() {
+        let text = format!("{HEADER_LINE}1\u{ad};First;Acme;S;123\n1\u{ad};Different;Acme;N;123\n");
+        let error = limits_error(&text, &COSMETICS_LINES);
+        assert!(
+            error.contains("NU_PROCESSO 1\\u{ad} conflitante"),
+            "{error}"
+        );
     }
 
     #[test]

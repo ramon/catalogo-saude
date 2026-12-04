@@ -26,6 +26,7 @@ use downloads::{
     ANS, CANNABIS, COSMETICS, DownloadControl, MED_CONSULT, MED_OPEN, MED_PRICES, Manifest,
     PORTARIA, fetch, fetch_file, latest_sigtap_url, record_phase,
 };
+use log_text::log_escape;
 use output::{write_atomic, write_batches, write_batches_by_status};
 use portaria::PortariaClassifier;
 use serde_json::Value;
@@ -128,7 +129,8 @@ fn run_catalog(
     let started = Instant::now();
     if let Err(error) = job(manifest) {
         manifest.counts = previous_counts;
-        let message = error.to_string();
+        // Library errors may quote text of a source (an XML name, a CSV field).
+        let message = log_escape(&error.to_string());
         eprintln!("Falha no catálogo {name}: {message}. Continuando com os demais catálogos");
         manifest.catalog_errors.insert(name.into(), message);
         record_phase(manifest, &format!("failed.{name}"), started);
@@ -838,6 +840,26 @@ mod tests {
         assert!(
             error.contains("etapa portaria_344 falhou: sem rede"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn catalog_failure_message_is_neutralized_in_the_log_and_the_manifest() {
+        let mut manifest = Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: Default::default(),
+            counts: Default::default(),
+            timings_ms: Default::default(),
+            total_elapsed_ms: 0,
+            catalog_errors: Default::default(),
+        };
+        run_catalog(Catalog::Dcb, None, &mut manifest, |_| {
+            Err("XML inválido: <a\u{202e}\n b>".into())
+        });
+        assert_eq!(
+            manifest.catalog_errors["dcb"],
+            "XML inválido: <a\\u{202e}\\n b>"
         );
     }
 }

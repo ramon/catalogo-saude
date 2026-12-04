@@ -13,19 +13,39 @@ pub const LOG_LIST_LIMIT: usize = 10;
 /// value cannot forge log lines, reorder what a reader sees or drive the
 /// terminal. Long values are truncated.
 pub fn log_text(text: &str) -> String {
+    log_excerpt(text, LOG_TEXT_LIMIT)
+}
+
+/// `log_text` with another length limit, for diagnostics that must keep more
+/// of what the server said (a short excerpt of an error body, for example).
+pub fn log_excerpt(text: &str, limit: usize) -> String {
     let mut shown = String::new();
     for (index, character) in text.chars().enumerate() {
-        if index == LOG_TEXT_LIMIT {
+        if index == limit {
             shown.push('\u{2026}');
             break;
         }
-        if is_unsafe(character) {
-            shown.extend(character.escape_default());
-        } else {
-            shown.push(character);
-        }
+        push_safe(&mut shown, character);
     }
     shown
+}
+
+/// `log_text` without the length limit: the last net for an error message that
+/// may carry text from a source through a library error.
+pub fn log_escape(text: &str) -> String {
+    let mut shown = String::new();
+    for character in text.chars() {
+        push_safe(&mut shown, character);
+    }
+    shown
+}
+
+fn push_safe(shown: &mut String, character: char) {
+    if is_unsafe(character) {
+        shown.extend(character.escape_default());
+    } else {
+        shown.push(character);
+    }
 }
 
 /// Joins at most [`LOG_LIST_LIMIT`] rendered items. A longer list reads
@@ -164,6 +184,22 @@ mod tests {
         }
         // Ordinary letters, accents and dashes stay readable.
         assert_eq!(log_text("Ação — célula"), "Ação — célula");
+    }
+
+    #[test]
+    fn log_excerpt_keeps_more_but_still_escapes() {
+        let text = format!("{}\u{202e}\n", "x".repeat(150));
+        let shown = log_excerpt(&text, 240);
+        assert!(shown.ends_with("\\u{202e}\\n"), "{shown}");
+        assert_eq!(log_excerpt(&text, 100).chars().count(), 101);
+    }
+
+    #[test]
+    fn log_escape_does_not_truncate() {
+        let text = format!("{}\u{202e}", "x".repeat(300));
+        let shown = log_escape(&text);
+        assert!(shown.starts_with("xxx") && shown.ends_with("\\u{202e}"));
+        assert_eq!(shown.chars().filter(|c| *c == 'x').count(), 300);
     }
 
     #[test]
