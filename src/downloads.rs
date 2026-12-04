@@ -114,6 +114,51 @@ fn sigtap_download_url(raw: &str) -> Result<String, Box<dyn std::error::Error>> 
     Ok(url.into())
 }
 
+/// The link of the DCB spreadsheet among the `(text, href)` links of an item
+/// page: the first whose text or address names an `.xlsx`. An `.xls` is not
+/// taken (it is saved as `.xlsx` and only XLSX is read).
+fn spreadsheet_link(links: impl IntoIterator<Item = (String, String)>) -> Option<String> {
+    links.into_iter().find_map(|(text, href)| {
+        let label = format!("{text} {href}").to_lowercase();
+        label.contains(".xlsx").then_some(href)
+    })
+}
+
+/// Whether a redirect from the request for `original` to `next` may be
+/// followed, `hops` redirects having been followed already.
+fn redirect_allowed(original: &reqwest::Url, next: &reqwest::Url, hops: usize) -> bool {
+    hops < 10
+        && next.scheme() == "https"
+        && next.host_str() == original.host_str()
+        && next.port_or_known_default() == original.port_or_known_default()
+        && next.username().is_empty()
+        && next.password().is_none()
+}
+
+/// Redirects are followed only to `https`, to the host and port of the
+/// address that was asked for, and at most ten times.
+pub fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        // `previous` starts with the address that was asked for.
+        let followed = attempt.previous().len().saturating_sub(1);
+        let allowed = attempt
+            .previous()
+            .first()
+            .is_some_and(|original| redirect_allowed(original, attempt.url(), followed));
+        if allowed {
+            attempt.follow()
+        } else {
+            // An error, not `stop`: the body of the redirect is not a source.
+            let message = format!(
+                "redirecionamento de {} para {} recusado (só https, no mesmo host e porta, até 10 saltos)",
+                log_text(attempt.previous().first().map_or("", |url| url.as_str())),
+                log_text(attempt.url().as_str())
+            );
+            attempt.error(message)
+        }
+    })
+}
+
 pub fn latest_dcb_url(
     client: &reqwest::blocking::Client,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -152,16 +197,12 @@ pub fn latest_dcb_url(
     )?;
     let document = parse_html(&item_html, "dcb (página do item)", HTML_PARSE_LIMIT)?;
     let file_selector = scraper::Selector::parse("a[href*='/bitstream/anvisa/']")?;
-    let file_url = document
-        .select(&file_selector)
-        .find_map(|link| {
-            let href = link.value().attr("href")?;
-            let label = format!("{} {href}", link.text().collect::<String>()).to_lowercase();
-            (label.contains(".xlsx") || label.contains(".xls"))
-                .then(|| item_url.join(href).ok())
-                .flatten()
-        })
-        .ok_or("O item vigente da coleção DCB não apresentou planilha XLSX")?;
+    let href = spreadsheet_link(document.select(&file_selector).filter_map(|link| {
+        let href = link.value().attr("href")?.to_owned();
+        Some((link.text().collect::<String>(), href))
+    }))
+    .ok_or("O item vigente da coleção DCB não apresentou planilha XLSX")?;
+    let file_url = item_url.join(&href)?;
     check_source_url(&file_url, DCB_HOST, "planilha DCB")?;
     eprintln!("Planilha DCB vigente: {file_url}");
     Ok(file_url.into())
@@ -379,10 +420,12 @@ fn fetch_file_limited(
     temporary_name.push(".tmp");
     let temporary_path = PathBuf::from(temporary_name);
     let mut attempt = 0;
-    let digest = loop {
+    let (digest, final_url) = loop {
         attempt += 1;
         let result = (|| {
             let response = client.get(url).send()?.error_for_status()?;
+            // Where the bytes came from after the redirects.
+            let final_url = response.url().to_string();
             if let Some(declared) = response.content_length().filter(|length| *length > limit) {
                 return Err(LimitExceeded::download(
                     name,
@@ -397,15 +440,26 @@ fn fetch_file_limited(
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary_path, &path)?;
-            Ok::<_, Box<dyn std::error::Error>>(digest)
+            Ok::<_, Box<dyn std::error::Error>>((digest, final_url))
         })();
         match result {
-            Ok(digest) => break digest,
+            Ok(downloaded) => break downloaded,
             Err(error) => {
                 let _ = fs::remove_file(&temporary_path);
                 // A limit is a property of the source: trying again cannot help.
                 if error.is::<LimitExceeded>() {
                     return Err(error);
+                }
+                // So is a redirect the policy refused; the reason is the
+                // source of the error.
+                if let Some(refused) = error
+                    .downcast_ref::<reqwest::Error>()
+                    .filter(|error| error.is_redirect())
+                {
+                    let reason = std::error::Error::source(refused)
+                        .map(|source| source.to_string())
+                        .unwrap_or_default();
+                    return Err(format!("Falha ao baixar {name}: {reason}").into());
                 }
                 if attempt >= 4 || !retryable_download_error(error.as_ref()) {
                     return Err(format!(
@@ -429,7 +483,7 @@ fn fetch_file_limited(
         downloaded_at: downloaded_at.to_rfc3339(),
         sha1: digest.sha1,
         sha256: Some(digest.sha256.clone()),
-        url: Some(url.into()),
+        url: Some(final_url.clone()),
     });
     write_atomic(
         &output.join("download-control.json"),
@@ -444,7 +498,7 @@ fn fetch_file_limited(
     manifest.sources.insert(
         name.into(),
         SourceInfo {
-            url: url.into(),
+            url: final_url,
             sha256: digest.sha256,
             bytes: digest.bytes,
             download_elapsed_ms: elapsed,
@@ -1094,6 +1148,175 @@ mod tests {
         .unwrap_err();
         assert_prices_limit_message(error.as_ref(), "22020097 > 22020096");
         assert!(manifest.sources.is_empty());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    fn link(text: &str, href: &str) -> (String, String) {
+        (text.to_owned(), href.to_owned())
+    }
+
+    #[test]
+    fn spreadsheet_link_takes_only_xlsx() {
+        // The `.xls` listed first must not win, nor be taken when it is alone:
+        // the file is saved as `.xlsx` and read as one.
+        assert_eq!(
+            spreadsheet_link([
+                link("Lista DCB.xls", "/bitstream/anvisa/1/lista.xls"),
+                link("Lista DCB.xlsx", "/bitstream/anvisa/1/lista.xlsx"),
+            ])
+            .as_deref(),
+            Some("/bitstream/anvisa/1/lista.xlsx")
+        );
+        assert_eq!(
+            spreadsheet_link([link("Lista DCB.xls", "/bitstream/anvisa/1/lista.xls")]),
+            None
+        );
+        assert_eq!(
+            spreadsheet_link([link("Capa", "/bitstream/anvisa/1/capa.pdf")]),
+            None
+        );
+        // The extension may be in the text only, in capitals, or before a query.
+        assert_eq!(
+            spreadsheet_link([link("Lista DCB.XLSX", "/bitstream/anvisa/1/download")]).as_deref(),
+            Some("/bitstream/anvisa/1/download")
+        );
+        assert_eq!(
+            spreadsheet_link([link("Lista", "/bitstream/anvisa/1/Lista.xlsx?sequence=1")])
+                .as_deref(),
+            Some("/bitstream/anvisa/1/Lista.xlsx?sequence=1")
+        );
+    }
+
+    #[test]
+    fn redirect_allowed_only_https_same_host_and_port() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let original = url("https://dados.anvisa.gov.br/dados/a.csv");
+        assert!(redirect_allowed(
+            &original,
+            &url("https://dados.anvisa.gov.br/outro/a.csv"),
+            0
+        ));
+        assert!(redirect_allowed(
+            &original,
+            &url("https://dados.anvisa.gov.br:443/x"),
+            9
+        ));
+        // Another host, including one that only looks alike or is a subdomain.
+        for other in [
+            "https://evil.example/a.csv",
+            "https://dados.anvisa.gov.br.evil.example/a.csv",
+            "https://www.dados.anvisa.gov.br/a.csv",
+            // Not https, or another port.
+            "http://dados.anvisa.gov.br/a.csv",
+            "https://dados.anvisa.gov.br:8443/a.csv",
+        ] {
+            assert!(!redirect_allowed(&original, &url(other), 0), "{other}");
+        }
+        // The eleventh redirect is one too many.
+        assert!(!redirect_allowed(
+            &original,
+            &url("https://dados.anvisa.gov.br/b"),
+            10
+        ));
+        // An original that is not https (tests, local servers) is never left.
+        let local = url("http://127.0.0.1:8080/a");
+        assert!(!redirect_allowed(
+            &local,
+            &url("http://127.0.0.1:8080/b"),
+            0
+        ));
+    }
+
+    #[test]
+    fn download_rejects_cross_host_redirect() {
+        // B is where the redirect points to: it must not receive a request.
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let target = format!("http://localhost:{}/x", other.local_addr().unwrap().port());
+        let response: &'static str = Box::leak(
+            format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_boxed_str(),
+        );
+        let (url, server) = download_fixture(vec![Some(response)]);
+        let output = temporary_output("redirect");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let mut manifest = empty_manifest();
+        let error = fetch_file(
+            &reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(redirect_policy())
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            "example",
+            &url,
+            false,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("redirecionamento") && message.contains("localhost"),
+            "{message}"
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            1,
+            "a refused redirect is not retried"
+        );
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the target of the redirect was requested"
+        );
+        assert_eq!(fs::read_dir(output.join("sources")).unwrap().count(), 0);
+        assert!(control.files.is_empty() && manifest.sources.is_empty());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn download_records_the_final_url_of_the_response() {
+        // The server sends the client to another path of the same host. (A
+        // client with the default policy is used: the policy of the program
+        // only follows https, which a local server cannot serve.)
+        let (url, server) = download_fixture(vec![
+            Some(
+                "HTTP/1.1 302 Found\r\nLocation: /final.csv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture"),
+        ]);
+        let output = temporary_output("final-url");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let mut manifest = empty_manifest();
+        fetch_file(
+            &reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            "example",
+            &url,
+            false,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap();
+        server.join().unwrap();
+        let final_url = url.replace("/source.csv", "/final.csv");
+        assert_eq!(control.files[0].url.as_deref(), Some(final_url.as_str()));
+        assert_eq!(manifest.sources["example"].url, final_url);
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("download-control.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["files"][0]["url"], final_url);
         fs::remove_dir_all(output).unwrap();
     }
 

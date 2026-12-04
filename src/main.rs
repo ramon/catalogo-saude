@@ -269,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(30))
+        .redirect(downloads::redirect_policy())
         .cookie_provider(cookie_jar.clone())
         .user_agent(concat!("catalogo-saude/", env!("CARGO_PKG_VERSION")))
         .build()?;
