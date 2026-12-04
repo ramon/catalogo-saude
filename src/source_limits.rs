@@ -345,6 +345,13 @@ pub fn check_zip(bytes: &[u8], limits: &ZipLimits, source: &str) -> Result<(), B
     open_zip(bytes, limits, source).map(drop)
 }
 
+/// What one entry of a ZIP archive may have once decompressed, and how the
+/// error names it.
+struct EntryLimit {
+    bytes: u64,
+    what: &'static str,
+}
+
 /// Checks the entries of a ZIP archive by decompressing each one without
 /// keeping it and, if they are within the limits, opens it for reading. The
 /// size is the one measured, never the declared one: the zip crate does not
@@ -353,6 +360,21 @@ pub fn open_zip<'a>(
     bytes: &'a [u8],
     limits: &ZipLimits,
     source: &str,
+) -> Result<ZipArchive<Cursor<&'a [u8]>>, BoxError> {
+    open_zip_by(bytes, limits, source, &|_| EntryLimit {
+        bytes: limits.max_entry_bytes,
+        what: "tamanho descompactado (ao menos) de uma entrada do ZIP",
+    })
+}
+
+/// [`open_zip`] with a limit per entry, given by `limit_of` from the name of the
+/// entry. `limits.max_entry_bytes` is not applied by itself here: `limit_of`
+/// decides.
+fn open_zip_by<'a>(
+    bytes: &'a [u8],
+    limits: &ZipLimits,
+    source: &str,
+    limit_of: &dyn Fn(&str) -> EntryLimit,
 ) -> Result<ZipArchive<Cursor<&'a [u8]>>, BoxError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     if archive.len() > limits.max_entries {
@@ -367,19 +389,11 @@ pub fn open_zip<'a>(
     let mut total = 0u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
+        let limit = limit_of(entry.name());
         // `take` bounds the work to one byte past the limit.
-        let measured = std::io::copy(
-            &mut entry.take(limits.max_entry_bytes + 1),
-            &mut std::io::sink(),
-        )?;
-        if measured > limits.max_entry_bytes {
-            return Err(LimitExceeded::new(
-                source,
-                "tamanho descompactado (ao menos) de uma entrada do ZIP",
-                measured,
-                limits.max_entry_bytes,
-            )
-            .into());
+        let measured = std::io::copy(&mut entry.take(limit.bytes + 1), &mut std::io::sink())?;
+        if measured > limit.bytes {
+            return Err(LimitExceeded::new(source, limit.what, measured, limit.bytes).into());
         }
         total += measured;
         if total > limits.max_total_bytes {
@@ -439,6 +453,10 @@ pub struct WorkbookLimits {
     /// Bytes `xl/sharedStrings.xml` may have once decompressed: the calamine
     /// loads it whole when it opens the workbook.
     pub max_shared_strings_bytes: u64,
+    /// Bytes any other part of the container may have, whatever its name: all
+    /// but the sheets (`xl/worksheets/sheet<n>.xml`, which have the limit of an
+    /// entry) and the shared strings.
+    pub max_part_bytes: u64,
 }
 
 pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
@@ -447,6 +465,7 @@ pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
     // The limit of an entry: what the shared strings had before they had one of
     // their own.
     max_shared_strings_bytes: 32 * MIB,
+    max_part_bytes: 32 * MIB,
 };
 
 /// The PMC list of the CMED (ADR 0006, decision 3), which is larger than the
@@ -474,6 +493,7 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
         max_text_bytes: 40 * MIB,
     },
     max_shared_strings_bytes: 20 * MIB,
+    max_part_bytes: 32 * MIB,
 };
 
 /// The highest price a cell of the PMC list may have (ADR 0006): R$ 50
@@ -503,7 +523,41 @@ pub fn open_xlsx<'a>(
         )
         .into());
     }
-    let mut archive = open_zip(bytes, &limits.zip, source)?;
+    // The entries are classified by the name the calamine looks them up by.
+    let mut archive = open_zip_by(bytes, &limits.zip, source, &|name| {
+        let name = calamine_name(name);
+        if file_name(&name) == "sharedstrings.xml" {
+            // The calamine loads the shared strings whole, wherever the
+            // `officeDocument` relationship puts them.
+            EntryLimit {
+                bytes: limits.max_shared_strings_bytes,
+                what: "tamanho descompactado (ao menos) de sharedStrings.xml",
+            }
+        } else if is_sheet_part(&name) {
+            EntryLimit {
+                bytes: limits.zip.max_entry_bytes,
+                what: "tamanho descompactado (ao menos) de uma entrada do ZIP",
+            }
+        } else {
+            EntryLimit {
+                bytes: limits.max_part_bytes.min(limits.zip.max_entry_bytes),
+                what: "tamanho descompactado (ao menos) de uma parte da pasta de trabalho que não é uma aba",
+            }
+        }
+    })?;
+    // The calamine keeps one entry per name once the case and the slashes are
+    // folded, the last one: two that fold to one are not a workbook.
+    let mut folded = std::collections::HashSet::new();
+    for name in archive.file_names() {
+        if !folded.insert(calamine_name(name)) {
+            return Err(format!(
+                "Fonte {}: formato não suportado (esperado XLSX), o ZIP tem entradas cujos nomes só diferem por caixa ou barra: {}",
+                log_text(source),
+                log_text(name)
+            )
+            .into());
+        }
+    }
     // Any other ZIP (an ODS, for one) is not a workbook; `Xlsx::new` would
     // answer with the name of a missing part.
     if archive.by_name("xl/workbook.xml").is_err() {
@@ -513,25 +567,71 @@ pub fn open_xlsx<'a>(
         )
         .into());
     }
-    // The calamine loads the shared strings whole: measured by decompressing,
-    // like the entries, one byte past the limit.
-    if let Ok(entry) = archive.by_name("xl/sharedStrings.xml") {
-        let measured = std::io::copy(
-            &mut entry.take(limits.max_shared_strings_bytes + 1),
-            &mut std::io::sink(),
-        )?;
-        if measured > limits.max_shared_strings_bytes {
+    // `Xlsx::new` allocates one record per declared sheet before anything can
+    // be limited, so they are counted here, in every `workbook.xml` it may take.
+    let workbooks: Vec<String> = archive
+        .file_names()
+        .filter(|name| file_name(&calamine_name(name)) == "workbook.xml")
+        .map(str::to_owned)
+        .collect();
+    for name in workbooks {
+        let mut xml = Vec::new();
+        archive.by_name(&name)?.read_to_end(&mut xml)?;
+        let declared = declared_sheets(&xml, limits.sheets.max_sheets);
+        if declared > limits.sheets.max_sheets {
             return Err(LimitExceeded::new(
                 source,
-                "tamanho descompactado (ao menos) de xl/sharedStrings.xml",
-                measured,
-                limits.max_shared_strings_bytes,
+                "abas declaradas no workbook.xml",
+                declared as u64,
+                limits.sheets.max_sheets as u64,
             )
             .into());
         }
     }
     drop(archive);
     Ok(Xlsx::new(Cursor::new(bytes))?)
+}
+
+/// The name of an entry as the calamine compares it: `\` as `/`, in ASCII lowercase.
+fn calamine_name(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// The last component of a name as [`calamine_name`] gives it.
+fn file_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// `xl/worksheets/sheet<digits>.xml`, as [`calamine_name`] gives it.
+fn is_sheet_part(name: &str) -> bool {
+    name.strip_prefix("xl/worksheets/sheet")
+        .and_then(|rest| rest.strip_suffix(".xml"))
+        .is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+/// The `sheet` elements of a `workbook.xml` (a prefix does not matter, as for
+/// the calamine), counted up to one past `limit`.
+fn declared_sheets(xml: &[u8], limit: usize) -> usize {
+    let mut count = 0;
+    for tag in xml.split(|byte| *byte == b'<').skip(1) {
+        let end = tag
+            .iter()
+            .position(|byte| byte.is_ascii_whitespace() || matches!(byte, b'/' | b'>'))
+            .unwrap_or(tag.len());
+        let local = tag[..end]
+            .rsplit(|byte| *byte == b':')
+            .next()
+            .unwrap_or(&[]);
+        if local == b"sheet" {
+            count += 1;
+            if count > limit {
+                break;
+            }
+        }
+    }
+    count
 }
 
 /// What the sheets of one workbook have used of its limits.
@@ -1681,6 +1781,276 @@ mod tests {
         );
     }
 
+    /// A workbook of the fixtures with its entries renamed (`renames`: from,
+    /// to), its contents edited by `edit` and `extra` entries added.
+    fn rebuilt(
+        base: &[u8],
+        renames: &[(&str, &str)],
+        edit: &dyn Fn(&str, Vec<u8>) -> Vec<u8>,
+        extra: &[(&str, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut archive = ZipArchive::new(Cursor::new(base)).unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).unwrap();
+            let name = entry.name().to_owned();
+            let contents = edit(&name, contents);
+            let name = renames
+                .iter()
+                .find(|(from, _)| *from == name)
+                .map_or(name, |(_, to)| (*to).to_owned());
+            entries.push((name, contents));
+        }
+        entries.extend(
+            extra
+                .iter()
+                .map(|(name, data)| ((*name).to_owned(), data.clone())),
+        );
+        let borrowed: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.clone()))
+            .collect();
+        small_zip(&borrowed)
+    }
+
+    fn untouched(_: &str, contents: Vec<u8>) -> Vec<u8> {
+        contents
+    }
+
+    /// Small limits to try the parts of a workbook against: 4 KiB for the
+    /// shared strings, 2 KiB for any other part and 2 sheets.
+    fn tight() -> WorkbookLimits {
+        WorkbookLimits {
+            zip: ZipLimits {
+                max_entries: 100,
+                max_entry_bytes: 1 << 20,
+                max_total_bytes: 8 << 20,
+            },
+            sheets: SheetLimits {
+                max_sheets: 2,
+                ..SHEETS
+            },
+            max_shared_strings_bytes: 4096,
+            max_part_bytes: 2048,
+        }
+    }
+
+    fn strings_of(bytes: usize) -> Vec<u8> {
+        let mut xml = String::from(
+            r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        );
+        while xml.len() < bytes {
+            xml.push_str("<si><t>xxxxxxxxxxxxxxxx</t></si>");
+        }
+        xml.push_str("</sst>");
+        xml.into_bytes()
+    }
+
+    #[test]
+    fn the_shared_strings_are_held_to_their_limit_under_any_name_the_calamine_finds() {
+        let base = workbook(&[("P", &[&[Fixture::Shared("x"), Fixture::Shared("y")]])]);
+        // The calamine looks the part up in lowercase and with `\` as `/`.
+        for name in [
+            "xl/sharedStrings.xml",
+            "xl/SharedStrings.xml",
+            "xl/sharedstrings.xml",
+            "XL/SHAREDSTRINGS.XML",
+            "xl\\sharedStrings.xml",
+        ] {
+            let edit = |entry: &str, contents: Vec<u8>| {
+                if entry == "xl/sharedStrings.xml" {
+                    strings_of(8192)
+                } else {
+                    contents
+                }
+            };
+            let bytes = rebuilt(&base, &[("xl/sharedStrings.xml", name)], &edit, &[]);
+            let error = message(open_xlsx(&bytes, "dcb", &tight()));
+            assert!(
+                error.contains("sharedStrings.xml") && error.contains("> 4096"),
+                "{name}: {error}"
+            );
+            // Small enough, it opens, whatever the name.
+            let small = |entry: &str, contents: Vec<u8>| {
+                if entry == "xl/sharedStrings.xml" {
+                    strings_of(300)
+                } else {
+                    contents
+                }
+            };
+            let bytes = rebuilt(&base, &[("xl/sharedStrings.xml", name)], &small, &[]);
+            assert!(open_xlsx(&bytes, "dcb", &tight()).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_that_differ_only_by_case_or_slash_are_refused() {
+        let base = workbook(&[("P", &[&[Fixture::Shared("x")]])]);
+        for (left, right) in [
+            ("xl/sharedStrings.xml", "xl/SharedStrings.xml"),
+            ("xl/sharedStrings.xml", "xl\\sharedStrings.xml"),
+            ("xl/workbook.xml", "XL/Workbook.xml"),
+            ("xl/worksheets/sheet1.xml", "xl/worksheets/Sheet1.xml"),
+        ] {
+            let bytes = rebuilt(&base, &[], &untouched, &[(right, b"<x/>".to_vec())]);
+            let error = message(open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS));
+            assert!(
+                error.contains("só diferem por caixa ou barra") && error.contains("dcb"),
+                "{left} / {right}: {error}"
+            );
+        }
+        assert!(open_xlsx(&base, "dcb", &WORKBOOK_LIMITS).is_ok());
+    }
+
+    #[test]
+    fn a_part_that_is_not_a_sheet_has_a_limit_of_its_own() {
+        let base = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        let filler = |bytes: usize| vec![b' '; bytes];
+        // 100 KiB: over the part limit (2 KiB), under the limit of an entry (1 MiB).
+        for part in [
+            "xl/styles.xml",
+            "xl/workbook.xml.big",
+            "xl/_rels/workbook.xml.rels.bak",
+            "docProps/app.xml",
+            "xl/theme/theme1.xml",
+        ] {
+            let bytes = rebuilt(&base, &[], &untouched, &[(part, filler(100 << 10))]);
+            let error = message(open_xlsx(&bytes, "dcb", &tight()));
+            assert!(
+                error.contains("de uma parte da pasta de trabalho que não é uma aba")
+                    && error.contains("> 2048"),
+                "{part}: {error}"
+            );
+        }
+        // A sheet of that size is a sheet: it has the limit of an entry.
+        let bytes = rebuilt(
+            &base,
+            &[],
+            &untouched,
+            &[("xl/worksheets/sheet9.xml", filler(100 << 10))],
+        );
+        assert!(open_xlsx(&bytes, "dcb", &tight()).is_ok());
+        // The part of the real workbook of the PMC list is small.
+        assert!(open_xlsx(&base, "dcb", &tight()).is_ok());
+    }
+
+    #[test]
+    fn a_relocated_workbook_does_not_move_its_parts_out_of_the_limits() {
+        // `officeDocument` pointing at xl/worksheets/workbook.xml makes the
+        // calamine load xl/worksheets/{workbook,styles,sharedStrings}.xml.
+        let base = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        let relocate = |entry: &str, contents: Vec<u8>| {
+            if entry == "_rels/.rels" {
+                String::from_utf8(contents)
+                    .unwrap()
+                    .replace(
+                        "Target=\"xl/workbook.xml\"",
+                        "Target=\"xl/worksheets/workbook.xml\"",
+                    )
+                    .into_bytes()
+            } else {
+                contents
+            }
+        };
+        let filler = |bytes: usize| vec![b' '; bytes];
+        for (part, data, expected) in [
+            ("xl/worksheets/styles.xml", filler(100 << 10), "> 2048"),
+            ("xl/worksheets/workbook.xml", filler(100 << 10), "> 2048"),
+            (
+                "xl/worksheets/sharedStrings.xml",
+                strings_of(8192),
+                "> 4096",
+            ),
+            (
+                "xl/worksheets/_rels/workbook.xml.rels",
+                filler(100 << 10),
+                "> 2048",
+            ),
+        ] {
+            let bytes = rebuilt(&base, &[], &relocate, &[(part, data)]);
+            let error = message(open_xlsx(&bytes, "dcb", &tight()));
+            assert!(error.contains(expected), "{part}: {error}");
+        }
+    }
+
+    fn workbook_declaring(sheets: usize, element: &str) -> Vec<u8> {
+        let base = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        let many = |entry: &str, contents: Vec<u8>| {
+            if entry == "xl/workbook.xml" {
+                let mut xml = String::from(
+                    r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+                );
+                for _ in 0..sheets {
+                    xml.push_str(element);
+                }
+                xml.push_str("</sheets></workbook>");
+                xml.into_bytes()
+            } else {
+                contents
+            }
+        };
+        rebuilt(&base, &[], &many, &[])
+    }
+
+    #[test]
+    fn the_sheets_a_workbook_declares_are_counted_before_the_calamine_allocates_them() {
+        let element = r#"<sheet name="P" sheetId="1" r:id="rId1"/>"#;
+        // The workbook is refused by the count, not by what the calamine finds
+        // wrong with sheets that have no relationship.
+        let error = message(open_xlsx(&workbook_declaring(3, element), "dcb", &tight()));
+        assert!(
+            error.contains("abas declaradas no workbook.xml") && error.contains("3 > 2"),
+            "{error}"
+        );
+        // Whatever the spelling of the element: prefixed, open and closed.
+        for element in [
+            r#"<x:sheet name="P" r:id="rId1"/>"#,
+            r#"<sheet name="P" r:id="rId1"></sheet>"#,
+            "<sheet/>",
+            "<sheet\n/>",
+        ] {
+            let error = message(open_xlsx(&workbook_declaring(3, element), "dcb", &tight()));
+            assert!(error.contains("abas declaradas"), "{element}: {error}");
+        }
+        // The container is not a sheet, and two is the limit.
+        let two_bytes = workbook_declaring(2, element);
+        let two = open_xlsx(&two_bytes, "dcb", &tight());
+        assert!(
+            !message_or_empty(two).contains("abas declaradas"),
+            "two sheets are within the limit"
+        );
+        // A relocated workbook is counted too.
+        let relocated = rebuilt(
+            &workbook_declaring(3, element),
+            &[("xl/workbook.xml", "xl/worksheets/workbook.xml")],
+            &|entry, contents| {
+                if entry == "_rels/.rels" {
+                    String::from_utf8(contents)
+                        .unwrap()
+                        .replace(
+                            "Target=\"xl/workbook.xml\"",
+                            "Target=\"xl/worksheets/workbook.xml\"",
+                        )
+                        .into_bytes()
+                } else {
+                    contents
+                }
+            },
+            &[("xl/workbook.xml", b"<workbook/>".to_vec())],
+        );
+        let error = message(open_xlsx(&relocated, "dcb", &tight()));
+        assert!(error.contains("abas declaradas"), "{error}");
+    }
+
+    fn message_or_empty(result: Result<impl Sized, BoxError>) -> String {
+        result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn sheet_budget_is_shared_across_sheets() {
         let limits = SheetLimits {
@@ -2179,7 +2549,7 @@ mod tests {
         assert!(open_xlsx(&bytes, "dcb", &with_limit(size)).is_ok());
         let error = message(open_xlsx(&bytes, "dcb", &with_limit(size - 1)));
         assert!(
-            error.contains("tamanho descompactado (ao menos) de xl/sharedStrings.xml")
+            error.contains("tamanho descompactado (ao menos) de sharedStrings.xml")
                 && error.contains(&format!("{size} > {}", size - 1)),
             "{error}"
         );

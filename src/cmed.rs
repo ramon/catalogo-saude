@@ -879,6 +879,7 @@ mod tests {
                 max_text_bytes: 1 << 40,
             },
             max_shared_strings_bytes: u64::MAX / 2,
+            max_part_bytes: u64::MAX / 2,
         };
         let mut workbook = open_xlsx(&bytes, SOURCE, &roomy).unwrap();
         let mut budget = SheetBudget::new(SOURCE, &roomy.sheets);
