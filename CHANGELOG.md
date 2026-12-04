@@ -95,7 +95,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     zeros à esquerda de `P`); `process:<P>` de um notificado sem número de
     notificação (107) continua `process:<NU_PROCESSO>`;
     `sequence:<S>:<nome>:<empresa>:<categoria>` (10.678) vira
-    `notification:<S>` (`S` é o `CO_SEQ_NOTIFICACAO`, 1:1; o sufixo some); um
+    `notification:<S>` (`S` é o `CO_SEQ_NOTIFICACAO`, igual ao `CO_SEQ_PRODUTO` nas 21.404 linhas sem processo nem registro; o sufixo some; são 10.675 `notification:` novos, porque 3 deles, 29115, 46412 e 53701, recebem 2 `sequence:` antigos cada, o mesmo produto com duas categorias); um
     `process:<P>` de notificado que passe a ter número de notificação viraria
     `notification:<N>` (nenhum hoje); `registration:<N>` antigo (só de produto
     sem processo) continua o mesmo (nenhum hoje). Os zeros à esquerda agora
@@ -269,9 +269,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   copiavam o texto por nível: 200 KB levavam 167 MB e 3,9 s). A saída com a
   Portaria real é idêntica.
 - O orçamento de bytes materializados cobre a leitura das fontes, não a
-  normalização. A dos medicamentos tem pior caso medido (junção linear, teto de
-  256 apresentações por registro: 884 MiB de pico contra 680 MiB da lista real,
-  ADR 0006); as cópias do SIGTAP seguem sem pior caso garantido e ficam para a
+  normalização. A dos medicamentos tem casos medidos (junção linear, teto de
+  256 apresentações por registro: de 884 MiB a 1.218 MiB de pico contra 680 MiB
+  da lista real, em listas sintéticas no limite de linhas; ADR 0006); as cópias do SIGTAP seguem sem pior caso garantido e ficam para a
   tarefa 2026-12-04-limites-normalizacao. O orçamento da consulta (4× o teto)
   deixa só 1,32 vez de folga sobre um arquivo de 2× o tamanho de referência.
 - Teto de bytes dos arquivos de medicamentos em 2× o tamanho de 2026-12-04
