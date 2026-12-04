@@ -1,12 +1,12 @@
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
 use crate::source_limits::{
-    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT, check_header,
-    csv_limits, parse_html, scan_csv,
+    BlockLimits, ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT,
+    LimitExceeded, PORTARIA_BLOCKS, check_header, csv_limits, parse_html, scan_csv,
 };
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
-use scraper::Selector;
+use scraper::{ElementRef, Selector};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -596,20 +596,119 @@ fn normalize_cannabis_with(
     Ok(result)
 }
 pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let html = parse_html(&decode(bytes), "portaria_344", HTML_PARSE_LIMIT)?;
+    normalize_portaria_with(bytes, &PORTARIA_BLOCKS)
+}
+
+/// What [`portaria_blocks`] measured, next to the blocks. The measures are read
+/// by the tests, which take the limits from the real pages.
+struct PortariaBlocks {
+    blocks: Vec<String>,
+    /// Most `p` and `tr` elements inside one another (the element counts).
+    #[allow(dead_code)]
+    nesting: usize,
+    /// Bytes of text the blocks were gathered from.
+    #[allow(dead_code)]
+    text_bytes: u64,
+}
+
+/// The text of every `p` and `tr` of the page (`select` order), one block each,
+/// with the whitespace collapsed; empty blocks are dropped.
+///
+/// A block holds the text of its whole subtree, so elements nested in each
+/// other copy the same text once per level: the copies grow with the square of
+/// the depth. Two limits hold that (ADR 0005): the nesting of `p`/`tr` is
+/// counted first, walking the tree without recursion, and the text is charged
+/// to a byte budget text node by text node while it is gathered, before it is
+/// joined.
+fn portaria_blocks(
+    html: &scraper::Html,
+    limits: &BlockLimits,
+) -> Result<PortariaBlocks, Box<dyn std::error::Error>> {
     let selector = Selector::parse("p, tr")?;
-    let blocks = html
-        .select(&selector)
-        .map(|e| {
-            e.text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
+    let source = "portaria_344";
+    let matches = |node| ElementRef::wrap(node).is_some_and(|element| selector.matches(&element));
+    let mut nesting = 0;
+    let mut depth = 0usize;
+    let mut node = html.tree.root();
+    loop {
+        if matches(node) {
+            depth += 1;
+            nesting = nesting.max(depth);
+            if depth > limits.max_nesting {
+                return Err(LimitExceeded::new(
+                    source,
+                    "p/tr aninhados",
+                    depth as u64,
+                    limits.max_nesting as u64,
+                )
+                .into());
+            }
+        }
+        if let Some(child) = node.first_child() {
+            node = child;
+            continue;
+        }
+        // At the end of a subtree: leave every element that ends here.
+        loop {
+            if matches(node) {
+                depth -= 1;
+            }
+            if let Some(next) = node.next_sibling() {
+                node = next;
+                break;
+            }
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => {
+                    return portaria_text(html, &selector, limits, nesting);
+                }
+            }
+        }
+    }
+}
+
+fn portaria_text(
+    html: &scraper::Html,
+    selector: &Selector,
+    limits: &BlockLimits,
+    nesting: usize,
+) -> Result<PortariaBlocks, Box<dyn std::error::Error>> {
+    let mut budget = ByteBudget::new(
+        "portaria_344",
+        "bytes de texto dos blocos",
+        limits.max_text_bytes,
+    );
+    let mut blocks = Vec::new();
+    for element in html.select(selector) {
+        let mut parts = Vec::new();
+        for text in element.text() {
+            // The text and the separator that joins it.
+            budget.charge(text.len() as u64 + 1)?;
+            parts.push(text);
+        }
+        let block = parts
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+    Ok(PortariaBlocks {
+        blocks,
+        nesting,
+        text_bytes: budget.used(),
+    })
+}
+
+/// `normalize_portaria` with explicit limits, for the tests.
+fn normalize_portaria_with(
+    bytes: &[u8],
+    limits: &BlockLimits,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let html = parse_html(&decode(bytes), "portaria_344", HTML_PARSE_LIMIT)?;
+    let blocks = portaria_blocks(&html, limits)?.blocks;
     eprintln!("Portaria 344: {} blocos HTML lidos", blocks.len());
     let header = Regex::new(r"(?i)^LISTA\s*[-–]?\s*(A[1-3]|B[1-2]|C[1-5]|D[1-2]|E|F[1-4]?)\b")?;
     let item = Regex::new(r"^(\d+(?:\.\d+)*)[.)]\s*(.*)$")?;
@@ -1245,6 +1344,173 @@ mod tests {
             let (strength, physical_form) = parser.extract(description);
             assert_eq!(strength.as_deref(), concentration, "{description}");
             assert_eq!(physical_form.as_deref(), form, "{description}");
+        }
+    }
+
+    /// `levels` tables nested in each other, with one letter of text per level:
+    /// every `tr` holds the text of all the levels below it.
+    fn nested_tables(levels: usize) -> String {
+        "<table><tr><td>x".repeat(levels)
+    }
+
+    #[test]
+    fn portaria_refuses_nested_tables_before_their_text_is_copied_per_level() {
+        // About 70 KB: the text each `tr` gathers is the sum of the levels
+        // below it, so the copies add up to the square of the depth.
+        let html = nested_tables(4_000);
+        let started = std::time::Instant::now();
+        let error = normalize_portaria(html.as_bytes())
+            .expect_err("nested tables are refused")
+            .to_string();
+        assert!(
+            error.contains("Fonte portaria_344") && error.contains("excede o teto"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed().as_secs_f64() < 2.0,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn portaria_block_limits_name_what_exceeded_them_and_hold_at_the_limit() {
+        let tight = BlockLimits {
+            max_nesting: 5,
+            max_text_bytes: 1_000_000,
+        };
+        // The sixth `tr` inside the others is the first one over.
+        let error = normalize_portaria_with(nested_tables(10).as_bytes(), &tight)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Fonte portaria_344: p/tr aninhados excede o teto (6 > 5)"),
+            "{error}"
+        );
+        // A `p` inside a `tr` counts like a `tr` inside a `tr`.
+        let mixed = format!("{}<p>x", "<table><tr><td>".repeat(5));
+        let error = normalize_portaria_with(mixed.as_bytes(), &tight)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(6 > 5)"), "{error}");
+        // At the limit it is read (the lists are not there, which is later).
+        let error = normalize_portaria_with(nested_tables(5).as_bytes(), &tight)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("listas não encontradas"), "{error}");
+        // Siblings do not add up as nesting.
+        let siblings = "<table><tr><td>x</td></tr></table>".repeat(100);
+        let blocks = portaria_blocks(
+            &parse_html(&siblings, "portaria_344", HTML_PARSE_LIMIT).unwrap(),
+            &tight,
+        )
+        .unwrap();
+        assert_eq!((blocks.nesting, blocks.blocks.len()), (1, 100));
+
+        // The text is charged text node by text node: 5 bytes per `<p>aaaa`.
+        let flat = "<p>aaaa</p>".repeat(100);
+        let small = BlockLimits {
+            max_nesting: 5,
+            max_text_bytes: 50,
+        };
+        let error = normalize_portaria_with(flat.as_bytes(), &small)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Fonte portaria_344: bytes de texto dos blocos excede o teto (55 > 50)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn portaria_text_budget_stops_nested_copies_early() {
+        // Nesting under the limit but a page that repeats its text at every
+        // level (16 times 200 KB): the budget, not the end of the page, ends
+        // the work.
+        let html = format!("{}{}", "<table><tr><td>".repeat(16), "x".repeat(200_000));
+        let limits = BlockLimits {
+            max_nesting: 16,
+            max_text_bytes: 400_000,
+        };
+        let started = std::time::Instant::now();
+        let error = normalize_portaria_with(html.as_bytes(), &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bytes de texto dos blocos"), "{error}");
+        assert!(started.elapsed().as_secs_f64() < 2.0);
+    }
+
+    /// The blocks as they were gathered before the limits: `select` and the
+    /// text of each element whole.
+    fn reference_blocks(html: &scraper::Html) -> Vec<String> {
+        let selector = Selector::parse("p, tr").unwrap();
+        html.select(&selector)
+            .map(|e| {
+                e.text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn assert_same_blocks_as_the_reference(bytes: &[u8]) -> PortariaBlocks {
+        let html = parse_html(&decode(bytes), "portaria_344", HTML_PARSE_LIMIT).unwrap();
+        let roomy = BlockLimits {
+            max_nesting: usize::MAX,
+            max_text_bytes: u64::MAX,
+        };
+        let measured = portaria_blocks(&html, &roomy).unwrap();
+        assert_eq!(measured.blocks, reference_blocks(&html));
+        measured
+    }
+
+    #[test]
+    fn portaria_blocks_equal_the_reference_on_the_committed_page_and_on_odd_markup() {
+        let measured = assert_same_blocks_as_the_reference(include_bytes!(
+            "../tests/fixtures/portaria_344/portaria_344-20261111T135336.000Z.html"
+        ));
+        assert!(measured.blocks.len() > 100);
+        // Markup the parser rearranges (misnested tags, text between table
+        // rows) and elements nested in each other.
+        for html in [
+            "<p>a<p>b<table><tr><td>c<table><tr><td>d</table><td>e</table>f",
+            "<table>x<tr><td>y</td></tr>z<tr><td><p>w</td></tr></table><p><b>q</p></b>r",
+            "<p>one <i>two<p>three</i> four",
+            "<svg><p>a</p><tr>b</tr></svg><p>c",
+            "",
+            "<div>no blocks</div>",
+        ] {
+            assert_same_blocks_as_the_reference(html.as_bytes());
+        }
+    }
+
+    /// The pages preserved by earlier runs, to take the limits from and to
+    /// compare: `CATALOGO_PORTARIA_PAGES` is a list of paths separated by `:`.
+    #[test]
+    #[ignore = "reads the real pages of CATALOGO_PORTARIA_PAGES"]
+    fn portaria_blocks_equal_the_reference_on_the_real_pages() {
+        let paths = std::env::var("CATALOGO_PORTARIA_PAGES")
+            .expect("set CATALOGO_PORTARIA_PAGES to the paths of the preserved pages");
+        for path in paths.split(':') {
+            let measured = assert_same_blocks_as_the_reference(&std::fs::read(path).unwrap());
+            eprintln!(
+                "{path}: {} blocks, nesting {}, text {} bytes",
+                measured.blocks.len(),
+                measured.nesting,
+                measured.text_bytes
+            );
+            // The real pages are inside the limits of the program.
+            let html = parse_html(
+                &decode(&std::fs::read(path).unwrap()),
+                "portaria_344",
+                HTML_PARSE_LIMIT,
+            )
+            .unwrap();
+            portaria_blocks(&html, &PORTARIA_BLOCKS).unwrap();
         }
     }
 

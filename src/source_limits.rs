@@ -911,6 +911,26 @@ pub fn scan_csv(
     Ok(shape)
 }
 
+/// Limits for the blocks of text of a page parsed as HTML (the Portaria).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockLimits {
+    /// Most `p` and `tr` elements inside one another.
+    pub max_nesting: usize,
+    /// Bytes of text all the blocks are gathered from (each text node and the
+    /// separator that joins it).
+    pub max_text_bytes: u64,
+}
+
+/// The blocks of the Portaria. Measured (the pages of 2026-09-30 and
+/// 2026-11-11): 2.681 blocks, 2 elements of `p`/`tr` inside one another at
+/// most and 199.412 bytes of text. Limits: 16 elements (8 times) and 16 MiB
+/// (84 times; the page itself is held to 2 MiB). With the nesting at 16 the
+/// copies of one level cost at most 16 times the text of the page.
+pub const PORTARIA_BLOCKS: BlockLimits = BlockLimits {
+    max_nesting: 16,
+    max_text_bytes: 16 * MIB,
+};
+
 /// Limits for a CSV read line by line.
 #[derive(Clone, Copy, Debug)]
 pub struct LineLimits {
