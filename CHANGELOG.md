@@ -8,6 +8,13 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Leitura da lista PMC da CMED (`src/cmed.rs`): o link da lista mais recente é
+  descoberto na página da CMED (só `https://www.gov.br`), o arquivo é limitado a
+  2× o tamanho de 2026-12-04 (25 MiB), a planilha tem tetos próprios de forma e
+  o cabeçalho da aba `Lista PMC` é conferido por hash (`SHEET_HEADER_SHA256`;
+  a coluna `COMERCIALIZAÇÃO <ano>` muda todo ano e exige revisão do hash). O
+  `xl/sharedStrings.xml` de toda planilha tem agora um teto próprio medido
+  descompactando (32 MiB, como o teto de uma entrada, nas demais planilhas).
 - Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
   `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
@@ -16,7 +23,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   tipo de receita SNCR sugerido e divergências. A sugestão segue primeiro o
   tipo explícito do cadastro de cada registro, com a Portaria 344 como
   desempate e reserva, e registra a base, os votos e o aviso quando o cadastro
-  difere da Portaria. O catálogo `medicines` não muda. As regras de grafia e de
+  difere da Portaria. As regras de grafia e de
   forma ficam em `references/clinical_medicines.json`, que deve acompanhar o
   executável; sem ele, só `clinical_medicines` falha. O `id` de um grupo muda
   quando muda a sua `key` (por exemplo, com uma nova versão das regras). O
@@ -24,8 +31,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   opção "sem receita especial" (`[]`) quando a regra não atribui tipo SNCR. Só
   números DCB formados por dígitos entram no casamento, e um número repetido
   com nomes diferentes é conflito e não casa nenhuma substância. Em `presentations[].items[]`, o
-  campo `hospital_restricted` é booleano ("S" vira `true`, "N" vira `false`,
-  vazio ou outro valor vira `null`); em `medicines` segue o texto da fonte.
+  campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê como
+  `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o preço é
+  o objeto `pmc`.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -45,7 +53,48 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - `dcb/classifications/`: legenda publicada com a contagem de registros por
   sigla.
 
-### Alterado
+### Alterado (incompatível)
+
+- **`medicines` (e, por consequência, `clinical_medicines`) muda de formato**
+  (ADR 0006). Próxima versão sugerida: 0.8.0 (SemVer 0.x: a quebra vai no
+  minor); a versão é definida na preparação da release.
+  - Fontes: só a consulta da Anvisa (`TA_CONSULTA_MEDICAMENTOS.CSV`) e a lista
+    PMC da CMED (`lista_pmc_<data>.xlsx`, aba `Lista PMC`, link descoberto na
+    página da CMED em `www.gov.br`, sob os tetos do ADR 0005). Os dados abertos
+    e a tabela de preços da Anvisa deixam de ser obtidos e lidos.
+  - `source_identifier` passa a ser `registration:<NU_REGISTRO_PRODUTO>`,
+    `notification:<CO_SEQ_NOTIFICACAO>` (notificados sem registro) ou
+    `process:<NU_PROCESSO>` (os 107 notificados sem registro e sem número de
+    notificação, como oxigênio medicinal e radiofármacos: 104 ativos). Os
+    números ficam como na fonte, sem zeros acrescentados ou retirados. Os
+    identificadores antigos (`process:<processo>` e `sequence:…`) deixam de
+    existir: `process_number` traz o processo para conciliar, e o número de
+    notificação é o `CO_SEQ_PRODUTO` do identificador `sequence:` antigo.
+    `regulatory_identifier` é o número do identificador novo.
+  - O catálogo publica só os produtos ativos (alguma linha da consulta com
+    `VALIDADE_SITUACAO` `Ativo`), cerca de 17,3 mil itens contra 43,7 mil. Os
+    inativos saem de `medicines/inativos/` (a pasta é removida) e ficam só como
+    índice em `medicines/inactive.json`: um array ordenado com o
+    `source_identifier` de cada inativo, sem outros dados. O manifesto ganha
+    `counts.medicines_inactive`.
+  - Apresentações e preço vêm da lista PMC, ligados por igualdade exata dos 9
+    primeiros dígitos do `REGISTRO` com o `NU_REGISTRO_PRODUTO`; sem junção por
+    prefixo e sem completar zeros (um registro de tamanho diferente de 9 fica
+    como publicado e sem apresentações). `maximum_price` (PF 18%) sai; entra o
+    objeto `pmc` com as 26 alíquotas (`without_taxes`, `icms_0` a `icms_23`
+    com as variantes `_alc`), `null` quando vazio (apresentações hospitalares:
+    todas `null`). Entram `additional_eans` e `icms_exempt`;
+    `hospital_restricted` passa a ser booleano (`Sim`/`Não` da CMED).
+  - `therapeutic_classes` vem da consulta: `CO_CATEGORIA_PRODUTO` decodificado
+    por `references/anvisa/classe_terapeutica.json`, com todas as classes de um
+    código multivalorado.
+  - Campos novos do produto: `process_number` e `authorization_type`. Nome,
+    empresa, CNPJ, categoria e tipo de produto passam a vir da consulta (nomes
+    deixam de ser maiúsculos e cortados em 70 caracteres).
+  - O catálogo clínico copia `pmc` e `hospital_restricted` no lugar de
+    `maximum_price`, e usa os identificadores novos nos registros e itens.
+    Como as apresentações mudam, a sugestão SNCR e as regras de dose de alguns
+    grupos mudam com elas.
 
 - Casamento por denominação com as listas da Portaria 344 (regra compartilhada
   por `medicines`, `dcb` e `clinical_medicines`, ADR 0004). Uma equivalência
@@ -121,6 +170,13 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   URL gravada no `download-control.json` quando existe (na DCB, o endereço da
   planilha baixada, e não o da coleção). Entradas antigas, sem `url`, seguem
   registrando a URL pedida.
+
+### Removido
+
+- As fontes `medicines_open` (`DADOS_ABERTOS_MEDICAMENTOS.csv`) e
+  `medicines_prices` (`TA_PRECOS_MEDICAMENTOS.csv`), com seus tetos de bytes e
+  hashes de cabeçalho. Entradas antigas delas no `download-control.json` são
+  ignoradas.
 
 ### Corrigido
 

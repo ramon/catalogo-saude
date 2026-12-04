@@ -680,10 +680,13 @@ fn old_inactive_batches_are_removed_and_the_index_replaces_them() {
     let old = fixture.0.join("medicines/inativos");
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("batch-000001.json"), b"[]").unwrap();
+    // And the batches of the layout before `ativo/` and `inativos/`.
+    fs::write(fixture.0.join("medicines/batch-000009.json"), b"[]").unwrap();
     let output = run(&fixture, &["--catalog", "medicines"]);
     let logs = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{logs}");
     assert!(!old.exists(), "{logs}");
+    assert!(!fixture.0.join("medicines/batch-000009.json").exists());
     assert!(fixture.0.join("medicines/inactive.json").is_file());
     // The isolated clinical medicines do not write the index.
     let isolated = self::fixture(None);

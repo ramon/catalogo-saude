@@ -386,6 +386,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .counts
                 .insert("medicines_inactive".into(), medicines.inactive.len());
             remove_stale_batches(&args.output.join("medicines/inativos"))?;
+            // The layout before `ativo/` and `inativos/` had the batches here.
+            remove_stale_batches(&args.output.join("medicines"))?;
             record_phase(manifest, "normalize_and_write.medicines", phase_started);
             // Published last: the data is available only if the stage succeeded.
             if retain {
