@@ -476,13 +476,17 @@ pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
 /// 8.891.810 bytes of shared strings; 26.695 rows, 74 columns, a box of
 /// 1.975.430 positions, 1.922.172 non-empty cells and 15.173.908 bytes of cell
 /// text; 2 sheets declared and no part but the sheet and the shared strings over
-/// 11 KB. Limits, 2,08 to 2,76 times those (4,92 times for the entries), so that
-/// the limit of bytes of the file (twice its size) is the first to trip when the
-/// list grows in proportion: 64 entries, 160 MiB for a sheet and 192 MiB in all
-/// (margins 4,92, 2,39 and 2,54); 20 MiB of shared strings (2,36); 32 MiB for any
-/// other part; 4 sheets declared; 60.000 rows (2,25), 160 columns (2,16), a box
-/// of 4.500.000 positions (2,28), 4.000.000 cells (2,08) and 40 MiB of cell text
-/// (2,76). The margins are printed by the ignored test of the real list.
+/// 11 KB (10.525 bytes the largest). Limits, 2,08 to 2,76 times those (4,92
+/// times for the entries), so that the limit of bytes of the file (twice its
+/// size) is the first to trip when the list grows in proportion: 64 entries,
+/// 160 MiB for a sheet and 192 MiB in all (margins 4,92, 2,39 and 2,54); 20 MiB
+/// of shared strings (2,36); 4 MiB for any other part (399 times: the calamine
+/// keeps in memory what it reads of the workbook, the relations and the styles,
+/// 2,5 to 5 times their size in the hostile parts measured, so the part is
+/// what it may cost); 4 sheets declared; 60.000 rows (2,25), 160 columns (2,16),
+/// a box of 4.500.000 positions (2,28), 4.000.000 cells (2,08) and 40 MiB of
+/// cell text (2,76). The margins are printed by the ignored test of the real
+/// list.
 pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     zip: ZipLimits {
         max_entries: 64,
@@ -499,7 +503,7 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
         max_text_bytes: 40 * MIB,
     },
     max_shared_strings_bytes: 20 * MIB,
-    max_part_bytes: 32 * MIB,
+    max_part_bytes: 4 * MIB,
 };
 
 /// The highest price a cell of the PMC list may have (ADR 0006): R$ 50
@@ -2597,5 +2601,46 @@ mod tests {
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_cells, 4_000_000);
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_text_bytes, 40 * MIB);
         assert_eq!(WORKBOOK_LIMITS.sheets.max_rows, SHEETS.max_rows);
+    }
+
+    #[test]
+    fn a_part_of_the_pmc_workbook_that_is_not_a_sheet_is_held_to_4_mib() {
+        // The real list has 10.525 bytes in its largest such part; the common
+        // workbooks keep 32 MiB, since the largest of their real parts is far
+        // bigger.
+        assert_eq!(CMED_PMC_WORKBOOK.max_part_bytes, 4 * MIB);
+        assert_eq!(WORKBOOK_LIMITS.max_part_bytes, 32 * MIB);
+        let base = workbook(&[("P", &[&[Fixture::Text("x")]])]);
+        let filler = |bytes: u64| vec![b' '; bytes as usize];
+        // Over 4 MiB and well under 32 MiB, the size the part used to be let have.
+        for part in ["xl/workbook.xml.big", "xl/_rels/workbook.xml.rels.bak"] {
+            let hostile = rebuilt(&base, &[], &untouched, &[(part, filler(5 * MIB))]);
+            let error = message(open_xlsx(&hostile, "pmc", &CMED_PMC_WORKBOOK));
+            assert!(
+                error.contains("de uma parte da pasta de trabalho que não é uma aba")
+                    && error.contains(&format!("> {}", 4 * MIB)),
+                "{part}: {error}"
+            );
+            // The common workbooks still take it.
+            assert!(
+                open_xlsx(&hostile, "dcb", &WORKBOOK_LIMITS).is_ok(),
+                "{part}"
+            );
+        }
+        // 4 MiB exactly is accepted; a sheet is not a part and keeps its own limit.
+        let edge = rebuilt(
+            &base,
+            &[],
+            &untouched,
+            &[("docProps/extra.xml", filler(4 * MIB))],
+        );
+        assert!(open_xlsx(&edge, "pmc", &CMED_PMC_WORKBOOK).is_ok());
+        let sheet = rebuilt(
+            &base,
+            &[],
+            &untouched,
+            &[("xl/worksheets/sheet9.xml", filler(5 * MIB))],
+        );
+        assert!(open_xlsx(&sheet, "pmc", &CMED_PMC_WORKBOOK).is_ok());
     }
 }
