@@ -470,10 +470,10 @@ pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
 /// other workbooks. Measured on the list of 2026-11-09: 13 ZIP entries, 70.257.049
 /// bytes in the largest (`xl/worksheets/sheet2.xml`) and 79.194.524 in total;
 /// 8.891.810 bytes of shared strings; 26.695 rows, 74 columns, a box of
-/// 1.975.430 positions and 1.818.640 non-empty cells. Limits, 2,2 to 2,8 times
+/// 1.975.430 positions, 1.922.172 non-empty cells and 15.173.908 bytes of cell text. Limits, 2,2 to 2,8 times
 /// those, so that the limit of bytes of the file (twice its size) is the first
 /// to trip when the list grows in proportion: 64 entries, 160 MiB an entry and
-/// 192 MiB in all; 20 MiB of shared strings; 60.000 rows, 128 columns, a box of
+/// 192 MiB in all; 20 MiB of shared strings; 60.000 rows, 160 columns, a box of
 /// 4.500.000 positions, 4.000.000 cells and 40 MiB of cell text.
 pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     zip: ZipLimits {
@@ -484,7 +484,7 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     sheets: SheetLimits {
         max_sheets: 4,
         max_rows: 60_000,
-        max_columns: 128,
+        max_columns: 160,
         max_box_cells: 4_500_000,
         max_cells: 4_000_000,
         max_cell_chars: 32_767,
@@ -2050,7 +2050,7 @@ mod tests {
         assert_eq!(CMED_PMC_WORKBOOK.zip.max_entry_bytes, 160 * MIB);
         assert_eq!(CMED_PMC_WORKBOOK.zip.max_total_bytes, 192 * MIB);
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_rows, 60_000);
-        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_columns, 128);
+        assert_eq!(CMED_PMC_WORKBOOK.sheets.max_columns, 160);
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_box_cells, 4_500_000);
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_cells, 4_000_000);
         assert_eq!(CMED_PMC_WORKBOOK.sheets.max_text_bytes, 40 * MIB);

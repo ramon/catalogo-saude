@@ -1,0 +1,798 @@
+//! The PMC list of the CMED (ADR 0006): from the XLSX bytes to typed rows.
+//!
+//! This module only reads the source. It knows nothing about the catalog or
+//! about the expansion of the descriptions; `anvisa.rs` joins the rows to the
+//! products. The workbook is opened by the guarded readers of
+//! `source_limits.rs` and its header is checked against the recorded hash
+//! before any row is read.
+
+use crate::log_text::{log_list, log_text};
+use crate::source_limits::{
+    CMED_PMC_WORKBOOK, SheetBudget, WorkbookLimits, check_sheet_header,
+    expected_sheet_header_sha256, open_xlsx, read_sheet,
+};
+use calamine::{Data, Reader};
+use std::collections::HashMap;
+
+type BoxError = Box<dyn std::error::Error>;
+
+/// The name of the source, in the limits, the control and the manifest.
+pub const SOURCE: &str = "medicines_pmc";
+/// The only sheet that is read.
+pub const SHEET: &str = "Lista PMC";
+/// Rows from the top of the sheet where the header is looked for.
+const HEADER_SEARCH_ROWS: usize = 32;
+
+/// The 26 PMC columns of the list: the stable key of the published `pmc`
+/// object and the name of the column. `alc` is the Área de Livre Comércio.
+pub const PMC_COLUMNS: [(&str, &str); 26] = [
+    ("without_taxes", "PMC Sem Impostos"),
+    ("icms_0", "PMC 0 %"),
+    ("icms_12", "PMC 12 %"),
+    ("icms_12_alc", "PMC 12 %  ALC"),
+    ("icms_17", "PMC 17 %"),
+    ("icms_17_alc", "PMC 17 %  ALC"),
+    ("icms_17_5", "PMC 17,5 %"),
+    ("icms_17_5_alc", "PMC 17,5 %  ALC"),
+    ("icms_18", "PMC 18 %"),
+    ("icms_18_alc", "PMC 18 %  ALC"),
+    ("icms_19", "PMC 19 %"),
+    ("icms_19_alc", "PMC 19 %  ALC"),
+    ("icms_19_5", "PMC 19,5 %"),
+    ("icms_19_5_alc", "PMC 19,5 %  ALC"),
+    ("icms_20", "PMC 20 %"),
+    ("icms_20_alc", "PMC 20 %  ALC"),
+    ("icms_20_5", "PMC 20,5 %"),
+    ("icms_20_5_alc", "PMC 20,5 %  ALC"),
+    ("icms_21", "PMC 21 %"),
+    ("icms_21_alc", "PMC 21 %  ALC"),
+    ("icms_22", "PMC 22 %"),
+    ("icms_22_alc", "PMC 22 %  ALC"),
+    ("icms_22_5", "PMC 22,5 %"),
+    ("icms_22_5_alc", "PMC 22,5 %  ALC"),
+    ("icms_23", "PMC 23 %"),
+    ("icms_23_alc", "PMC 23 %  ALC"),
+];
+
+/// One presentation of the list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmcRow {
+    /// `REGISTRO`: exactly 13 ASCII digits.
+    pub registration: String,
+    pub ggrem: Option<String>,
+    pub ean: Option<String>,
+    /// `EAN 2` and `EAN 3`, without the empty ones.
+    pub additional_eans: Vec<String>,
+    /// `APRESENTAÇÃO`.
+    pub description: String,
+    /// `SUBSTÂNCIA`.
+    pub substance: String,
+    /// `RESTRIÇÃO HOSPITALAR`: `Sim` is `true`, `Não` is `false`, any other
+    /// text is unknown.
+    pub hospital_restricted: Option<bool>,
+    /// `ICMS 0%`, read the same way.
+    pub icms_exempt: Option<bool>,
+    /// The values of [`PMC_COLUMNS`], in that order.
+    pub pmc: [(&'static str, Option<f64>); 26],
+}
+
+/// What was read from the list and what was left out.
+#[derive(Debug, Default)]
+pub struct PmcList {
+    pub rows: Vec<PmcRow>,
+    /// Rows whose `REGISTRO` is not 13 digits: not read.
+    pub ignored_registrations: usize,
+    /// The first of those texts.
+    pub ignored_examples: Vec<String>,
+    /// Price cells that are not empty and are not a number: read as no price.
+    pub unparsed_prices: usize,
+    /// The first of those, as `column: text`.
+    pub unparsed_examples: Vec<String>,
+}
+
+pub fn read_pmc(bytes: &[u8]) -> Result<PmcList, BoxError> {
+    read_pmc_with(
+        bytes,
+        &CMED_PMC_WORKBOOK,
+        Some(expected_sheet_header_sha256(SOURCE)),
+    )
+}
+
+/// How many examples of what was left out the list keeps for the log.
+const EXAMPLES: usize = 10;
+
+/// The text a cell reads as: text as it is, a number or a boolean by the
+/// representation of the calamine (the header hash is over these texts).
+fn cell_text(cell: &Data) -> String {
+    match cell {
+        Data::Empty => String::new(),
+        Data::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `read_pmc` with explicit limits and header hash (`None` skips the check),
+/// for the tests.
+fn read_pmc_with(
+    bytes: &[u8],
+    limits: &WorkbookLimits,
+    expected_header: Option<&str>,
+) -> Result<PmcList, BoxError> {
+    let mut workbook = open_xlsx(bytes, SOURCE, limits)?;
+    let sheets = workbook.sheet_names();
+    if !sheets.iter().any(|name| name == SHEET) {
+        return Err(format!(
+            "Fonte {SOURCE}: a planilha não tem a aba {SHEET} (abas: {})",
+            log_list(&sheets, |name| log_text(name))
+        )
+        .into());
+    }
+    let mut budget = SheetBudget::new(SOURCE, &limits.sheets);
+    let range = read_sheet(&mut workbook, SHEET, &mut budget)?;
+    drop(workbook);
+    let (first_row, first_column) = range
+        .start()
+        .map_or((0, 0), |(row, column)| (row as usize, column as usize));
+    // The cells of a row of the box, from column A of the sheet.
+    let cells_of = |row: &[Data]| -> Vec<String> {
+        let mut cells = vec![String::new(); first_column];
+        cells.extend(row.iter().map(cell_text));
+        cells
+    };
+    let header_index = range
+        .rows()
+        .enumerate()
+        .take_while(|(index, _)| first_row + index < HEADER_SEARCH_ROWS)
+        .find(|(_, row)| cells_of(row)[0].trim() == "SUBSTÂNCIA")
+        .map(|(index, _)| index)
+        .ok_or_else(|| {
+            format!(
+                "Fonte {SOURCE}: a aba {SHEET} não tem o cabeçalho (coluna A \"SUBSTÂNCIA\") nas primeiras {HEADER_SEARCH_ROWS} linhas"
+            )
+        })?;
+    let header = cells_of(range.rows().nth(header_index).unwrap_or_default());
+    if let Some(expected) = expected_header {
+        check_sheet_header(SOURCE, &header, expected)?;
+    }
+    let mut columns: HashMap<&str, usize> = HashMap::new();
+    for (index, name) in header.iter().enumerate() {
+        columns.entry(name.as_str()).or_insert(index);
+    }
+    let column = |name: &str| -> Result<usize, BoxError> {
+        columns.get(name).copied().ok_or_else(|| {
+            format!(
+                "Fonte {SOURCE}: a aba {SHEET} não tem a coluna {}",
+                log_text(name)
+            )
+            .into()
+        })
+    };
+    let registration_column = column("REGISTRO")?;
+    let ggrem_column = column("CÓDIGO GGREM")?;
+    let ean_columns = [column("EAN 1")?, column("EAN 2")?, column("EAN 3")?];
+    let description_column = column("APRESENTAÇÃO")?;
+    let substance_column = column("SUBSTÂNCIA")?;
+    let hospital_column = column("RESTRIÇÃO HOSPITALAR")?;
+    let exempt_column = column("ICMS 0%")?;
+    let mut pmc_columns = Vec::with_capacity(PMC_COLUMNS.len());
+    for (key, name) in PMC_COLUMNS {
+        pmc_columns.push((key, name, column(name)?));
+    }
+
+    let mut list = PmcList::default();
+    for row in range.rows().skip(header_index + 1) {
+        if row.iter().all(|cell| matches!(cell, Data::Empty)) {
+            continue;
+        }
+        let at = |index: usize| -> &Data {
+            index
+                .checked_sub(first_column)
+                .and_then(|relative| row.get(relative))
+                .unwrap_or(&Data::Empty)
+        };
+        let text_at = |index: usize| cell_text(at(index)).trim().to_owned();
+        let registration = text_at(registration_column);
+        if registration.len() != 13 || !registration.bytes().all(|byte| byte.is_ascii_digit()) {
+            list.ignored_registrations += 1;
+            if list.ignored_examples.len() < EXAMPLES {
+                list.ignored_examples.push(registration);
+            }
+            continue;
+        }
+        let code =
+            |index: usize| Some(text_at(index)).filter(|text| !text.is_empty() && text != "-");
+        let mut pmc = [("", None); 26];
+        for (slot, (key, name, index)) in pmc.iter_mut().zip(&pmc_columns) {
+            let value = match price(at(*index)) {
+                Price::Number(value) => Some(value),
+                Price::Empty => None,
+                Price::Invalid(text) => {
+                    list.unparsed_prices += 1;
+                    if list.unparsed_examples.len() < EXAMPLES {
+                        list.unparsed_examples.push(format!("{name}: {text}"));
+                    }
+                    None
+                }
+            };
+            *slot = (*key, value);
+        }
+        list.rows.push(PmcRow {
+            registration,
+            ggrem: code(ggrem_column),
+            ean: code(ean_columns[0]),
+            additional_eans: ean_columns[1..]
+                .iter()
+                .filter_map(|&index| code(index))
+                .collect(),
+            description: text_at(description_column),
+            substance: text_at(substance_column),
+            hospital_restricted: yes_or_no(&text_at(hospital_column)),
+            icms_exempt: yes_or_no(&text_at(exempt_column)),
+            pmc,
+        });
+    }
+    eprintln!(
+        "Lista PMC: {} apresentações lidas, {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} preços que não são número{}",
+        list.rows.len(),
+        list.ignored_registrations,
+        examples(&list.ignored_examples),
+        list.unparsed_prices,
+        examples(&list.unparsed_examples),
+    );
+    Ok(list)
+}
+
+/// ` (a, b, …)` for the log, or nothing.
+fn examples(texts: &[String]) -> String {
+    if texts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", log_list(texts, |text| log_text(text)))
+    }
+}
+
+/// `Sim` is `true` and `Não` is `false`; anything else is unknown.
+fn yes_or_no(text: &str) -> Option<bool> {
+    match text {
+        "Sim" => Some(true),
+        "Não" => Some(false),
+        _ => None,
+    }
+}
+
+enum Price {
+    Number(f64),
+    Empty,
+    /// Not empty and not a number: the text.
+    Invalid(String),
+}
+
+/// A price cell: a numeric cell is the number; a text is in the Brazilian
+/// format (`1.234,56`), with the asterisk of the presentations exempt from
+/// ICMS at the end taken out.
+fn price(cell: &Data) -> Price {
+    match cell {
+        Data::Empty => Price::Empty,
+        Data::Float(value) => Price::Number(*value),
+        Data::Int(value) => Price::Number(*value as f64),
+        other => {
+            let text = cell_text(other);
+            let number = text.trim().trim_end_matches('*').trim();
+            if number.is_empty() {
+                return Price::Empty;
+            }
+            let plain = number.replace('.', "").replace(',', ".");
+            let valid = plain.bytes().any(|byte| byte.is_ascii_digit())
+                && plain
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                && plain.matches('.').count() <= 1;
+            match plain.parse::<f64>() {
+                Ok(value) if valid => Price::Number(value),
+                _ => Price::Invalid(text),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::minimal_xlsx::{Cell, workbook};
+    use crate::source_limits::sheet_header_sha256;
+
+    const HEADER_FILE: &str = include_str!("../tests/fixtures/sheet_headers/medicines_pmc.txt");
+
+    /// The header of the list of 2026-11-09 as the CMED publishes it.
+    fn header() -> Vec<String> {
+        // Only the line terminator is removed: the last name ends in U+00A0.
+        HEADER_FILE
+            .trim_end_matches(['\r', '\n'])
+            .split('\t')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The cells of a data row: the columns given, the others empty.
+    fn data_row(values: &[(&str, &str)]) -> Vec<String> {
+        let header = header();
+        let mut row = vec![String::new(); header.len()];
+        for (column, value) in values {
+            let index = header
+                .iter()
+                .position(|name| name == column)
+                .unwrap_or_else(|| panic!("no column {column}"));
+            row[index] = value.to_string();
+        }
+        row
+    }
+
+    /// A workbook with a notes sheet and the `Lista PMC` sheet with `rows`
+    /// after `notes` rows of notes.
+    fn workbook_of(notes: usize, rows: &[Vec<String>]) -> Vec<u8> {
+        let note = "Secretaria Executiva - CMED".to_string();
+        let mut sheet: Vec<Vec<String>> = Vec::new();
+        for _ in 0..notes {
+            sheet.push(vec![String::new(), note.clone()]);
+        }
+        sheet.push(header());
+        sheet.extend(rows.iter().cloned());
+        let cells: Vec<Vec<Cell>> = sheet
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|text| {
+                        if text.is_empty() {
+                            Cell::Empty
+                        } else {
+                            Cell::Text(text)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[Cell]> = cells.iter().map(Vec::as_slice).collect();
+        workbook(&[("Cabeçalho", &[&[Cell::Text("notas")]]), (SHEET, &refs)])
+    }
+
+    fn real_hash() -> String {
+        sheet_header_sha256(&header())
+    }
+
+    fn read(bytes: &[u8]) -> Result<PmcList, BoxError> {
+        read_pmc_with(bytes, &CMED_PMC_WORKBOOK, Some(&real_hash()))
+    }
+
+    fn error_of(result: Result<PmcList, BoxError>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn baycuten() -> Vec<String> {
+        data_row(&[
+            ("SUBSTÂNCIA", "21-ACETATO DE DEXAMETASONA;CLOTRIMAZOL"),
+            ("CÓDIGO GGREM", "538912020009303"),
+            ("REGISTRO", "1705600230032"),
+            ("EAN 1", "7891106000956"),
+            ("EAN 2", "    -     "),
+            ("EAN 3", "    -     "),
+            (
+                "APRESENTAÇÃO",
+                "10 MG/G + 0,443 MG/G CREM DERM CT BG AL X 40 G",
+            ),
+            ("PMC Sem Impostos", "37,93"),
+            ("PMC 18 %", "46,82"),
+            ("RESTRIÇÃO HOSPITALAR", "Não"),
+            ("ICMS 0%", "Não"),
+        ])
+    }
+
+    #[test]
+    fn the_header_fixture_is_the_one_the_code_records() {
+        // The last column name ends in a no-break space, and `read` keeps it.
+        assert!(header().last().unwrap().ends_with('\u{a0}'));
+        assert_eq!(header().len(), 74);
+        assert_eq!(
+            real_hash(),
+            "d26aa277bc884f744fcb6d8276a5bbd6951a9d30e9ab621f6931193f97f18443"
+        );
+        assert_eq!(real_hash(), expected_sheet_header_sha256(SOURCE));
+    }
+
+    #[test]
+    fn a_presentation_is_read_with_its_codes_and_its_prices() {
+        let list = read(&workbook_of(0, &[baycuten()])).unwrap();
+        assert_eq!(list.rows.len(), 1);
+        let row = &list.rows[0];
+        assert_eq!(row.registration, "1705600230032");
+        assert_eq!(row.ggrem.as_deref(), Some("538912020009303"));
+        assert_eq!(row.ean.as_deref(), Some("7891106000956"));
+        assert!(row.additional_eans.is_empty());
+        assert_eq!(
+            row.description,
+            "10 MG/G + 0,443 MG/G CREM DERM CT BG AL X 40 G"
+        );
+        assert_eq!(row.substance, "21-ACETATO DE DEXAMETASONA;CLOTRIMAZOL");
+        assert_eq!(row.hospital_restricted, Some(false));
+        assert_eq!(row.icms_exempt, Some(false));
+        let price = |key: &str| row.pmc.iter().find(|(name, _)| *name == key).unwrap().1;
+        assert_eq!(price("without_taxes"), Some(37.93));
+        assert_eq!(price("icms_18"), Some(46.82));
+        assert_eq!(price("icms_12"), None);
+    }
+
+    #[test]
+    fn the_header_is_found_after_notes_and_only_in_the_first_rows() {
+        let after_notes = read(&workbook_of(2, &[baycuten()])).unwrap();
+        assert_eq!(after_notes.rows.len(), 1);
+        let first_row = read(&workbook_of(0, &[baycuten()])).unwrap();
+        assert_eq!(first_row.rows, after_notes.rows);
+        let error = error_of(read(&workbook_of(40, &[baycuten()])));
+        assert!(
+            error.contains("SUBSTÂNCIA") && error.contains("32"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_sheet_has_to_be_named_exactly_and_the_error_lists_the_sheets() {
+        let cells = [Cell::Text("x")];
+        let bytes = workbook(&[("Cabeçalho", &[&cells]), ("Lista PMVG", &[&cells])]);
+        let error = error_of(read(&bytes));
+        assert!(
+            error.contains("Lista PMC")
+                && error.contains("Cabeçalho")
+                && error.contains("Lista PMVG"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_header_that_is_not_the_recorded_one_refuses_the_source() {
+        // Neither a renamed column nor the new year in `COMERCIALIZAÇÃO` is read.
+        let mut renamed = header();
+        let year = renamed
+            .iter()
+            .position(|name| name.starts_with("COMERCIALIZA"))
+            .unwrap();
+        renamed[year] = "COMERCIALIZAÇÃO 2026".to_string();
+        let cells: Vec<Cell> = renamed.iter().map(|text| Cell::Text(text)).collect();
+        let bytes = workbook(&[(SHEET, &[&cells])]);
+        let error = error_of(read(&bytes));
+        assert!(
+            error.contains("cabeçalho da planilha diferente do esperado")
+                && error.contains(&format!("esperado {}", real_hash()))
+                && error.contains("SHEET_HEADER_SHA256"),
+            "{error}"
+        );
+        // Without a hash to hold the header to, a missing column is still an error.
+        let mut missing = header();
+        missing.retain(|name| name != "REGISTRO");
+        let cells: Vec<Cell> = missing.iter().map(|text| Cell::Text(text)).collect();
+        let bytes = workbook(&[(SHEET, &[&cells])]);
+        let error = error_of(read_pmc_with(&bytes, &CMED_PMC_WORKBOOK, None));
+        assert!(error.contains("REGISTRO"), "{error}");
+    }
+
+    #[test]
+    fn prices_are_read_in_the_brazilian_format() {
+        let price_of = |text: &str| -> (Option<f64>, usize) {
+            let row = data_row(&[("REGISTRO", "1705600230032"), ("PMC Sem Impostos", text)]);
+            let list = read(&workbook_of(0, &[row])).unwrap();
+            (list.rows[0].pmc[0].1, list.unparsed_prices)
+        };
+        assert_eq!(price_of("1.234,56"), (Some(1234.56), 0));
+        assert_eq!(price_of("54,23"), (Some(54.23), 0));
+        // The asterisk of the presentations exempt from ICMS is not part of the number.
+        assert_eq!(price_of("54,23*"), (Some(54.23), 0));
+        assert_eq!(price_of(""), (None, 0));
+        assert_eq!(price_of("abc"), (None, 1));
+        assert_eq!(price_of("1,2,3"), (None, 1));
+    }
+
+    #[test]
+    fn a_numeric_price_cell_is_used_as_the_number_it_is() {
+        let mut row = baycuten();
+        row.truncate(0);
+        let header = header();
+        let column = header.iter().position(|name| name == "PMC 18 %").unwrap();
+        let registration = header.iter().position(|name| name == "REGISTRO").unwrap();
+        let cells: Vec<Cell> = (0..header.len())
+            .map(|index| match index {
+                i if i == column => Cell::Number(1234.5),
+                i if i == registration => Cell::Text("1705600230032"),
+                _ => Cell::Empty,
+            })
+            .collect();
+        let head: Vec<Cell> = header.iter().map(|text| Cell::Text(text)).collect();
+        let bytes = workbook(&[(SHEET, &[&head, &cells])]);
+        let list = read(&bytes).unwrap();
+        let price = list.rows[0]
+            .pmc
+            .iter()
+            .find(|(key, _)| *key == "icms_18")
+            .unwrap()
+            .1;
+        assert_eq!(price, Some(1234.5));
+        assert_eq!(list.unparsed_prices, 0);
+    }
+
+    #[test]
+    fn unparsed_prices_are_counted_with_a_few_examples() {
+        let rows = (0..12)
+            .map(|index| {
+                data_row(&[
+                    ("REGISTRO", "1705600230032"),
+                    ("PMC 18 %", &format!("preço {index}")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let list = read(&workbook_of(0, &rows)).unwrap();
+        assert_eq!(list.unparsed_prices, 12);
+        assert_eq!(list.unparsed_examples.len(), 10);
+        assert_eq!(list.unparsed_examples[0], "PMC 18 %: preço 0");
+    }
+
+    #[test]
+    fn a_registration_that_is_not_thirteen_digits_is_left_out_and_counted() {
+        let with = |registration: &str| data_row(&[("REGISTRO", registration), ("PRODUTO", "X")]);
+        let list = read(&workbook_of(
+            0,
+            &[
+                with("1705600230032"),
+                with("-"),
+                with(""),
+                with("170560023003"),
+                with("17056002300321"),
+                with("17056002300A2"),
+                with(" 1705600230033 "),
+            ],
+        ))
+        .unwrap();
+        let kept = list
+            .rows
+            .iter()
+            .map(|row| row.registration.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["1705600230032", "1705600230033"]);
+        assert_eq!(list.ignored_registrations, 5);
+        assert_eq!(list.ignored_examples.len(), 5);
+        assert_eq!(list.ignored_examples[0], "-");
+    }
+
+    #[test]
+    fn the_markers_of_an_absent_ean_are_not_codes() {
+        let row = data_row(&[
+            ("REGISTRO", "1705600230032"),
+            ("EAN 1", "7891106000956"),
+            ("EAN 2", "7891106000957"),
+            ("EAN 3", "    -     "),
+        ]);
+        let none = data_row(&[
+            ("REGISTRO", "1705600230032"),
+            ("EAN 1", "-"),
+            ("EAN 2", "    -     "),
+            ("EAN 3", ""),
+        ]);
+        let list = read(&workbook_of(0, &[row, none])).unwrap();
+        assert_eq!(list.rows[0].ean.as_deref(), Some("7891106000956"));
+        assert_eq!(list.rows[0].additional_eans, ["7891106000957"]);
+        assert_eq!(list.rows[1].ean, None);
+        assert!(list.rows[1].additional_eans.is_empty());
+        assert_eq!(list.rows[1].ggrem, None);
+    }
+
+    #[test]
+    fn yes_and_no_are_the_only_known_answers() {
+        let flag = |hospital: &str, exempt: &str| {
+            let row = data_row(&[
+                ("REGISTRO", "1705600230032"),
+                ("RESTRIÇÃO HOSPITALAR", hospital),
+                ("ICMS 0%", exempt),
+            ]);
+            let list = read(&workbook_of(0, &[row])).unwrap();
+            (list.rows[0].hospital_restricted, list.rows[0].icms_exempt)
+        };
+        assert_eq!(flag("Sim", "Não"), (Some(true), Some(false)));
+        assert_eq!(flag("Não", "Sim"), (Some(false), Some(true)));
+        assert_eq!(flag("", "talvez"), (None, None));
+    }
+
+    #[test]
+    fn the_pmc_object_has_the_26_keys_in_the_order_of_the_adr() {
+        let list = read(&workbook_of(0, &[baycuten()])).unwrap();
+        let keys = list.rows[0]
+            .pmc
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "without_taxes",
+                "icms_0",
+                "icms_12",
+                "icms_12_alc",
+                "icms_17",
+                "icms_17_alc",
+                "icms_17_5",
+                "icms_17_5_alc",
+                "icms_18",
+                "icms_18_alc",
+                "icms_19",
+                "icms_19_alc",
+                "icms_19_5",
+                "icms_19_5_alc",
+                "icms_20",
+                "icms_20_alc",
+                "icms_20_5",
+                "icms_20_5_alc",
+                "icms_21",
+                "icms_21_alc",
+                "icms_22",
+                "icms_22_alc",
+                "icms_22_5",
+                "icms_22_5_alc",
+                "icms_23",
+                "icms_23_alc"
+            ]
+        );
+        // Every key reads the column it names: the list has the 26, no more, in that order.
+        let columns = header()
+            .into_iter()
+            .filter(|name| name.starts_with("PMC"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            columns,
+            PMC_COLUMNS
+                .iter()
+                .map(|(_, column)| column.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// What the real list of the CMED measures against the limits: run with
+    /// `CATALOGO_CMED_PMC=<xlsx> cargo test -- --ignored --nocapture pmc_list`.
+    #[test]
+    #[ignore = "needs the real list: CATALOGO_CMED_PMC=<path to lista_pmc_*.xlsx>"]
+    fn pmc_list_is_within_its_limits_and_hash() {
+        use crate::source_limits::{ZipLimits, open_zip};
+        use std::io::Read;
+        let path = std::env::var("CATALOGO_CMED_PMC").expect("CATALOGO_CMED_PMC");
+        let bytes = std::fs::read(path).unwrap();
+        let limits = &CMED_PMC_WORKBOOK;
+
+        // The container.
+        let huge = ZipLimits {
+            max_entries: usize::MAX,
+            max_entry_bytes: u64::MAX / 2,
+            max_total_bytes: u64::MAX / 2,
+        };
+        let mut archive = open_zip(&bytes, &huge, SOURCE).unwrap();
+        let (mut largest, mut total, mut shared) = (0u64, 0u64, 0u64);
+        let entries = archive.len();
+        for index in 0..entries {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().to_owned();
+            let mut size = 0u64;
+            let mut buffer = [0u8; 1 << 16];
+            loop {
+                let read = entry.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                size += read as u64;
+            }
+            largest = largest.max(size);
+            total += size;
+            if name == "xl/sharedStrings.xml" {
+                shared = size;
+            }
+        }
+        println!(
+            "zip: {entries} entries, largest {largest}, total {total}, sharedStrings {shared}"
+        );
+
+        // The sheet, read without the limits of the box, to measure it.
+        let roomy = WorkbookLimits {
+            zip: huge,
+            sheets: crate::source_limits::SheetLimits {
+                max_sheets: 8,
+                max_rows: 10_000_000,
+                max_columns: 10_000,
+                max_box_cells: 1_000_000_000,
+                max_cells: 1_000_000_000,
+                max_cell_chars: 32_767,
+                max_text_bytes: 1 << 40,
+            },
+            max_shared_strings_bytes: u64::MAX / 2,
+        };
+        let mut workbook = open_xlsx(&bytes, SOURCE, &roomy).unwrap();
+        let mut budget = SheetBudget::new(SOURCE, &roomy.sheets);
+        let range = read_sheet(&mut workbook, SHEET, &mut budget).unwrap();
+        let (height, width) = (range.height() as u64, range.width() as u64);
+        let cells = range
+            .cells()
+            .filter(|(_, _, cell)| !matches!(cell, Data::Empty))
+            .count() as u64;
+        let text: u64 = range
+            .cells()
+            .map(|(_, _, cell)| {
+                if let Data::String(text) = cell {
+                    text.len() as u64
+                } else {
+                    0
+                }
+            })
+            .sum();
+        println!(
+            "sheet: {height} rows, {width} columns, box {}, {cells} cells, {text} bytes of text",
+            height * width
+        );
+
+        // The types of the cells that are parsed as numbers or as codes.
+        let header = header();
+        let mut kinds: std::collections::BTreeMap<String, std::collections::BTreeMap<&str, u64>> =
+            Default::default();
+        for name in std::iter::once("REGISTRO").chain(PMC_COLUMNS.iter().map(|(_, name)| *name)) {
+            let column = header
+                .iter()
+                .position(|candidate| candidate == name)
+                .unwrap();
+            for row in range.rows().skip(1) {
+                let kind = match &row[column] {
+                    Data::String(_) => "string",
+                    Data::Empty => "empty",
+                    Data::Float(_) => "float",
+                    Data::Int(_) => "int",
+                    _ => "other",
+                };
+                *kinds
+                    .entry(name.to_string())
+                    .or_default()
+                    .entry(kind)
+                    .or_default() += 1;
+            }
+        }
+        let other_than_text: Vec<_> = kinds
+            .iter()
+            .filter(|(_, counts)| {
+                counts
+                    .keys()
+                    .any(|kind| !matches!(*kind, "string" | "empty"))
+            })
+            .collect();
+        println!("columns with cells that are not text: {other_than_text:?}");
+        println!("REGISTRO cell types: {:?}", kinds["REGISTRO"]);
+
+        // The reading itself, under the production limits and the recorded hash.
+        let list = read_pmc(&bytes).unwrap();
+        println!(
+            "rows {}, ignored {} {:?}, unparsed prices {} {:?}",
+            list.rows.len(),
+            list.ignored_registrations,
+            list.ignored_examples,
+            list.unparsed_prices,
+            list.unparsed_examples
+        );
+        let margin = |what: &str, measured: u64, limit: u64| {
+            println!(
+                "{what}: measured {measured}, limit {limit}, margin {:.2}x",
+                limit as f64 / measured as f64
+            );
+            assert!(limit >= 2 * measured, "{what} has less than 2x of margin");
+        };
+        margin("zip entries", entries as u64, limits.zip.max_entries as u64);
+        margin("zip largest entry", largest, limits.zip.max_entry_bytes);
+        margin("zip total", total, limits.zip.max_total_bytes);
+        margin("sharedStrings", shared, limits.max_shared_strings_bytes);
+        margin("rows", height, limits.sheets.max_rows);
+        margin("columns", width, limits.sheets.max_columns);
+        margin("box", height * width, limits.sheets.max_box_cells);
+        margin("cells", cells, limits.sheets.max_cells);
+        // Every cell of text read counts its bytes, a shared string once per use.
+        margin("text", text, limits.sheets.max_text_bytes);
+    }
+}
