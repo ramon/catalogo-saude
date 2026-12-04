@@ -2,7 +2,8 @@ use crate::anvisa::get;
 use crate::log_text::log_text;
 use crate::source_limits::{
     ARCHIVE, ByteBudget, LimitExceeded, SIGTAP_TABLES, SheetBudget, TABLE_CELL_COST,
-    TABLE_ROW_COST, TableLimits, WORKBOOK_LIMITS, ZipLimits, open_xlsx, open_zip, read_sheet,
+    TABLE_ROW_COST, TableLimits, WORKBOOK_LIMITS, ZipLimits, check_header, open_xlsx, open_zip,
+    read_sheet,
 };
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
@@ -84,6 +85,12 @@ fn normalize_sigtap_with(
             "bytes do layout de uma tabela",
         )?;
         let layout_text = String::from_utf8_lossy(&layout);
+        check_header(
+            &format!("sigtap ({t}_layout.txt)"),
+            &layout_text,
+            table_limits.layout_header_sha256,
+            table_limits.max_layout_bytes as usize,
+        )?;
         let cols = parse_layout(&t, &layout_text, table_limits)?;
         if cols.is_empty() {
             continue;
@@ -605,6 +612,11 @@ mod tests {
 
     /// `tb_procedimento` with the given layout (header line included) and data.
     fn zip_with_procedure_table(layout: &str, data: &str) -> Vec<u8> {
+        zip_with_layouts(layout, data, "Coluna,Tamanho,Inicio,Fim,Tipo\n")
+    }
+
+    /// `zip_with_procedure_table`, and `others` as the layout of the other tables.
+    fn zip_with_layouts(layout: &str, data: &str, others: &str) -> Vec<u8> {
         let mut entries = vec![];
         for name in ["versao", "config.inf"] {
             entries.push((name.to_string(), b"x".to_vec()));
@@ -620,7 +632,7 @@ mod tests {
             let (layout, data) = if table == "tb_procedimento" {
                 (layout, data)
             } else {
-                ("Coluna,Tamanho,Inicio,Fim,Tipo\n", "")
+                (others, "")
             };
             entries.push((format!("{table}_layout.txt"), layout.as_bytes().to_vec()));
             entries.push((format!("{table}.txt"), data.as_bytes().to_vec()));
@@ -633,6 +645,49 @@ mod tests {
     }
 
     const LAYOUT_HEADER: &str = "Coluna,Tamanho,Inicio,Fim,Tipo\n";
+
+    #[test]
+    fn sigtap_layouts_keep_the_recorded_header() {
+        let content = "A,1,1,5,CHAR\n";
+        // The header is read as it is, whatever the terminator or a BOM.
+        for header in [
+            "Coluna,Tamanho,Inicio,Fim,Tipo\n",
+            "Coluna,Tamanho,Inicio,Fim,Tipo\r\n",
+            "\u{feff}Coluna,Tamanho,Inicio,Fim,Tipo\r\n",
+        ] {
+            let bytes = zip_with_procedure_table(&format!("{header}{content}"), "Nome \n");
+            let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+            assert!(!error.contains("cabeçalho"), "{header:?}: {error}");
+        }
+        // A renamed, removed, reordered or extra column, or no header at all.
+        for header in [
+            "Coluna,Tamanho,Inicio,Fim,Type\n",
+            "Coluna,Tamanho,Inicio,Fim\n",
+            "Coluna,Tamanho,Fim,Inicio,Tipo\n",
+            "Coluna,Tamanho,Inicio,Fim,Tipo,Extra\n",
+            "",
+        ] {
+            let bytes = zip_with_procedure_table(&format!("{header}{content}"), "Nome \n");
+            let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+            assert!(
+                error.contains(
+                    "Fonte sigtap (tb_procedimento_layout.txt): cabeçalho do CSV diferente"
+                ) && error.contains("a fonte foi recusada"),
+                "{header:?}: {error}"
+            );
+        }
+        // Every layout is checked, not only the first.
+        let bytes = zip_with_layouts(
+            "Coluna,Tamanho,Inicio,Fim,Tipo\n",
+            "",
+            "Coluna,Tamanho,Inicio,Fim,Type\n",
+        );
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(
+            error.contains("_layout.txt): cabeçalho do CSV diferente"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn sigtap_rejects_layout_bounds() {

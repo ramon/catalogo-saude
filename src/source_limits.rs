@@ -647,6 +647,128 @@ impl ByteBudget {
     }
 }
 
+/// What the header of a CSV source has to hash to (ADR 0005, decision 6).
+///
+/// The code keeps only the SHA-256 (hex) of the header line of each source, not
+/// its columns. The line is the text of the file, already decoded (Windows-1252
+/// for the medicine, cannabis and cosmetics files, UTF-8 for the SIGTAP
+/// layouts), from after an optional leading BOM (U+FEFF) up to the first `\r`
+/// or `\n`, the line terminator excluded; nothing else is normalized (no trim,
+/// no case folding, quotes and separators count). A different hash refuses the
+/// source ([`HeaderMismatch`]); to accept a new header, review the code that
+/// reads the source and update the hash here.
+pub const CSV_HEADER_SHA256: &[(&str, &str)] = &[
+    (
+        "medicines_consultation",
+        "ecb0d572c397ee7ec1de2cfcf093a781c60b3fa2450ec7093d62b34b48da4c58",
+    ),
+    (
+        "medicines_open",
+        "5eb9ce9080c027d6021975b2172419d7f5564e0a605a06c7bf4b6f0a24d0c231",
+    ),
+    (
+        "medicines_prices",
+        "0bdc7846bb90d167c5136edbf71fc7beb9ac04d318c5bbae90373bb595937825",
+    ),
+    (
+        "cannabis",
+        "c537f3d3b02cb72d1050e2ebd8db5dd4a69b8126c56a8383b7b5aad9dd77430e",
+    ),
+    ("cosmetics", COSMETICS_HEADER_SHA256),
+    ("sigtap_layout", SIGTAP_LAYOUT_HEADER_SHA256),
+];
+
+const COSMETICS_HEADER_SHA256: &str =
+    "b0e1230050031f272a2674b3690446a6c9788bf294374ca34dfdf61ecc78bc8e";
+const SIGTAP_LAYOUT_HEADER_SHA256: &str =
+    "de67b277f9ad68d2f9d9b20fc0ce567e3cfa56ae0471f519b1f1f9b1ec948136";
+
+/// The header hash expected for `source`, a name of [`CSV_HEADER_SHA256`].
+pub fn expected_header_sha256(source: &str) -> &'static str {
+    CSV_HEADER_SHA256
+        .iter()
+        .find(|(known, _)| *known == source)
+        .map(|(_, hash)| *hash)
+        .unwrap_or_else(|| panic!("CSV source {source} has no header hash"))
+}
+
+/// The header line of `text`: see [`CSV_HEADER_SHA256`].
+pub fn header_line(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.split(['\r', '\n']).next().unwrap_or_default()
+}
+
+/// SHA-256 of the header line of `text`, in lowercase hex.
+pub fn header_sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(header_line(text).as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A CSV source whose header is not the one the code was written for.
+pub struct HeaderMismatch {
+    source: String,
+    expected: String,
+    found: String,
+}
+
+impl fmt::Display for HeaderMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Fonte {}: cabeçalho do CSV diferente do esperado (SHA-256 esperado {}, encontrado {}); a fonte foi recusada. Revise o código que lê esta fonte para o novo cabeçalho e atualize o hash em src/source_limits.rs (CSV_HEADER_SHA256)",
+            log_text(&self.source),
+            self.expected,
+            self.found
+        )
+    }
+}
+
+impl fmt::Debug for HeaderMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Error for HeaderMismatch {}
+
+/// Refuses the source when the header of `text` does not hash to `expected`
+/// (`None` skips the check: the tests, which have headers of their own). A
+/// header line over `max_header_bytes` is refused as a limit first, so the
+/// hash never runs over more than that.
+pub fn check_header(
+    source: &str,
+    text: &str,
+    expected: Option<&str>,
+    max_header_bytes: usize,
+) -> Result<(), BoxError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let line = header_line(text);
+    if line.len() > max_header_bytes {
+        return Err(LimitExceeded::new(
+            source,
+            "bytes do cabeçalho",
+            line.len() as u64,
+            max_header_bytes as u64,
+        )
+        .into());
+    }
+    let found = header_sha256(line);
+    if found != expected {
+        return Err(HeaderMismatch {
+            source: source.to_owned(),
+            expected: expected.to_owned(),
+            found,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Limits for a CSV read whole into memory.
 #[derive(Clone, Copy, Debug)]
 pub struct CsvLimits {
@@ -658,6 +780,8 @@ pub struct CsvLimits {
     pub max_cells: u64,
     /// Estimated bytes the rows take in memory.
     pub max_materialized_bytes: u64,
+    /// SHA-256 the header line has to have; `None` skips the check (tests).
+    pub header_sha256: Option<&'static str>,
 }
 
 pub const CSV_AMPLIFICATION: u64 = 4;
@@ -673,19 +797,23 @@ pub const CSV_FIELD_COST: u64 = 8;
 /// columns at most (the consultation), a header of 750 bytes, 229.540 records
 /// and 10.329.300 cells at most (records times columns of the consultation).
 /// Limits: 512 fields in a record, 16 KiB of header and 100 million cells.
-/// `max_materialized_bytes` is set by [`csv_limits`], per source.
+/// `max_materialized_bytes` and `header_sha256` are set by [`csv_limits`], per
+/// source.
 pub const CSV: CsvLimits = CsvLimits {
     max_columns: 512,
     max_header_bytes: 16 * KIB as usize,
     max_cells: 100_000_000,
     max_materialized_bytes: 0,
+    header_sha256: None,
 };
 
 /// Limits of the CSV of `source`: the budget of bytes is
-/// [`CSV_AMPLIFICATION`] times the byte limit of the source.
+/// [`CSV_AMPLIFICATION`] times the byte limit of the source, and the header is
+/// the one of [`CSV_HEADER_SHA256`].
 pub fn csv_limits(source: &str) -> CsvLimits {
     CsvLimits {
         max_materialized_bytes: CSV_AMPLIFICATION * download_limit(source),
+        header_sha256: Some(expected_header_sha256(source)),
         ..CSV
     }
 }
@@ -789,6 +917,8 @@ pub struct LineLimits {
     pub max_line_bytes: usize,
     pub max_lines: u64,
     pub max_columns: usize,
+    /// SHA-256 the header line has to have; `None` skips the check (tests).
+    pub header_sha256: Option<&'static str>,
 }
 
 /// Cosmetics. Measured: 401 bytes in the longest line, 1.215.965 lines and 34
@@ -797,6 +927,7 @@ pub const COSMETICS_LINES: LineLimits = LineLimits {
     max_line_bytes: 64 * KIB as usize,
     max_lines: 10_000_000,
     max_columns: 512,
+    header_sha256: Some(COSMETICS_HEADER_SHA256),
 };
 
 /// Limits for the fixed-width tables of the SIGTAP ZIP.
@@ -812,6 +943,9 @@ pub struct TableLimits {
     pub max_cells: u64,
     /// Estimated bytes of the rows of all the tables.
     pub max_materialized_bytes: u64,
+    /// SHA-256 the header line of every layout file has to have; `None` skips
+    /// the check (tests).
+    pub layout_header_sha256: Option<&'static str>,
 }
 
 /// What one table row costs besides its columns, and what one column of a row
@@ -829,6 +963,7 @@ pub const SIGTAP_TABLES: TableLimits = TableLimits {
     max_line_chars: 32_768,
     max_cells: 20_000_000,
     max_materialized_bytes: GIB,
+    layout_header_sha256: Some(SIGTAP_LAYOUT_HEADER_SHA256),
 };
 
 #[cfg(test)]
@@ -1436,6 +1571,81 @@ mod tests {
         assert!(error.contains(&format!("{} > 10", u64::MAX)), "{error}");
     }
 
+    /// `printf 'A;B;C' | sha256sum`
+    const ABC_SHA256: &str = "7cd48513adc915506cbac82595a82f69a6e525bf3051c7503abb1ecd79a163f7";
+
+    #[test]
+    fn header_line_ends_at_the_first_terminator_and_drops_the_bom() {
+        for text in [
+            "A;B;C",
+            "A;B;C\n1;2;3\n",
+            "A;B;C\r\n1;2;3\r\n",
+            "A;B;C\r1;2;3\r",
+            "\u{feff}A;B;C\n1;2;3",
+        ] {
+            assert_eq!(header_line(text), "A;B;C", "{text:?}");
+            assert_eq!(header_sha256(text), ABC_SHA256, "{text:?}");
+        }
+        // Nothing else is normalized.
+        for text in ["A;B;C ", " A;B;C", "a;b;c", "A;B;C;", "A;\"B\";C"] {
+            assert_ne!(header_sha256(text), ABC_SHA256, "{text:?}");
+        }
+        assert_eq!(header_line(""), "");
+        assert_eq!(header_line("\n1;2"), "");
+    }
+
+    #[test]
+    fn check_header_refuses_a_different_hash_and_names_what_to_do() {
+        assert!(check_header("cannabis", "A;B;C\n1;2;3\n", Some(ABC_SHA256), 64).is_ok());
+        assert!(check_header("cannabis", "anything", None, 64).is_ok());
+        let error = message(check_header("cannabis", "A;B;D\n", Some(ABC_SHA256), 64));
+        assert!(
+            error.contains("Fonte cannabis")
+                && error.contains(&format!("esperado {ABC_SHA256}"))
+                && error.contains(
+                    "encontrado 4ee84d98376a6b36e43d8f16a61ed399b272ff02bdd63a8dd2b899eaee42bbfe"
+                )
+                && error.contains("a fonte foi recusada")
+                && error.contains("atualize o hash em src/source_limits.rs"),
+            "{error}"
+        );
+        // A header over the byte limit is a limit, whatever it hashes to.
+        let error = message(check_header("cannabis", "A;B;CCCC", Some(ABC_SHA256), 7));
+        assert!(
+            error.contains("bytes do cabeçalho") && error.contains("8 > 7"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn every_csv_source_has_a_header_hash() {
+        let names = [
+            "medicines_consultation",
+            "medicines_open",
+            "medicines_prices",
+            "cannabis",
+            "cosmetics",
+            "sigtap_layout",
+        ];
+        assert_eq!(CSV_HEADER_SHA256.len(), names.len());
+        for name in names {
+            let hash = expected_header_sha256(name);
+            assert!(
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{name}: {hash}"
+            );
+            assert_eq!(csv_limits(name).header_sha256, Some(hash));
+        }
+        assert_eq!(
+            COSMETICS_LINES.header_sha256,
+            Some(expected_header_sha256("cosmetics"))
+        );
+        assert_eq!(
+            SIGTAP_TABLES.layout_header_sha256,
+            Some(expected_header_sha256("sigtap_layout"))
+        );
+    }
+
     #[test]
     fn scan_csv_stops_at_the_first_excess() {
         let limits = CsvLimits {
@@ -1443,6 +1653,7 @@ mod tests {
             max_header_bytes: 64,
             max_cells: 12,
             max_materialized_bytes: u64::MAX,
+            header_sha256: None,
         };
         let scan = |csv: &[u8]| scan_csv(csv, b';', &limits, "cannabis");
         assert_eq!(
@@ -1467,6 +1678,63 @@ mod tests {
         );
         let error = message(scan(format!("a;{}\n", "b".repeat(100)).as_bytes()));
         assert!(error.contains("bytes do cabeçalho"), "{error}");
+    }
+
+    /// The recorded hashes against the header of the real cosmetics file and of
+    /// every layout of the real SIGTAP ZIP (the medicine and cannabis files are
+    /// checked by `csv_rows_match_the_reference_on_real_sources`).
+    #[test]
+    #[ignore = "reads the real sources of CATALOGO_REAL_SOURCES"]
+    fn recorded_header_hashes_match_the_real_cosmetics_and_sigtap_sources() {
+        let folder = std::env::var("CATALOGO_REAL_SOURCES")
+            .expect("set CATALOGO_REAL_SOURCES to a folder with the preserved sources");
+        let find = |prefix: &str| {
+            std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with(prefix)
+                })
+                .unwrap_or_else(|| panic!("{prefix} not in {folder}"))
+        };
+        let mut head = vec![0u8; 4096];
+        let read = std::fs::File::open(find("cosmetics-"))
+            .unwrap()
+            .read(&mut head)
+            .unwrap();
+        let text = encoding_rs::WINDOWS_1252.decode(&head[..read]).0;
+        check_header(
+            "cosmetics",
+            &text,
+            Some(expected_header_sha256("cosmetics")),
+            64 * 1024,
+        )
+        .unwrap();
+        let bytes = std::fs::read(find("sigtap-")).unwrap();
+        let mut archive = open_zip(&bytes, &ARCHIVE, "sigtap").unwrap();
+        let mut layouts = 0;
+        for index in 0..archive.len() {
+            let name = archive.by_index(index).unwrap().name().to_string();
+            if !name.ends_with("_layout.txt") {
+                continue;
+            }
+            let mut contents = Vec::new();
+            archive
+                .by_index(index)
+                .unwrap()
+                .read_to_end(&mut contents)
+                .unwrap();
+            check_header(
+                &name,
+                &String::from_utf8_lossy(&contents),
+                Some(expected_header_sha256("sigtap_layout")),
+                64 * 1024,
+            )
+            .unwrap();
+            layouts += 1;
+        }
+        assert_eq!(layouts, 41);
     }
 
     #[test]

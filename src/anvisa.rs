@@ -1,8 +1,8 @@
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
 use crate::source_limits::{
-    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT, csv_limits, parse_html,
-    scan_csv,
+    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT, check_header,
+    csv_limits, parse_html, scan_csv,
 };
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
@@ -52,16 +52,8 @@ impl<T: Fields> Fields for Rc<T> {
 }
 
 /// Rows of a CSV source: each has its fields trimmed, and `get` gives the
-/// field of a column. The shape and the memory are checked against the limits
-/// of `source` before any row is built.
-fn csv_rows(
-    bytes: &[u8],
-    delimiter: u8,
-    source: &str,
-) -> Result<Vec<CsvRow>, Box<dyn std::error::Error>> {
-    csv_rows_with(bytes, delimiter, source, &csv_limits(source))
-}
-
+/// field of a column. The header is checked against its recorded hash, and the
+/// shape and the memory against the limits, before any row is built.
 fn csv_rows_with(
     bytes: &[u8],
     delimiter: u8,
@@ -87,7 +79,11 @@ fn csv_rows_measured(
     // Charged before the text is decoded.
     let non_ascii = bytes.iter().filter(|byte| **byte >= 0x80).count() as u64;
     budget.charge(bytes.len() as u64 + 2 * non_ascii)?;
-    let decoded = decode(bytes).into_bytes();
+    let text = decode(bytes);
+    // The header comes first: a source that changed its format is refused as
+    // such, before its shape is counted.
+    check_header(source, &text, limits.header_sha256, limits.max_header_bytes)?;
+    let decoded = text.into_bytes();
     // Counted by the state machine of the reader that builds the rows, over
     // the same bytes.
     let shape = scan_csv(&decoded, delimiter, limits, source)?;
@@ -327,9 +323,24 @@ pub fn normalize_medicines(
     root: &Path,
     portaria_lists: &[Value],
 ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let open_rows = csv_rows(open, b';', "medicines_open")?;
-    let consult_rows = csv_rows(consult, b';', "medicines_consultation")?;
-    let price_rows = csv_rows(prices, b';', "medicines_prices")?;
+    normalize_medicines_with(open, consult, prices, root, portaria_lists, &csv_limits)
+}
+
+/// `normalize_medicines` with the CSV limits of each source given by
+/// `limits_of`, for the tests (which have headers of their own).
+fn normalize_medicines_with(
+    open: &[u8],
+    consult: &[u8],
+    prices: &[u8],
+    root: &Path,
+    portaria_lists: &[Value],
+    limits_of: &dyn Fn(&str) -> CsvLimits,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let rows_of =
+        |bytes: &[u8], source: &str| csv_rows_with(bytes, b';', source, &limits_of(source));
+    let open_rows = rows_of(open, "medicines_open")?;
+    let consult_rows = rows_of(consult, "medicines_consultation")?;
+    let price_rows = rows_of(prices, "medicines_prices")?;
     eprintln!(
         "Medicamentos: {} registros abertos, {} de consulta, {} preços",
         open_rows.len(),
@@ -557,7 +568,15 @@ fn load_anvisa_mappings(
     Ok(all)
 }
 pub fn normalize_cannabis(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let rows = csv_rows(bytes, b';', "cannabis")?;
+    normalize_cannabis_with(bytes, &csv_limits("cannabis"))
+}
+
+/// `normalize_cannabis` with explicit CSV limits, for the tests.
+fn normalize_cannabis_with(
+    bytes: &[u8],
+    limits: &CsvLimits,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let rows = csv_rows_with(bytes, b';', "cannabis", limits)?;
     eprintln!("Cannabis: {} linhas lidas", rows.len());
     let result = rows.iter().enumerate().map(|(i, r)| {
         let name = get(r, "NO_PRODUTO");
@@ -654,7 +673,7 @@ pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_limits::scan_csv;
+    use crate::source_limits::{expected_header_sha256, scan_csv};
 
     /// Limits with room everywhere but where a test squeezes them.
     fn roomy_limits() -> CsvLimits {
@@ -663,6 +682,16 @@ mod tests {
             max_header_bytes: 16 * 1024,
             max_cells: 100_000_000,
             max_materialized_bytes: u64::MAX,
+            header_sha256: None,
+        }
+    }
+
+    /// The production limits of `source` without the header hash: the tests of
+    /// the shape limits have headers of their own.
+    fn unchecked_limits(source: &str) -> CsvLimits {
+        CsvLimits {
+            header_sha256: None,
+            ..csv_limits(source)
         }
     }
 
@@ -671,6 +700,124 @@ mod tests {
             Ok(rows) => panic!("expected an error, got {} rows", rows.len()),
             Err(error) => error.to_string(),
         }
+    }
+
+    /// `printf 'A;B;C' | sha256sum`
+    const ABC_SHA256: &str = "7cd48513adc915506cbac82595a82f69a6e525bf3051c7503abb1ecd79a163f7";
+
+    fn abc_limits() -> CsvLimits {
+        CsvLimits {
+            header_sha256: Some(ABC_SHA256),
+            ..roomy_limits()
+        }
+    }
+
+    #[test]
+    fn csv_rows_accept_the_expected_header_whatever_the_terminator_or_bom() {
+        for csv in [
+            &b"A;B;C\n1;2;3\n"[..],
+            b"A;B;C\r\n1;2;3\r\n",
+            b"A;B;C\r1;2;3\r",
+            b"\xEF\xBB\xBFA;B;C\n1;2;3\n",
+            b"A;B;C",
+        ] {
+            let rows = csv_rows_with(csv, b';', "cannabis", &abc_limits())
+                .unwrap_or_else(|error| panic!("{csv:?}: {error}"));
+            assert_eq!(rows.len(), usize::from(csv.len() > 5), "{csv:?}");
+        }
+    }
+
+    #[test]
+    fn csv_rows_refuse_a_renamed_removed_reordered_or_extra_column() {
+        // The found hashes come from `printf '<header>' | sha256sum`.
+        for (header, found) in [
+            (
+                "A;B;D",
+                "4ee84d98376a6b36e43d8f16a61ed399b272ff02bdd63a8dd2b899eaee42bbfe",
+            ),
+            (
+                "A;B",
+                "159aed3b6861f78093fed68e5893c226a098d4615070443d9019b89ee95df5eb",
+            ),
+            (
+                "B;A;C",
+                "382a32431cef24472fa984ca775dd86088071441bb2d32beaa75693807c9db6c",
+            ),
+            (
+                "A;B;C;D",
+                "e6dca88f95b3dde2188cdc6363edc939acd6c3bc4b198d3db8fa9d27de3e4d2a",
+            ),
+        ] {
+            let csv = format!("{header}\n1;2;3\n");
+            let error = error_of(csv.as_bytes(), "cannabis", &abc_limits());
+            assert!(
+                error.contains("Fonte cannabis")
+                    && error.contains(&format!("esperado {ABC_SHA256}"))
+                    && error.contains(&format!("encontrado {found}"))
+                    && error.contains("a fonte foi recusada")
+                    && error.contains("atualize o hash"),
+                "{header}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_rows_check_the_header_before_the_shape_of_the_rows() {
+        // A refused header is the error even when the rows are over a limit.
+        let limits = CsvLimits {
+            max_cells: 1,
+            ..abc_limits()
+        };
+        let error = error_of(b"A;B;D\n1;2;3\n1;2;3\n", "cannabis", &limits);
+        assert!(error.contains("cabeçalho do CSV diferente"), "{error}");
+    }
+
+    #[test]
+    fn the_public_readers_refuse_a_header_that_is_not_the_recorded_one() {
+        let hash = expected_header_sha256("cannabis");
+        let error = normalize_cannabis(b"A;B;C\n1;2;3\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Fonte cannabis") && error.contains(&format!("esperado {hash}")),
+            "{error}"
+        );
+        // Each medicine file is checked against its own hash and named in its
+        // own error: here only `target` has a hash (of `A;B;C`), the others
+        // are read as they come.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let toy = b"A;B;D\n1;2;3\n";
+        let ok = b"A;B;C\n1;2;3\n";
+        for target in [
+            "medicines_open",
+            "medicines_consultation",
+            "medicines_prices",
+        ] {
+            let limits_of = |source: &str| CsvLimits {
+                header_sha256: (source == target).then_some(ABC_SHA256),
+                ..csv_limits(source)
+            };
+            let given = |source: &str| if source == target { &toy[..] } else { &ok[..] };
+            let error = normalize_medicines_with(
+                given("medicines_open"),
+                given("medicines_consultation"),
+                given("medicines_prices"),
+                root,
+                &[],
+                &limits_of,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!("Fonte {target}: cabeçalho do CSV diferente")),
+                "{target}: {error}"
+            );
+        }
+        // And through the public function the first one to be read is refused.
+        let error = normalize_medicines(toy, ok, ok, root, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Fonte medicines_open: cabeçalho"), "{error}");
     }
 
     #[test]
@@ -746,7 +893,7 @@ mod tests {
         let error = error_of(
             csv.as_bytes(),
             "medicines_consultation",
-            &csv_limits("medicines_consultation"),
+            &unchecked_limits("medicines_consultation"),
         );
         assert!(started.elapsed().as_secs_f64() < 1.0);
         assert!(
@@ -755,7 +902,7 @@ mod tests {
         );
         // A header of few columns but 20 KiB of text.
         let long = format!("A;{}\n1;2\n", "B".repeat(20 * 1024));
-        let error = error_of(long.as_bytes(), "cannabis", &csv_limits("cannabis"));
+        let error = error_of(long.as_bytes(), "cannabis", &unchecked_limits("cannabis"));
         assert!(error.contains("bytes do cabeçalho"), "{error}");
     }
 
@@ -763,7 +910,7 @@ mod tests {
     fn csv_rows_rejects_a_wide_record_after_a_valid_header() {
         let wide = vec!["x"; 600].join(";");
         let csv = format!("A;B;C\n1;2;3\n{wide}\n");
-        let error = error_of(csv.as_bytes(), "cannabis", &csv_limits("cannabis"));
+        let error = error_of(csv.as_bytes(), "cannabis", &unchecked_limits("cannabis"));
         assert!(
             error.contains("campos em um registro") && error.contains("513 > 512"),
             "{error}"
@@ -994,17 +1141,24 @@ mod tests {
             .map(|n| format!("C{n}"))
             .collect::<Vec<_>>()
             .join(";");
-        let error = normalize_cannabis(wide.as_bytes()).unwrap_err().to_string();
+        let unchecked = |source: &str| CsvLimits {
+            header_sha256: None,
+            ..csv_limits(source)
+        };
+        let error = normalize_cannabis_with(wide.as_bytes(), &unchecked("cannabis"))
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("Fonte cannabis") && error.contains("513 > 512"),
             "{error}"
         );
-        let error = normalize_medicines(
+        let error = normalize_medicines_with(
             b"A;B\n1;2\n",
             wide.as_bytes(),
             b"A;B\n1;2\n",
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
             &[],
+            &unchecked,
         )
         .unwrap_err()
         .to_string();
@@ -1129,7 +1283,12 @@ mod tests {
             json!({"code":"A2","prescription_notice":"Notificacao de Receita A", "entries":[{"name":"tramadol"}], "addenda":[{"text":"os sais das substancias enumeradas acima"}]}),
             json!({"code":"B1","prescription_notice":"Notificacao de Receita B", "entries":[{"name":"diazepam"}], "addenda":[]}),
         ];
-        let rows = normalize_medicines(open, consult, prices, root, &lists).unwrap();
+        let unchecked = |source: &str| CsvLimits {
+            header_sha256: None,
+            ..csv_limits(source)
+        };
+        let rows =
+            normalize_medicines_with(open, consult, prices, root, &lists, &unchecked).unwrap();
         assert_eq!(rows[0]["portaria_344_lists"], json!(["A2"]));
         assert_eq!(rows[0]["active_ingredients"], "paracetamol");
         assert_eq!(rows[1]["portaria_344_lists"], json!(["A2"]));

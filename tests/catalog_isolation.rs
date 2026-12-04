@@ -21,6 +21,37 @@ impl Drop for Fixture {
     }
 }
 
+/// The header line of each CSV source, as the Anvisa publishes it: the program
+/// refuses a header whose SHA-256 is not the one recorded in
+/// `src/source_limits.rs`, so the end-to-end fixtures need the real one. Taken
+/// from the files of 2026-11-11 (the same in 2026-09-30).
+const MEDICINES_OPEN_HEADER: &str = include_str!("fixtures/csv_headers/medicines_open.txt");
+const MEDICINES_CONSULTATION_HEADER: &str =
+    include_str!("fixtures/csv_headers/medicines_consultation.txt");
+const MEDICINES_PRICES_HEADER: &str = include_str!("fixtures/csv_headers/medicines_prices.txt");
+const CANNABIS_HEADER: &str = include_str!("fixtures/csv_headers/cannabis.txt");
+
+/// A CSV source (Windows-1252, like the public ones) with `header` and one
+/// record per entry of `rows`, each cell placed by its column name; the columns
+/// a row does not name are empty.
+fn csv_source(header: &str, rows: &[&[(&str, &str)]]) -> Vec<u8> {
+    let columns = header.split(';').collect::<Vec<_>>();
+    let mut csv = format!("{header}\n");
+    for row in rows {
+        let cells = columns
+            .iter()
+            .map(|column| {
+                row.iter()
+                    .find(|(name, _)| name == column)
+                    .map_or("", |(_, value)| value)
+            })
+            .collect::<Vec<_>>();
+        csv.push_str(&cells.join(";"));
+        csv.push('\n');
+    }
+    encoding_rs::WINDOWS_1252.encode(&csv).0.into_owned()
+}
+
 /// Builds the offline sources. `corrupt` names the source whose SHA-1 in
 /// `download-control.json` is invalid, which makes `--reuse-sources` fail it.
 fn fixture(corrupt: Option<&str>) -> Fixture {
@@ -69,20 +100,39 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
     let sources: Vec<(&str, Vec<u8>)> = vec![
         (
             "medicines_open",
-            text(
-                "NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO;PRINCIPIO_ATIVO\n1;Example;Ativo;Morfina\n",
+            csv_source(
+                MEDICINES_OPEN_HEADER,
+                &[&[
+                    ("NUMERO_PROCESSO", "1"),
+                    ("NOME_PRODUTO", "Example"),
+                    ("SITUACAO_REGISTRO", "Ativo"),
+                    ("PRINCIPIO_ATIVO", "Morfina"),
+                ]],
             ),
         ),
         (
             "medicines_consultation",
-            text("NU_PROCESSO;NO_PRODUTO;VALIDADE_SITUACAO\n1;Example;Ativo\n"),
+            csv_source(
+                MEDICINES_CONSULTATION_HEADER,
+                &[&[
+                    ("NU_PROCESSO", "1"),
+                    ("NO_PRODUTO", "Example"),
+                    ("VALIDADE_SITUACAO", "Ativo"),
+                ]],
+            ),
         ),
-        ("medicines_prices", text("NU_REGISTRO;DS_APRESENTACAO\n")),
+        ("medicines_prices", csv_source(MEDICINES_PRICES_HEADER, &[])),
         ("cosmetics", text("INVALID_HEADER\nfixture\n")),
         (
             "cannabis",
-            text(
-                "NU_PROCESSO;NO_PRODUTO;NU_REGISTRO_PRODUTO;SITUACAO_VALIDADE\n2;Example cannabis;123;Válido\n",
+            csv_source(
+                CANNABIS_HEADER,
+                &[&[
+                    ("NU_PROCESSO", "2"),
+                    ("NO_PRODUTO", "Example cannabis"),
+                    ("NU_REGISTRO_PRODUTO", "123"),
+                    ("SITUACAO_VALIDADE", "Válido"),
+                ]],
             ),
         ),
         (
@@ -153,7 +203,7 @@ fn assert_isolation(corrupt: Option<&str>) {
     let manifest = manifest_of(&fixture, &logs);
     assert!(manifest["catalog_errors"]["cosmetics"].is_string());
     assert!(manifest["catalog_errors"]["sigtap"].is_string());
-    assert_eq!(manifest["counts"]["cannabis"], 1);
+    assert_eq!(manifest["counts"]["cannabis"], 1, "{logs}");
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("cosmetics").is_none());
     if corrupt == Some("medicines_open") {
