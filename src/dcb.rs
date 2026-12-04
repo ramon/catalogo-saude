@@ -3,7 +3,10 @@ use crate::downloads::{
 };
 use crate::log_text::{log_list, log_text};
 use crate::portaria::{PortariaClassifier, normalize_text};
-use calamine::{Data, Range, Reader, open_workbook_auto_from_rs};
+use crate::source_limits::{
+    LimitExceeded, SheetBudget, WORKBOOK_LIMITS, WorkbookLimits, open_xlsx, read_sheet,
+};
+use calamine::{Data, Range, Reader};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +14,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     error::Error,
     fs,
-    io::Cursor,
     path::Path,
 };
 
@@ -186,15 +188,26 @@ fn find_header(range: &Range<Data>) -> Option<(usize, Columns)> {
     })
 }
 
-fn locate_list(bytes: &[u8]) -> Result<Candidate, Box<dyn Error>> {
-    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))?;
+/// Finds the sheet that holds the list, reading the sheets one at a time
+/// within the limits of `limits` (ADR 0005). It stops at the first sheet with
+/// the consolidated title, and otherwise keeps only the first candidate, so no
+/// more than two sheets are in memory. A limit exceeded in any sheet read fails
+/// the DCB: it is never an "ignored sheet".
+fn locate_list(bytes: &[u8], limits: &WorkbookLimits) -> Result<Candidate, Box<dyn Error>> {
+    let mut workbook = open_xlsx(bytes, "dcb", limits)?;
     let sheet_names = workbook.sheet_names();
-    let mut candidates = Vec::new();
+    let mut budget = SheetBudget::new("dcb", &limits.sheets);
+    let mut first: Option<Candidate> = None;
     for sheet in &sheet_names {
-        let range = match workbook.worksheet_range(sheet) {
+        let range = match read_sheet(&mut workbook, sheet, &mut budget) {
             Ok(range) => range,
+            Err(error) if error.is::<LimitExceeded>() => return Err(error),
             Err(error) => {
-                eprintln!("DCB: aba {} ignorada: {error}", log_text(sheet));
+                eprintln!(
+                    "DCB: aba {} ignorada: {}",
+                    log_text(sheet),
+                    log_text(&error.to_string())
+                );
                 continue;
             }
         };
@@ -212,26 +225,25 @@ fn locate_list(bytes: &[u8]) -> Result<Candidate, Box<dyn Error>> {
             let text = normalize_text(&cell_text(cell));
             text.contains("LISTA DCB") && text.contains("CONSOLIDADA")
         });
-        candidates.push(Candidate {
+        let candidate = Candidate {
             sheet: sheet.clone(),
             range,
             header_row,
             columns,
             has_consolidated_title,
-        });
+        };
+        if candidate.has_consolidated_title {
+            return Ok(candidate);
+        }
+        first.get_or_insert(candidate);
     }
-    if candidates.is_empty() {
-        return Err(format!(
+    first.ok_or_else(|| {
+        format!(
             "Planilha DCB sem aba com as colunas Nº DCB, denominação, CAS e classificação (abas: {})",
             log_list(&sheet_names, |name| log_text(name))
         )
-        .into());
-    }
-    let chosen = candidates
-        .iter()
-        .position(|candidate| candidate.has_consolidated_title)
-        .unwrap_or(0);
-    Ok(candidates.swap_remove(chosen))
+        .into()
+    })
 }
 
 /// Normalizes the spreadsheet bytes. Pure: no network or disk access.
@@ -240,7 +252,17 @@ pub fn normalize_dcb(
     legend: &ClassificationLegend,
     classifier: &PortariaClassifier,
 ) -> Result<(Vec<Value>, Vec<Value>), Box<dyn Error>> {
-    let list = locate_list(bytes)?;
+    normalize_dcb_with(bytes, legend, classifier, &WORKBOOK_LIMITS)
+}
+
+/// `normalize_dcb` with explicit limits, for the tests.
+fn normalize_dcb_with(
+    bytes: &[u8],
+    legend: &ClassificationLegend,
+    classifier: &PortariaClassifier,
+    limits: &WorkbookLimits,
+) -> Result<(Vec<Value>, Vec<Value>), Box<dyn Error>> {
+    let list = locate_list(bytes, limits)?;
     eprintln!(
         "DCB: lista na aba {}, cabeçalho na linha {}",
         log_text(&list.sheet),
@@ -402,7 +424,7 @@ mod minimal_xlsx;
 
 #[cfg(test)]
 mod tests {
-    use super::minimal_xlsx::{Cell, workbook};
+    use super::minimal_xlsx::{Cell, workbook, workbook_cells};
     use super::*;
     use serde_json::json;
     use std::path::Path;
@@ -446,7 +468,7 @@ mod tests {
     #[test]
     fn workbook_fixture_is_readable_by_calamine() {
         let bytes = workbook(&[("Planilha1", &[&TITLE]), ("Planilha2", &[])]);
-        let workbook = open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
+        let workbook = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(workbook.sheet_names(), ["Planilha1", "Planilha2"]);
     }
 
@@ -776,5 +798,136 @@ mod tests {
         let (rows, summary) = normalize(&bytes).unwrap();
         assert_eq!(rows[1]["classification"], "");
         assert!(summary.iter().all(|entry| entry["code"] != ""));
+    }
+
+    /// Positions the rows of `rows` from A1, for `workbook_cells`.
+    fn positioned<'a>(rows: &[&[Cell<'a>]]) -> Vec<(u32, u32, Cell<'a>)> {
+        rows.iter()
+            .enumerate()
+            .flat_map(|(row, cells)| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(move |(column, cell)| (row as u32, column as u32, *cell))
+            })
+            .collect()
+    }
+
+    /// Two cells far apart: the dense box would be huge.
+    fn sparse_corner() -> Vec<(u32, u32, Cell<'static>)> {
+        vec![
+            (0, 0, Cell::Text("a")),
+            (1_048_575, 16_383, Cell::Text("b")),
+        ]
+    }
+
+    #[test]
+    fn inflated_spreadsheet_fails_fast_with_clear_message() {
+        let tight = WorkbookLimits {
+            sheets: crate::source_limits::SheetLimits {
+                max_cells: 10,
+                ..crate::source_limits::SHEETS
+            },
+            ..WORKBOOK_LIMITS
+        };
+        let many = (0..11)
+            .map(|column| (0, column, Cell::Number(1.0)))
+            .collect::<Vec<_>>();
+        let row_250_001 = vec![(0, 0, Cell::Text("a")), (250_000, 0, Cell::Text("b"))];
+        let cases = [
+            (
+                "sparse corner",
+                sparse_corner(),
+                WORKBOOK_LIMITS,
+                "16384 > 256",
+            ),
+            (
+                "row 250001",
+                row_250_001,
+                WORKBOOK_LIMITS,
+                "250001 > 250000",
+            ),
+            ("too many cells", many, tight, "11 > 10"),
+        ];
+        for (label, cells, limits, expected) in cases {
+            let bytes = workbook_cells(&[("Planilha1", &cells)]);
+            let started = std::time::Instant::now();
+            let error = normalize_dcb_with(&bytes, &legend(), &classifier(), &limits)
+                .unwrap_err()
+                .to_string();
+            assert!(started.elapsed().as_secs_f64() < 2.0, "{label}");
+            assert!(
+                error.contains("Fonte dcb")
+                    && error.contains("excede o teto")
+                    && error.contains(expected),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn locate_list_stops_at_first_consolidated_sheet() {
+        let list = positioned(&[&TITLE, &HEADER, &row(1.0, "consolidada", "IFA", "")]);
+        let bytes = workbook_cells(&[
+            ("Notas", &[(0, 0, Cell::Text("sem lista"))]),
+            ("Lista", &list),
+            // Reading this sheet would exceed a limit and fail the DCB.
+            ("Inflada", &sparse_corner()),
+        ]);
+        let (rows, _) = normalize(&bytes).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "consolidada");
+    }
+
+    #[test]
+    fn limit_error_in_any_sheet_fails_dcb_with_limit_message() {
+        let list = positioned(&[&HEADER, &row(1.0, "dipirona", "IFA", "")]);
+        let bytes = workbook_cells(&[("Inflada", &sparse_corner()), ("Lista", &list)]);
+        let error = normalize(&bytes).unwrap_err().to_string();
+        assert!(error.contains("colunas da planilha"), "{error}");
+        assert!(!error.contains("sem aba"), "{error}");
+    }
+
+    #[test]
+    fn locate_list_keeps_first_candidate_without_title() {
+        let first = positioned(&[&HEADER, &row(1.0, "primeira", "IFA", "")]);
+        let second = positioned(&[&HEADER, &row(2.0, "segunda", "IFA", "")]);
+        let bytes = workbook_cells(&[("A", &first), ("B", &second)]);
+        let list = locate_list(&bytes, &WORKBOOK_LIMITS).unwrap();
+        assert_eq!(list.sheet, "A");
+        assert!(!list.has_consolidated_title);
+    }
+
+    #[test]
+    fn non_xlsx_dcb_fails_with_clear_message() {
+        for bytes in [
+            &b"<html><body>Cloudflare</body></html>"[..],
+            &b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 legacy xls"[..],
+        ] {
+            let error = normalize(bytes).unwrap_err().to_string();
+            assert!(
+                error.contains("esperado XLSX") && error.contains("dcb"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn many_sheets_without_a_list_are_named_with_a_cap() {
+        let sheets = (1..=12)
+            .map(|index| (format!("Aba{index}"), vec![(0, 0, Cell::Text("nada"))]))
+            .collect::<Vec<_>>();
+        let borrowed = sheets
+            .iter()
+            .map(|(name, cells)| (name.as_str(), cells.as_slice()))
+            .collect::<Vec<_>>();
+        let error = normalize(&workbook_cells(&borrowed))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("12 valores, primeiros 10: Aba1, Aba2"),
+            "{error}"
+        );
+        assert!(!error.contains("Aba11"), "{error}");
     }
 }
