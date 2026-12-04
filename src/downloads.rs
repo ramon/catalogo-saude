@@ -1,8 +1,8 @@
 use crate::log_text::log_text;
 use crate::output::write_atomic;
 use crate::source_limits::{
-    DISCOVERY_LIMIT, HTML_PAGE_LIMIT, HTML_PARSE_LIMIT, LimitExceeded, bounded_text,
-    download_limit, parse_html,
+    CMED_PAGE_LIMIT, DISCOVERY_LIMIT, HTML_PAGE_LIMIT, HTML_PARSE_LIMIT, LimitExceeded,
+    bounded_text, download_limit, parse_html,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,13 @@ pub const SIGTAP: &str = "https://api.github.com/repos/RenatoKR/SIGTAP/contents/
 pub const DCB_COLLECTION: &str =
     "https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933";
 pub const ANS: &str = "https://www.gov.br/ans/pt-br/arquivos/assuntos/prestadores/padrao-para-troca-de-informacao-de-saude-suplementar-tiss/padrao-tiss-tabelas-relacionadas/padraotiss_mapeamento_tuss_sigtap.zip";
+
+/// The page of the CMED where the lists of prices are published; the PMC list
+/// is found there (ADR 0006).
+pub const CMED_PRICES_PAGE: &str =
+    "https://www.gov.br/anvisa/pt-br/assuntos/medicamentos/cmed/precos";
+/// The only host the page of the CMED and the PMC list may have.
+pub const GOV_BR_HOST: &str = "www.gov.br";
 
 /// The only host the DCB collection, its items and its spreadsheet may have.
 pub const DCB_HOST: &str = "bibliotecadigital.anvisa.gov.br";
@@ -206,6 +213,66 @@ pub fn latest_dcb_url(
     check_source_url(&file_url, DCB_HOST, "planilha DCB")?;
     eprintln!("Planilha DCB vigente: {file_url}");
     Ok(file_url.into())
+}
+
+/// The link of the newest PMC list among the `href`s of the page of the CMED,
+/// resolved against `page`: the one whose path ends in
+/// `lista_pmc_<8 digits>_<digits>.xlsx`, followed or not by `/@@download/file`
+/// (capitals do not matter), with the latest date and then the latest stamp.
+/// The PMVG list and any other file do not match. `None` when there is none.
+/// The link has to be `https` on [`GOV_BR_HOST`], with no credentials and no
+/// port: another one is an error, even if an older list is on the right host.
+fn pmc_link(
+    page: &reqwest::Url,
+    hrefs: impl IntoIterator<Item = String>,
+) -> Result<Option<reqwest::Url>, Box<dyn std::error::Error>> {
+    let pattern = regex::Regex::new(r"(?i)/lista_pmc_(\d{8})_(\d+)\.xlsx(?:/@@download/file)?$")?;
+    let mut latest: Option<((u32, u128), reqwest::Url)> = None;
+    for href in hrefs {
+        let Ok(url) = page.join(&href) else { continue };
+        let Some(found) = pattern.captures(url.path()) else {
+            continue;
+        };
+        let (Ok(date), Ok(stamp)) = (found[1].parse::<u32>(), found[2].parse::<u128>()) else {
+            continue;
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|(best, _)| (date, stamp) > *best)
+        {
+            latest = Some(((date, stamp), url));
+        }
+    }
+    let Some((_, url)) = latest else {
+        return Ok(None);
+    };
+    check_source_url(&url, GOV_BR_HOST, "lista PMC da CMED")?;
+    Ok(Some(url))
+}
+
+/// The URL of the newest PMC list on the HTML of the page of the CMED.
+fn cmed_pmc_url_in(html: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let page = reqwest::Url::parse(CMED_PRICES_PAGE)?;
+    let document = parse_html(html, "medicines_pmc (página da CMED)", HTML_PARSE_LIMIT)?;
+    let selector = scraper::Selector::parse("a[href]")?;
+    let hrefs = document
+        .select(&selector)
+        .filter_map(|link| link.value().attr("href").map(str::to_owned))
+        .collect::<Vec<_>>();
+    let url = pmc_link(&page, hrefs)?
+        .ok_or("A página da CMED não apresentou a lista PMC (lista_pmc_*.xlsx)")?;
+    Ok(url.into())
+}
+
+/// Finds the link of the newest PMC list on the page of the CMED.
+pub fn latest_cmed_pmc_url(
+    client: &reqwest::blocking::Client,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response = client.get(CMED_PRICES_PAGE).send()?.error_for_status()?;
+    let html = bounded_text(response, CMED_PAGE_LIMIT, "medicines_pmc (página da CMED)")?;
+    let url = cmed_pmc_url_in(&html)?;
+    eprintln!("Lista PMC vigente: {}", log_text(&url));
+    Ok(url)
 }
 
 pub fn fetch(
@@ -406,7 +473,7 @@ fn fetch_file_limited(
     let extension = match name {
         "portaria_344" => "html",
         "sigtap" | "ans_tuss_sigtap" => "zip",
-        "dcb" => "xlsx",
+        "dcb" | "medicines_pmc" => "xlsx",
         _ => "csv",
     };
     let filename = format!(
@@ -1585,5 +1652,123 @@ mod tests {
         ] {
             assert!(check(url, SIGTAP_DOWNLOAD_HOST).is_err(), "{url}");
         }
+    }
+
+    fn cmed_page() -> reqwest::Url {
+        reqwest::Url::parse(CMED_PRICES_PAGE).unwrap()
+    }
+
+    fn pmc(hrefs: &[&str]) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        pmc_link(&cmed_page(), hrefs.iter().map(|href| href.to_string()))
+            .map(|url| url.map(String::from))
+    }
+
+    const REAL_PMC_HREF: &str = "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/arquivos/lista_pmc_20261109_111901662.xlsx/@@download/file";
+
+    #[test]
+    fn pmc_link_resolves_a_relative_href_on_the_gov_br_host() {
+        assert_eq!(
+            pmc(&[REAL_PMC_HREF]).unwrap().as_deref(),
+            Some(
+                "https://www.gov.br/anvisa/pt-br/assuntos/medicamentos/cmed/precos/arquivos/lista_pmc_20261109_111901662.xlsx/@@download/file"
+            )
+        );
+        // Without the download suffix, in capitals, and absolute on the right host.
+        assert!(pmc(&["/x/LISTA_PMC_20261109_1.XLSX"]).unwrap().is_some());
+        assert!(
+            pmc(&["https://www.gov.br/x/lista_pmc_20261109_1.xlsx"])
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn pmc_link_ignores_the_pmvg_list_and_other_files() {
+        let pmvg = REAL_PMC_HREF.replace("lista_pmc_", "lista_pmvg_");
+        assert_eq!(pmc(&[&pmvg]).unwrap(), None);
+        assert_eq!(
+            pmc(&[REAL_PMC_HREF, &pmvg])
+                .unwrap()
+                .unwrap()
+                .matches("lista_pmc_")
+                .count(),
+            1
+        );
+        for other in [
+            "/x/lista_pmc_20261109_1.xls",
+            "/x/lista_pmc_20261109_1.xlsx.pdf",
+            "/x/lista_pmc_2026_1.xlsx",
+            "/x/lista_pmc_20261109.xlsx",
+            "/x/outra_lista_pmc_20261109_1.xlsx/extra",
+            "/x/lista_pmc_20261109_1.xlsx?a=1",
+        ] {
+            // A query makes the path end the same, so it is accepted; the others are not lists.
+            let found = pmc(&[other]).unwrap();
+            assert_eq!(found.is_some(), other.ends_with("?a=1"), "{other}");
+        }
+        assert_eq!(pmc(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn pmc_link_takes_the_latest_date_and_then_the_latest_stamp() {
+        let found = pmc(&[
+            "/x/lista_pmc_20261009_999999999.xlsx/@@download/file",
+            "/x/lista_pmc_20261109_111901662.xlsx/@@download/file",
+            "/x/lista_pmc_20260909_999999999.xlsx/@@download/file",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(found.contains("lista_pmc_20261109_111901662"), "{found}");
+        let found = pmc(&[
+            "/x/lista_pmc_20261109_9.xlsx",
+            "/x/lista_pmc_20261109_10.xlsx",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(
+            found.contains("_10.xlsx"),
+            "stamps compare as numbers: {found}"
+        );
+    }
+
+    #[test]
+    fn pmc_link_refuses_another_host_scheme_port_or_credentials() {
+        for href in [
+            "https://evil.example/x/lista_pmc_20261109_1.xlsx",
+            "http://www.gov.br/x/lista_pmc_20261109_1.xlsx",
+            "https://www.gov.br:8443/x/lista_pmc_20261109_1.xlsx",
+            "https://user:pass@www.gov.br/x/lista_pmc_20261109_1.xlsx",
+            "https://www.gov.br.evil.example/x/lista_pmc_20261109_1.xlsx",
+            "//evil.example/x/lista_pmc_20261109_1.xlsx",
+        ] {
+            let error = pmc(&[href]).unwrap_err().to_string();
+            assert!(error.contains("fora do permitido"), "{href}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_cmed_page_without_a_pmc_list_says_so() {
+        let error = cmed_pmc_url_in("<html><body><a href=\"/x/outra.pdf\">x</a></body></html>")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("A página da CMED não apresentou a lista PMC (lista_pmc_*.xlsx)"),
+            "{error}"
+        );
+        let url = cmed_pmc_url_in(&format!("<a href=\"{REAL_PMC_HREF}\">PMC - xls</a>")).unwrap();
+        assert!(
+            url.ends_with("lista_pmc_20261109_111901662.xlsx/@@download/file"),
+            "{url}"
+        );
+    }
+
+    /// The real page of the CMED, saved: `CATALOGO_CMED_PAGE=<html>`.
+    #[test]
+    #[ignore = "needs the saved page: CATALOGO_CMED_PAGE=<path to precos.html>"]
+    fn the_real_cmed_page_has_the_pmc_list_link() {
+        let path = std::env::var("CATALOGO_CMED_PAGE").expect("CATALOGO_CMED_PAGE");
+        let html = std::fs::read(path).unwrap();
+        let url = cmed_pmc_url_in(&String::from_utf8_lossy(&html)).unwrap();
+        assert!(url.contains("lista_pmc_20261109_111901662.xlsx"), "{url}");
     }
 }
