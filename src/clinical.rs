@@ -180,7 +180,7 @@ fn hospital_restricted(value: &Value) -> Option<bool> {
 
 /// Compact copy of an active `medicines` row with a principal ingredient: only
 /// what the grouping needs, plus the reading of the restriction text. The
-/// published `medicines` rows do not change.
+/// published `medicines` rows are not touched.
 pub(crate) fn project(row: &Value) -> Option<Value> {
     if row["regulatory_status"] != "Ativo" {
         return None;
