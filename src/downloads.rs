@@ -213,43 +213,71 @@ pub fn latest_dcb_url(
     Ok(file_url.into())
 }
 
+/// The folder of the page of the CMED where the lists of prices are kept: a
+/// link to a list has to be in it.
+const CMED_PRICE_LISTS_FOLDER: &str = "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/";
+
+/// What [`pmc_link`] found.
+#[derive(Debug)]
+struct PmcLinks {
+    /// The newest list, if any link is acceptable.
+    latest: Option<reqwest::Url>,
+    /// How many links named like a list were left out (host, folder or date).
+    ignored: usize,
+}
+
 /// The link of the newest PMC list among the `href`s of the page of the CMED,
 /// resolved against `page`: the one whose path ends in
 /// `lista_pmc_<8 digits>_<digits>.xlsx`, followed or not by `/@@download/file`
 /// (capitals do not matter), with the latest date and then the latest stamp.
-/// The PMVG list and any other file do not match. `None` when there is none.
-/// The link has to be `https` on [`GOV_BR_HOST`], with no credentials and no
-/// port: another one is an error, even if an older list is on the right host.
+/// The PMVG list and any other file do not match. A link named like a list is
+/// left out, and counted, unless it is `https` on [`GOV_BR_HOST`] (no
+/// credentials, no port), in [`CMED_PRICE_LISTS_FOLDER`] once the dot segments
+/// are resolved, and its 8 digits are a calendar date that is not after `today`:
+/// a link that is not acceptable never hides an older one that is.
 fn pmc_link(
     page: &reqwest::Url,
     hrefs: impl IntoIterator<Item = String>,
-) -> Result<Option<reqwest::Url>, Box<dyn std::error::Error>> {
+    today: chrono::NaiveDate,
+) -> Result<PmcLinks, Box<dyn std::error::Error>> {
     let pattern = regex::Regex::new(r"(?i)/lista_pmc_(\d{8})_(\d+)\.xlsx(?:/@@download/file)?$")?;
-    let mut latest: Option<((u32, u128), reqwest::Url)> = None;
+    let mut links = PmcLinks {
+        latest: None,
+        ignored: 0,
+    };
+    let mut best: Option<(u32, u128)> = None;
     for href in hrefs {
         let Ok(url) = page.join(&href) else { continue };
         let Some(found) = pattern.captures(url.path()) else {
             continue;
         };
-        let (Ok(date), Ok(stamp)) = (found[1].parse::<u32>(), found[2].parse::<u128>()) else {
+        let date = found[1].parse::<u32>().ok().filter(|date| {
+            chrono::NaiveDate::from_ymd_opt((date / 10_000) as i32, date / 100 % 100, date % 100)
+                .is_some_and(|day| day <= today)
+        });
+        let (Some(date), Ok(stamp)) = (date, found[2].parse::<u128>()) else {
+            links.ignored += 1;
             continue;
         };
-        if latest
-            .as_ref()
-            .is_none_or(|(best, _)| (date, stamp) > *best)
+        if check_source_url(&url, GOV_BR_HOST, "lista PMC da CMED").is_err()
+            || !url.path().starts_with(CMED_PRICE_LISTS_FOLDER)
         {
-            latest = Some(((date, stamp), url));
+            links.ignored += 1;
+            continue;
+        }
+        if best.is_none_or(|best| (date, stamp) > best) {
+            best = Some((date, stamp));
+            links.latest = Some(url);
         }
     }
-    let Some((_, url)) = latest else {
-        return Ok(None);
-    };
-    check_source_url(&url, GOV_BR_HOST, "lista PMC da CMED")?;
-    Ok(Some(url))
+    Ok(links)
 }
 
 /// The URL of the newest PMC list on the HTML of the page of the CMED.
-fn cmed_pmc_url_in(html: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn cmed_pmc_url_in(
+    html: &str,
+    today: chrono::NaiveDate,
+) -> Result<String, Box<dyn std::error::Error>> {
     let page = reqwest::Url::parse(CMED_PRICE_LISTS_PAGE)?;
     let document = parse_html(html, "medicines_pmc (página da CMED)", HTML_PARSE_LIMIT)?;
     let selector = scraper::Selector::parse("a[href]")?;
@@ -257,7 +285,15 @@ fn cmed_pmc_url_in(html: &str) -> Result<String, Box<dyn std::error::Error>> {
         .select(&selector)
         .filter_map(|link| link.value().attr("href").map(str::to_owned))
         .collect::<Vec<_>>();
-    let url = pmc_link(&page, hrefs)?
+    let links = pmc_link(&page, hrefs, today)?;
+    if links.ignored > 0 {
+        eprintln!(
+            "Página da CMED: {} links de lista PMC ignorados (outro endereço, outra pasta ou data inválida ou futura)",
+            links.ignored
+        );
+    }
+    let url = links
+        .latest
         .ok_or("A página da CMED não apresentou a lista PMC (lista_pmc_*.xlsx)")?;
     Ok(url.into())
 }
@@ -271,7 +307,7 @@ pub fn latest_cmed_pmc_url(
         .send()?
         .error_for_status()?;
     let html = bounded_text(response, CMED_PAGE_LIMIT, "medicines_pmc (página da CMED)")?;
-    let url = cmed_pmc_url_in(&html)?;
+    let url = cmed_pmc_url_in(&html, Utc::now().date_naive())?;
     eprintln!("Lista PMC vigente: {}", log_text(&url));
     Ok(url)
 }
@@ -1659,10 +1695,22 @@ mod tests {
         reqwest::Url::parse(CMED_PRICE_LISTS_PAGE).unwrap()
     }
 
-    fn pmc(hrefs: &[&str]) -> Result<Option<String>, Box<dyn std::error::Error>> {
-        pmc_link(&cmed_page(), hrefs.iter().map(|href| href.to_string()))
-            .map(|url| url.map(String::from))
+    /// The day the tests say it is.
+    fn today() -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()
     }
+
+    fn pmc(hrefs: &[&str]) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        pmc_link(
+            &cmed_page(),
+            hrefs.iter().map(|href| href.to_string()),
+            today(),
+        )
+        .map(|links| links.latest.map(String::from))
+    }
+
+    /// Where the lists of prices are published, as the page links them.
+    const PREFIX: &str = "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/arquivos";
 
     const REAL_PMC_HREF: &str = "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/arquivos/lista_pmc_20261109_111901662.xlsx/@@download/file";
 
@@ -1675,11 +1723,17 @@ mod tests {
             )
         );
         // Without the download suffix, in capitals, and absolute on the right host.
-        assert!(pmc(&["/x/LISTA_PMC_20261109_1.XLSX"]).unwrap().is_some());
         assert!(
-            pmc(&["https://www.gov.br/x/lista_pmc_20261109_1.xlsx"])
+            pmc(&[&format!("{PREFIX}/LISTA_PMC_20261109_1.XLSX")])
                 .unwrap()
                 .is_some()
+        );
+        assert!(
+            pmc(&[&format!(
+                "https://www.gov.br{PREFIX}/lista_pmc_20261109_1.xlsx"
+            )])
+            .unwrap()
+            .is_some()
         );
     }
 
@@ -1696,15 +1750,15 @@ mod tests {
             1
         );
         for other in [
-            "/x/lista_pmc_20261109_1.xls",
-            "/x/lista_pmc_20261109_1.xlsx.pdf",
-            "/x/lista_pmc_2026_1.xlsx",
-            "/x/lista_pmc_20261109.xlsx",
-            "/x/outra_lista_pmc_20261109_1.xlsx/extra",
-            "/x/lista_pmc_20261109_1.xlsx?a=1",
+            "lista_pmc_20261109_1.xls",
+            "lista_pmc_20261109_1.xlsx.pdf",
+            "lista_pmc_2026_1.xlsx",
+            "lista_pmc_20261109.xlsx",
+            "outra_lista_pmc_20261109_1.xlsx/extra",
+            "lista_pmc_20261109_1.xlsx?a=1",
         ] {
             // A query makes the path end the same, so it is accepted; the others are not lists.
-            let found = pmc(&[other]).unwrap();
+            let found = pmc(&[&format!("{PREFIX}/{other}")]).unwrap();
             assert_eq!(found.is_some(), other.ends_with("?a=1"), "{other}");
         }
         assert_eq!(pmc(&[]).unwrap(), None);
@@ -1713,16 +1767,16 @@ mod tests {
     #[test]
     fn pmc_link_takes_the_latest_date_and_then_the_latest_stamp() {
         let found = pmc(&[
-            "/x/lista_pmc_20261009_999999999.xlsx/@@download/file",
-            "/x/lista_pmc_20261109_111901662.xlsx/@@download/file",
-            "/x/lista_pmc_20260909_999999999.xlsx/@@download/file",
+            &format!("{PREFIX}/lista_pmc_20261009_999999999.xlsx/@@download/file"),
+            &format!("{PREFIX}/lista_pmc_20261109_111901662.xlsx/@@download/file"),
+            &format!("{PREFIX}/lista_pmc_20260909_999999999.xlsx/@@download/file"),
         ])
         .unwrap()
         .unwrap();
         assert!(found.contains("lista_pmc_20261109_111901662"), "{found}");
         let found = pmc(&[
-            "/x/lista_pmc_20261109_9.xlsx",
-            "/x/lista_pmc_20261109_10.xlsx",
+            &format!("{PREFIX}/lista_pmc_20261109_9.xlsx"),
+            &format!("{PREFIX}/lista_pmc_20261109_10.xlsx"),
         ])
         .unwrap()
         .unwrap();
@@ -1733,7 +1787,8 @@ mod tests {
     }
 
     #[test]
-    fn pmc_link_refuses_another_host_scheme_port_or_credentials() {
+    fn pmc_link_ignores_another_host_scheme_port_or_credentials_instead_of_failing() {
+        let good = format!("{PREFIX}/lista_pmc_20261009_1.xlsx");
         for href in [
             "https://evil.example/x/lista_pmc_20261109_1.xlsx",
             "http://www.gov.br/x/lista_pmc_20261109_1.xlsx",
@@ -1742,21 +1797,96 @@ mod tests {
             "https://www.gov.br.evil.example/x/lista_pmc_20261109_1.xlsx",
             "//evil.example/x/lista_pmc_20261109_1.xlsx",
         ] {
-            let error = pmc(&[href]).unwrap_err().to_string();
-            assert!(error.contains("fora do permitido"), "{href}: {error}");
+            // The same links in the right place of another host.
+            let on_prefix = href.replace("/x/", &format!("{PREFIX}/"));
+            for href in [href, on_prefix.as_str()] {
+                assert_eq!(pmc(&[href]).unwrap(), None, "{href}");
+                // An older list of the right host is still the one found.
+                let found = pmc(&[href, &good]).unwrap().unwrap();
+                assert!(found.contains("lista_pmc_20261009_1"), "{href}: {found}");
+            }
         }
     }
 
     #[test]
+    fn pmc_link_takes_only_the_folder_of_the_price_lists() {
+        for href in [
+            "/x/lista_pmc_20261109_1.xlsx",
+            "/anvisa/lista_pmc_20261109_1.xlsx",
+            "/anvisa/pt-br/assuntos/medicamentos/cmed/lista_pmc_20261109_1.xlsx",
+            // The prefix has to end at a folder.
+            "/anvisa/pt-br/assuntos/medicamentos/cmed/precos-antigos/lista_pmc_20261109_1.xlsx",
+            "/anvisa/pt-br/assuntos/medicamentos/cmed/precosX/arquivos/lista_pmc_20261109_1.xlsx",
+            // Dot segments are resolved before the prefix is looked at.
+            "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/../../x/lista_pmc_20261109_1.xlsx",
+            "/anvisa/pt-br/assuntos/medicamentos/cmed/precos/%2e%2e/%2e%2e/x/lista_pmc_20261109_1.xlsx",
+            "../x/lista_pmc_20261109_1.xlsx",
+        ] {
+            assert_eq!(pmc(&[href]).unwrap(), None, "{href}");
+        }
+        // Another file of the same folder with a deeper path is still in it.
+        assert!(
+            pmc(&[&format!("{PREFIX}/2026/lista_pmc_20261109_1.xlsx")])
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn pmc_link_takes_only_a_calendar_date_that_is_not_in_the_future() {
+        let list = |date: &str| format!("{PREFIX}/lista_pmc_{date}_1.xlsx");
+        let good = list("20261009");
+        for date in [
+            "20261340", "20261131", "20260230", "20250229", "00000000", "20260000", "99999999",
+            // Tomorrow and the far future.
+            "20261205", "20270101",
+        ] {
+            assert_eq!(pmc(&[&list(date)]).unwrap(), None, "{date}");
+            // It does not win over an older, valid list.
+            let found = pmc(&[&list(date), &good]).unwrap().unwrap();
+            assert!(found.contains("lista_pmc_20261009_1"), "{date}: {found}");
+        }
+        // Today and a leap day are dates.
+        assert!(pmc(&[&list("20261204")]).unwrap().is_some());
+        assert!(pmc(&[&list("20240229")]).unwrap().is_some());
+    }
+
+    #[test]
+    fn pmc_link_reports_how_many_links_it_left_out() {
+        let links = pmc_link(
+            &cmed_page(),
+            [
+                REAL_PMC_HREF.to_string(),
+                "https://evil.example/x/lista_pmc_20261109_1.xlsx".to_string(),
+                format!("{PREFIX}/lista_pmc_20991109_1.xlsx"),
+                "/x/lista_pmc_20261109_1.xlsx".to_string(),
+                // Not a list at all: not counted.
+                format!("{PREFIX}/lista_pmvg_20261109_1.xlsx"),
+            ],
+            today(),
+        )
+        .unwrap();
+        assert!(links.latest.is_some());
+        assert_eq!(links.ignored, 3);
+    }
+
+    #[test]
     fn the_cmed_page_without_a_pmc_list_says_so() {
-        let error = cmed_pmc_url_in("<html><body><a href=\"/x/outra.pdf\">x</a></body></html>")
-            .unwrap_err()
-            .to_string();
+        let error = cmed_pmc_url_in(
+            "<html><body><a href=\"/x/outra.pdf\">x</a></body></html>",
+            today(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("A página da CMED não apresentou a lista PMC (lista_pmc_*.xlsx)"),
             "{error}"
         );
-        let url = cmed_pmc_url_in(&format!("<a href=\"{REAL_PMC_HREF}\">PMC - xls</a>")).unwrap();
+        let url = cmed_pmc_url_in(
+            &format!("<a href=\"{REAL_PMC_HREF}\">PMC - xls</a>"),
+            today(),
+        )
+        .unwrap();
         assert!(
             url.ends_with("lista_pmc_20261109_111901662.xlsx/@@download/file"),
             "{url}"
@@ -1769,7 +1899,7 @@ mod tests {
     fn the_real_cmed_page_has_the_pmc_list_link() {
         let path = std::env::var("CATALOGO_CMED_PAGE").expect("CATALOGO_CMED_PAGE");
         let html = std::fs::read(path).unwrap();
-        let url = cmed_pmc_url_in(&String::from_utf8_lossy(&html)).unwrap();
+        let url = cmed_pmc_url_in(&String::from_utf8_lossy(&html), today()).unwrap();
         assert!(url.contains("lista_pmc_20261109_111901662.xlsx"), "{url}");
     }
 }
