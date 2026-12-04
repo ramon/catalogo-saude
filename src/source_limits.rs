@@ -476,6 +476,11 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     max_shared_strings_bytes: 20 * MIB,
 };
 
+/// The highest price a cell of the PMC list may have (ADR 0006): R$ 50
+/// million, 11 times the highest of the list of 2026-11-09 (R$ 4.436.063,11).
+/// A larger value is read as no price and counted.
+pub const CMED_PMC_MAX_PRICE: f64 = 50_000_000.0;
+
 /// A workbook opened by [`open_xlsx`].
 pub type Workbook<'a> = Xlsx<Cursor<&'a [u8]>>;
 
