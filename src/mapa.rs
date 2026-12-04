@@ -694,13 +694,9 @@ fn data_value(value: &Data) -> Value {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/minimal_xlsx.rs"]
-mod minimal_xlsx;
-
-#[cfg(test)]
 mod tests {
-    use super::minimal_xlsx::{Cell, workbook, workbook_cells};
     use super::*;
+    use crate::minimal_xlsx::{Cell, workbook, workbook_cells};
 
     const CONTROL_HEADER: [Cell<'static>; 4] = [
         Cell::Text("Registro do Produto"),

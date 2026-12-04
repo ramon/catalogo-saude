@@ -58,6 +58,9 @@ fn sheet_xml(rows: &[&[Cell]]) -> String {
     xml
 }
 
+/// A sheet with positioned cells: its name and `(row, column, value)` cells.
+pub type CellSheet<'a> = (&'a str, &'a [(u32, u32, Cell<'a>)]);
+
 /// XML of a sheet whose cells have explicit `(row, column)` positions, both
 /// zero-based. Each cell goes in its own `row` element, in the order given, so
 /// a test can build sparse boxes and cells out of order. Empty cells are left
@@ -93,7 +96,7 @@ pub fn workbook(sheets: &[(&str, &[&[Cell]])]) -> Vec<u8> {
 
 /// Builds a workbook with one worksheet per `(name, cells)` pair, where each
 /// cell is `(row, column, value)` with zero-based positions.
-pub fn workbook_cells(sheets: &[(&str, &[(u32, u32, Cell)])]) -> Vec<u8> {
+pub fn workbook_cells(sheets: &[CellSheet]) -> Vec<u8> {
     let sheets = sheets
         .iter()
         .map(|(name, cells)| (*name, sheet_xml_cells(cells)))

@@ -13,6 +13,11 @@ mod sigtap;
 mod source_limits;
 mod substance_match;
 
+/// XLSX fixtures shared by the unit tests of the readers.
+#[cfg(test)]
+#[path = "../tests/support/minimal_xlsx.rs"]
+mod minimal_xlsx;
+
 use anvisa::{normalize_cannabis, normalize_medicines, normalize_portaria};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};

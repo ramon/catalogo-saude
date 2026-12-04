@@ -419,13 +419,9 @@ fn cell_text(cell: &Data) -> String {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/minimal_xlsx.rs"]
-mod minimal_xlsx;
-
-#[cfg(test)]
 mod tests {
-    use super::minimal_xlsx::{Cell, workbook, workbook_cells};
     use super::*;
+    use crate::minimal_xlsx::{Cell, workbook, workbook_cells};
     use serde_json::json;
     use std::path::Path;
 

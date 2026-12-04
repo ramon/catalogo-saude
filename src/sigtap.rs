@@ -4,7 +4,6 @@ use crate::source_limits::{
     ARCHIVE, LimitExceeded, SIGTAP_TABLES, SheetBudget, TableLimits, WORKBOOK_LIMITS, ZipLimits,
     open_xlsx, open_zip, read_sheet,
 };
-use calamine::Reader;
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
 use std::{
@@ -419,13 +418,9 @@ fn normalize_name(s: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/minimal_xlsx.rs"]
-mod minimal_xlsx;
-
-#[cfg(test)]
 mod tests {
-    use super::minimal_xlsx::{Cell, workbook};
     use super::*;
+    use crate::minimal_xlsx::{Cell, workbook};
     use std::io::Write;
 
     fn zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -475,7 +470,7 @@ mod tests {
     }
 
     fn error_of(result: Result<Normalized, Box<dyn std::error::Error>>) -> String {
-        result.err().expect("expected an error").to_string()
+        result.expect_err("expected an error").to_string()
     }
 
     #[test]

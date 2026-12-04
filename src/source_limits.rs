@@ -509,13 +509,9 @@ pub const SIGTAP_TABLES: TableLimits = TableLimits {
 };
 
 #[cfg(test)]
-#[path = "../tests/support/minimal_xlsx.rs"]
-mod minimal_xlsx;
-
-#[cfg(test)]
 mod tests {
-    use super::minimal_xlsx::{Cell as Fixture, workbook, workbook_cells};
     use super::*;
+    use crate::minimal_xlsx::{Cell as Fixture, workbook, workbook_cells};
     use calamine::open_workbook_auto_from_rs;
     use std::{io::Write, time::Instant};
 
@@ -762,7 +758,7 @@ mod tests {
             max_cell_chars: 5,
         };
         let run = |items: &[(u32, u32, Fixture)]| {
-            let bytes = workbook_cells(&[("P", &items.to_vec())]);
+            let bytes = workbook_cells(&[("P", items)]);
             let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
             read_sheet(&mut book, "P", &mut SheetBudget::new("dcb", &limits))
         };

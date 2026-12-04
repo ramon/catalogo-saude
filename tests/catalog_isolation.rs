@@ -4,6 +4,7 @@ mod minimal_xlsx;
 use minimal_xlsx::{Cell, workbook};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -319,6 +320,68 @@ fn portaria_failure_fails_dependents_without_retry() {
     // Medicines checks the dependency before downloading its own sources.
     assert!(manifest["sources"].get("medicines_open").is_none());
     assert_eq!(manifest["counts"]["cannabis"], 1);
+}
+
+/// Rewrites the entry of `name` in `download-control.json`.
+fn edit_control_entry(fixture: &Fixture, name: &str, edit: impl FnOnce(&mut Value)) {
+    let path = fixture.0.join("download-control.json");
+    let mut control = read_json(&path);
+    let entry = control["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    edit(entry);
+    fs::write(path, serde_json::to_vec(&control).unwrap()).unwrap();
+}
+
+#[test]
+fn reuse_records_the_origin_saved_in_the_control_and_validates_sha256() {
+    let fixture = fixture(None);
+    let bitstream =
+        "https://bibliotecadigital.anvisa.gov.br/jspui/bitstream/anvisa/22551/1/dcb.xlsx";
+    let bytes = fs::read(fixture.0.join("sources/dcb.raw")).unwrap();
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    edit_control_entry(&fixture, "dcb", |entry| {
+        entry["sha256"] = json!(sha256);
+        entry["url"] = json!(bitstream);
+        // The legacy hash is not consulted when the SHA-256 is recorded.
+        entry["sha1"] = json!("ignored");
+    });
+    let entries_before = read_json(&fixture.0.join("download-control.json"))["files"]
+        .as_array()
+        .unwrap()
+        .len();
+    let output = run(&fixture, &["--catalog", "dcb"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{logs}");
+    assert!(logs.contains("SHA-256 validado"), "{logs}");
+    let manifest = manifest_of(&fixture, &logs);
+    assert_eq!(manifest["sources"]["dcb"]["url"], bitstream);
+    assert_eq!(manifest["sources"]["dcb"]["sha256"], sha256);
+    // The control is not rewritten by a reuse.
+    let control = read_json(&fixture.0.join("download-control.json"));
+    assert_eq!(control["files"].as_array().unwrap().len(), entries_before);
+}
+
+#[test]
+fn control_filename_outside_sources_fails_only_that_catalog() {
+    for filename in ["/etc/passwd", "../outside.raw", "sources/../outside.raw"] {
+        let fixture = fixture(None);
+        fs::write(fixture.0.join("outside.raw"), b"x").unwrap();
+        edit_control_entry(&fixture, "dcb", |entry| entry["filename"] = json!(filename));
+        let output = run(&fixture, &["--catalog", "dcb"]);
+        let logs = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{filename}: {logs}");
+        let manifest = manifest_of(&fixture, &logs);
+        let error = manifest["catalog_errors"]["dcb"].as_str().unwrap();
+        assert!(error.contains("caminho inválido"), "{filename}: {error}");
+        assert!(manifest["sources"].get("dcb").is_none());
+    }
 }
 
 #[test]
