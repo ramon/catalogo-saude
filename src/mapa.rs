@@ -1,8 +1,8 @@
 use crate::downloads::{DownloadControl, Manifest, save_source_bytes};
 use crate::log_text::{log_excerpt, log_text};
 use crate::source_limits::{
-    DISCOVERY_LIMIT, SheetBudget, SheetLimits, WORKBOOK, WORKBOOK_LIMITS, WorkbookLimits,
-    bounded_bytes, bounded_text, download_limit, open_xlsx, open_zip, read_sheet,
+    DISCOVERY_LIMIT, SheetBudget, WORKBOOK, WORKBOOK_LIMITS, WorkbookLimits, bounded_bytes,
+    bounded_text, download_limit, open_xlsx, open_zip, read_sheet,
 };
 use calamine::{Data, Reader};
 use chrono::{Duration as ChronoDuration, NaiveDate};
@@ -734,6 +734,7 @@ fn data_value(value: &Data) -> Value {
 mod tests {
     use super::*;
     use crate::minimal_xlsx::{Cell, workbook, workbook_cells};
+    use crate::source_limits::SheetLimits;
 
     const CONTROL_HEADER: [Cell<'static>; 4] = [
         Cell::Text("Registro do Produto"),

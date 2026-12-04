@@ -340,14 +340,16 @@ pub const WORKBOOK: ZipLimits = ZipLimits {
 };
 
 /// Checks the entries of a ZIP archive by decompressing each one without
-/// keeping it. The size is the one measured, never the declared one: the zip
-/// crate does not hold the deflate stream to the size in the header.
+/// keeping it (see [`open_zip`]).
+#[cfg(test)]
 pub fn check_zip(bytes: &[u8], limits: &ZipLimits, source: &str) -> Result<(), BoxError> {
     open_zip(bytes, limits, source).map(drop)
 }
 
-/// Checks the entries of a ZIP archive as [`check_zip`] does and, if they are
-/// within the limits, opens it for reading.
+/// Checks the entries of a ZIP archive by decompressing each one without
+/// keeping it and, if they are within the limits, opens it for reading. The
+/// size is the one measured, never the declared one: the zip crate does not
+/// hold the deflate stream to the size in the header.
 pub fn open_zip<'a>(
     bytes: &'a [u8],
     limits: &ZipLimits,
@@ -562,7 +564,7 @@ pub fn read_sheet(
         if budget.cells > limits.max_cells {
             return Err(budget.exceeded("células não vazias", budget.cells, limits.max_cells));
         }
-        if let Some(text) = cell_text(&value) {
+        if let Some(text) = cell_text(value) {
             // A byte count over the limit may still be a short text in characters.
             if text.len() > limits.max_cell_chars {
                 let chars = text.chars().count();
