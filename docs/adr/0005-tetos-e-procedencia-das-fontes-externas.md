@@ -1,10 +1,11 @@
 # 0005 — Tetos e procedência das fontes externas
 
-- Status: Aceito (plano 2026-12-01-fontes-externas-seguranca aprovado em 2026-12-04, com as sete recomendações do plano); revisto em 2026-12-04 após o ciclo 0 (orçamento de bytes materializados; teto de bytes dos medicamentos em 2× o tamanho de 2026-12-04) e após o ciclo 1 (hash do cabeçalho dos CSVs; teto de aninhamento e orçamento de texto dos blocos da Portaria; o orçamento cobre a leitura, não a normalização)
+- Status: Aceito (plano 2026-12-01-fontes-externas-seguranca aprovado em 2026-12-04, com as sete recomendações do plano); revisto em 2026-12-04 após o ciclo 0 (orçamento de bytes materializados; teto de bytes dos medicamentos em 2× o tamanho de 2026-12-04) e após o ciclo 1 (hash do cabeçalho dos CSVs; teto de aninhamento e orçamento de texto dos blocos da Portaria; o orçamento cobre a leitura, não a normalização; decisões 10, 11 e 13 alteradas pelo 0006 quanto às fontes de medicamentos)
 - Data: 2026-12-04
 - Tarefa: 2026-12-01-fontes-externas-seguranca
 - Relacionados:
   - [0003](0003-catalogo-medicamentos-clinicos-agrupados.md): a decisão 7 (cópia da DCB até a etapa 4) segue valendo; os tetos valem nos dois caminhos que obtêm a DCB e os medicamentos.
+  - [0006](0006-medicamentos-da-consulta-e-da-lista-pmc-cmed.md): os medicamentos passam a ler só a consulta e a lista PMC da CMED; altera as decisões 10 (arquivos de medicamentos), 11 (cabeçalho por hash, que ganha a tabela das planilhas) e 13 (normalização dos medicamentos). O texto abaixo é o histórico da decisão original.
 
 ## Contexto
 
