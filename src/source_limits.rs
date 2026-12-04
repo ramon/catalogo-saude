@@ -506,10 +506,10 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     max_part_bytes: 4 * MIB,
 };
 
-/// The highest price a cell of the PMC list may have (ADR 0006): R$ 50
-/// million, 11 times the highest of the list of 2026-11-09 (R$ 4.436.063,11).
-/// A larger value is read as no price and counted.
-pub const CMED_PMC_MAX_PRICE: f64 = 50_000_000.0;
+/// The highest price a cell of the PMC list may have (ADR 0006), in cents: R$
+/// 50 million, 11 times the highest of the list of 2026-11-09 (R$
+/// 4.436.063,11). A larger value is read as no price and counted.
+pub const CMED_PMC_MAX_PRICE_CENTS: u64 = 5_000_000_000;
 
 /// The fewest presentations (rows with a `REGISTRO` of 13 digits) the PMC list
 /// may have: a list that is empty or cut short publishes every product without

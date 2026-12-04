@@ -1868,8 +1868,8 @@ mod tests {
         row.additional_eans = vec!["789".to_string()];
         row.hospital_restricted = Some(true);
         row.icms_exempt = None;
-        row.pmc[0].1 = Some(10.5);
-        row.pmc[8].1 = Some(12.25);
+        row.pmc[0].1 = Some(1050);
+        row.pmc[8].1 = Some(1225);
         let product = registered("123456789", "1");
         let result = medicines(&[&product], vec![row], &[]);
         let presentation = &item(&result, "registration:123456789")["presentations"][0];
@@ -1889,8 +1889,8 @@ mod tests {
         assert!(presentation.get("maximum_price").is_none());
         let pmc = presentation["pmc"].as_object().unwrap();
         assert_eq!(pmc.len(), 26);
-        assert_eq!(pmc["without_taxes"], 10.5);
-        assert_eq!(pmc["icms_18"], 12.25);
+        assert_eq!(pmc["without_taxes"], 1050);
+        assert_eq!(pmc["icms_18"], 1225);
         assert_eq!(pmc["icms_12"], Value::Null);
         for (key, _) in PMC_COLUMNS {
             assert!(pmc.contains_key(key), "{key}");

@@ -289,7 +289,7 @@ fn assert_isolation(corrupt: Option<&str>) {
         }
         let medicines = read_json(&fixture.0.join("medicines/ativo/batch-000001.json"));
         assert_eq!(medicines[0]["source_identifier"], "registration:123456789");
-        assert_eq!(medicines[0]["presentations"][0]["pmc"]["icms_18"], 12.34);
+        assert_eq!(medicines[0]["presentations"][0]["pmc"]["icms_18"], 1234);
         // The inactive product is only an index entry.
         assert_eq!(
             read_json(&fixture.0.join("medicines/inactive.json")),
@@ -309,7 +309,7 @@ fn assert_isolation(corrupt: Option<&str>) {
         // The presentation of the PMC list reaches the clinical group with its prices.
         let item = &group["presentations"][0]["items"][0];
         assert_eq!(item["registration"], "registration:123456789");
-        assert_eq!(item["pmc"]["icms_18"], 12.34);
+        assert_eq!(item["pmc"]["icms_18"], 1234);
         assert_eq!(item["hospital_restricted"], false);
         // The medicine of the fixture names morfina, which the fixture DCB lists.
         assert_eq!(group["substances"][0]["dcb_number"], "1");

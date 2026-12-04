@@ -1256,7 +1256,7 @@ mod tests {
                     "registration_number": format!("{id}-{concentration}"),
                     "description": format!("{concentration} {form}"),
                     "hospital_restricted": false,
-                    "pmc": {"without_taxes": 1.25, "icms_18": 1.5, "icms_12": null},
+                    "pmc": {"without_taxes": 125, "icms_18": 150, "icms_12": null},
                 })
             })
             .collect::<Vec<_>>();
@@ -1520,7 +1520,7 @@ mod tests {
         for item in items {
             assert_eq!(
                 item["pmc"],
-                serde_json::json!({"without_taxes": 1.25, "icms_18": 1.5, "icms_12": null})
+                serde_json::json!({"without_taxes": 125, "icms_18": 150, "icms_12": null})
             );
             assert!(item.get("maximum_price").is_none());
         }

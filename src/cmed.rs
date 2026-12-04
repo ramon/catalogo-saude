@@ -8,7 +8,7 @@
 
 use crate::log_text::{log_list, log_text};
 use crate::source_limits::{
-    CMED_PMC_MAX_PER_REGISTRATION, CMED_PMC_MAX_PRICE, CMED_PMC_MIN_ROWS, CMED_PMC_WORKBOOK,
+    CMED_PMC_MAX_PER_REGISTRATION, CMED_PMC_MAX_PRICE_CENTS, CMED_PMC_MIN_ROWS, CMED_PMC_WORKBOOK,
     LimitExceeded, SheetBudget, WorkbookLimits, canonical_sheet_header, check_sheet_header,
     expected_sheet_header_sha256, open_xlsx, read_sheet,
 };
@@ -74,7 +74,8 @@ pub struct PmcRow {
     /// `ICMS 0%`, read the same way.
     pub icms_exempt: Option<bool>,
     /// The values of [`PMC_COLUMNS`], in that order.
-    pub pmc: [(&'static str, Option<f64>); 26],
+    /// Prices in cents, as integers (R$ 1.927,21 is `192721`).
+    pub pmc: [(&'static str, Option<u64>); 26],
 }
 
 /// What was read from the list and what was left out.
@@ -240,7 +241,7 @@ fn read_pmc_with(
         let mut pmc = [("", None); 26];
         for (slot, (key, name, index)) in pmc.iter_mut().zip(&pmc_columns) {
             let value = match price(at(*index)) {
-                Price::Number(value) => Some(value),
+                Price::Cents(value) => Some(value),
                 Price::Empty => None,
                 Price::Invalid(text) => {
                     list.unparsed_prices += 1;
@@ -306,16 +307,11 @@ fn yes_or_no(text: &str) -> Option<bool> {
 }
 
 enum Price {
-    Number(f64),
+    /// An integer number of cents.
+    Cents(u64),
     Empty,
     /// Not empty and not a usable price: the text it was read as.
     Invalid(String),
-}
-
-/// A price as a number, if it is finite, not negative and not over
-/// [`CMED_PMC_MAX_PRICE`].
-fn usable(value: f64) -> bool {
-    value.is_finite() && (0.0..=CMED_PMC_MAX_PRICE).contains(&value)
 }
 
 /// Whether `text` is a price in the Brazilian format: an integer part of
@@ -342,17 +338,52 @@ fn brazilian_price(text: &str) -> bool {
     digits(first) && first.len() <= 3 && groups.all(|group| digits(group) && group.len() == 3)
 }
 
-/// A price cell: a numeric cell is the number; a text is in the Brazilian
-/// format (`1.234,56`, `9211,18`), with the asterisk of the presentations
-/// exempt from ICMS at the end taken out. A value that is not finite, is
-/// negative or is over the ceiling, and every cell that is neither empty nor a
-/// number or a text (a boolean, an error, a date), is [`Price::Invalid`], so it
-/// is counted and not published.
+/// The cents of a text already checked by [`brazilian_price`], computed on the
+/// digits with no floating point: the integer part (the thousands dots taken
+/// out) times 100, plus the decimals. No decimals is whole reais (`12` is
+/// 1200); one decimal is tenths of a real (`1,5` is 150); two are the cents
+/// (`1,05` is 105). More than two decimals are not cents: `None`, and so is an
+/// overflow of `u64`.
+fn cents_of_text(text: &str) -> Option<u64> {
+    let (integer, decimals) = text.split_once(',').unwrap_or((text, ""));
+    let cents = match decimals.len() {
+        0 => 0,
+        1 => decimals.parse::<u64>().ok()? * 10,
+        2 => decimals.parse::<u64>().ok()?,
+        _ => return None,
+    };
+    let mut reais: u64 = 0;
+    for byte in integer.bytes().filter(|byte| *byte != b'.') {
+        reais = reais.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    reais.checked_mul(100)?.checked_add(cents)
+}
+
+/// The cents of a numeric cell, if it is a whole number of cents: not
+/// negative, finite and with at most two decimals (the cell is a float; the
+/// product is rounded and must agree with it to within 1e-6).
+fn cents_of_float(value: f64) -> Option<u64> {
+    let cents = value * 100.0;
+    if !cents.is_finite() || cents < 0.0 || cents > CMED_PMC_MAX_PRICE_CENTS as f64 + 1.0 {
+        return None;
+    }
+    let rounded = cents.round();
+    ((cents - rounded).abs() < 1e-6).then_some(rounded as u64)
+}
+
+/// A price cell, in cents: a numeric cell is its number; a text is in the
+/// Brazilian format (`1.234,56`, `9211,18`), with the asterisk of the
+/// presentations exempt from ICMS at the end taken out. A value that is not a
+/// whole number of cents, is negative or is over [`CMED_PMC_MAX_PRICE_CENTS`],
+/// and every cell that is neither empty nor a number or a text (a boolean, an
+/// error, a date), is [`Price::Invalid`], so it is counted and not published.
 fn price(cell: &Data) -> Price {
-    let number = match cell {
+    let cents = match cell {
         Data::Empty => return Price::Empty,
-        Data::Float(value) => *value,
-        Data::Int(value) => *value as f64,
+        Data::Float(value) => cents_of_float(*value),
+        Data::Int(value) => u64::try_from(*value)
+            .ok()
+            .and_then(|reais| reais.checked_mul(100)),
         Data::String(_) => {
             let text = cell_text(cell);
             let trimmed = text.trim().trim_end_matches('*').trim();
@@ -362,19 +393,13 @@ fn price(cell: &Data) -> Price {
             if !brazilian_price(trimmed) {
                 return Price::Invalid(text);
             }
-            // Parsing is on the text of the digits alone: it cannot fail.
-            trimmed
-                .replace('.', "")
-                .replace(',', ".")
-                .parse::<f64>()
-                .unwrap_or(f64::NAN)
+            cents_of_text(trimmed)
         }
         other => return Price::Invalid(cell_text(other)),
     };
-    if usable(number) {
-        Price::Number(number)
-    } else {
-        Price::Invalid(cell_text(cell))
+    match cents {
+        Some(cents) if cents <= CMED_PMC_MAX_PRICE_CENTS => Price::Cents(cents),
+        _ => Price::Invalid(cell_text(cell)),
     }
 }
 
@@ -513,8 +538,8 @@ mod tests {
         assert_eq!(row.hospital_restricted, Some(false));
         assert_eq!(row.icms_exempt, Some(false));
         let price = |key: &str| row.pmc.iter().find(|(name, _)| *name == key).unwrap().1;
-        assert_eq!(price("without_taxes"), Some(37.93));
-        assert_eq!(price("icms_18"), Some(46.82));
+        assert_eq!(price("without_taxes"), Some(3793));
+        assert_eq!(price("icms_18"), Some(4682));
         assert_eq!(price("icms_12"), None);
     }
 
@@ -697,34 +722,62 @@ mod tests {
 
     #[test]
     fn prices_are_read_in_the_brazilian_format() {
-        let price_of = |text: &str| -> (Option<f64>, usize) {
+        let price_of = |text: &str| -> (Option<u64>, usize) {
             let row = data_row(&[("REGISTRO", "1705600230032"), ("PMC Sem Impostos", text)]);
             let list = read(&workbook_of(0, &[row])).unwrap();
             (list.rows[0].pmc[0].1, list.unparsed_prices)
         };
-        assert_eq!(price_of("1.234,56"), (Some(1234.56), 0));
-        assert_eq!(price_of("54,23"), (Some(54.23), 0));
+        assert_eq!(price_of("1.234,56"), (Some(123_456), 0));
+        assert_eq!(price_of("54,23"), (Some(5423), 0));
         // The asterisk of the presentations exempt from ICMS is not part of the number.
-        assert_eq!(price_of("54,23*"), (Some(54.23), 0));
+        assert_eq!(price_of("54,23*"), (Some(5423), 0));
         assert_eq!(price_of(""), (None, 0));
         assert_eq!(price_of("abc"), (None, 1));
         assert_eq!(price_of("1,2,3"), (None, 1));
     }
 
     #[test]
+    fn a_price_is_an_integer_number_of_cents_read_from_the_text() {
+        let price_of = |text: &str| -> (Option<u64>, usize) {
+            let row = data_row(&[("REGISTRO", "1705600230032"), ("PMC Sem Impostos", text)]);
+            let list = read(&workbook_of(0, &[row])).unwrap();
+            (list.rows[0].pmc[0].1, list.unparsed_prices)
+        };
+        // Two decimals are the cents as written.
+        assert_eq!(price_of("1927,21"), (Some(192_721), 0));
+        assert_eq!(price_of("1.927,21"), (Some(192_721), 0));
+        assert_eq!(price_of("0,78"), (Some(78), 0));
+        assert_eq!(price_of("0,05"), (Some(5), 0));
+        assert_eq!(price_of("4165571,76*"), (Some(416_557_176), 0));
+        // No decimals: whole reais.
+        assert_eq!(price_of("12"), (Some(1200), 0));
+        assert_eq!(price_of("0"), (Some(0), 0));
+        // One decimal is tenths of a real: 1,5 is R$ 1,50.
+        assert_eq!(price_of("1,5"), (Some(150), 0));
+        assert_eq!(price_of("1,05"), (Some(105), 0));
+        assert_eq!(price_of("0,1"), (Some(10), 0));
+        // More than two decimals are not cents: not a price, counted.
+        for text in ["1,234", "1,500", "0,001", "54,230"] {
+            assert_eq!(price_of(text), (None, 1), "{text}");
+        }
+        // The dot is not a decimal point.
+        assert_eq!(price_of("54.23"), (None, 1));
+    }
+
+    #[test]
     fn a_dot_is_only_a_thousands_separator_never_a_decimal_point() {
-        let price_of = |text: &str| -> (Option<f64>, usize) {
+        let price_of = |text: &str| -> (Option<u64>, usize) {
             let row = data_row(&[("REGISTRO", "1705600230032"), ("PMC Sem Impostos", text)]);
             let list = read(&workbook_of(0, &[row])).unwrap();
             (list.rows[0].pmc[0].1, list.unparsed_prices)
         };
         // The list writes 4 or more integer digits both with and without the
         // separator (`9211,18` is in the real list, 71.542 times).
-        assert_eq!(price_of("9211,18"), (Some(9211.18), 0));
-        assert_eq!(price_of("9.211,18"), (Some(9211.18), 0));
-        assert_eq!(price_of("1.234"), (Some(1234.0), 0));
-        assert_eq!(price_of("1.234.567,5"), (Some(1_234_567.5), 0));
-        assert_eq!(price_of("1234"), (Some(1234.0), 0));
+        assert_eq!(price_of("9211,18"), (Some(921_118), 0));
+        assert_eq!(price_of("9.211,18"), (Some(921_118), 0));
+        assert_eq!(price_of("1.234"), (Some(123_400), 0));
+        assert_eq!(price_of("1.234.567,5"), (Some(123_456_750), 0));
+        assert_eq!(price_of("1234"), (Some(123_400), 0));
         // A dot that does not separate groups of three digits is not a price:
         // `54.23` used to be read as 5423.
         for text in [
@@ -752,35 +805,48 @@ mod tests {
     #[test]
     fn a_price_that_is_not_finite_negative_or_enormous_is_no_price_and_is_counted() {
         let digits = "9".repeat(400);
-        let price_of = |text: &str| -> (Option<f64>, usize) {
+        let price_of = |text: &str| -> (Option<u64>, usize) {
             let row = data_row(&[("REGISTRO", "1705600230032"), ("PMC Sem Impostos", text)]);
             let list = read(&workbook_of(0, &[row])).unwrap();
             (list.rows[0].pmc[0].1, list.unparsed_prices)
         };
-        // 400 digits read as infinity; the ceiling is R$ 50 million, 11 times
-        // the highest price of the list of 2026-11-09 (R$ 4.436.063,11).
+        // 400 digits overflow the integer; the ceiling is R$ 50 million
+        // (5.000.000.000 cents), 11 times the highest price of the list of
+        // 2026-11-09 (R$ 4.436.063,11).
         assert_eq!(price_of(&digits), (None, 1));
-        assert_eq!(price_of("50000000,00"), (Some(50_000_000.0), 0));
+        assert_eq!(price_of(&format!("{digits},99")), (None, 1));
+        assert_eq!(price_of("18446744073709551616"), (None, 1));
+        assert_eq!(price_of("184467440737095516,15"), (None, 1));
+        assert_eq!(price_of("50000000,00"), (Some(5_000_000_000), 0));
         assert_eq!(price_of("50.000.000,01"), (None, 1));
-        assert_eq!(price_of("4.436.063,11"), (Some(4_436_063.11), 0));
-        assert_eq!(price_of("0,00"), (Some(0.0), 0));
+        assert_eq!(price_of("50000001"), (None, 1));
+        assert_eq!(price_of("4.436.063,11"), (Some(443_606_311), 0));
+        assert_eq!(price_of("0,00"), (Some(0), 0));
         // The same for the cells that are numbers (or are not text at all).
         for (cell, expected) in [
-            (Data::Float(1234.5), Some(1234.5)),
-            (Data::Int(54), Some(54.0)),
+            (Data::Float(1234.5), Some(123_450)),
+            (Data::Float(54.23), Some(5423)),
+            (Data::Float(4_436_063.11), Some(443_606_311)),
+            (Data::Float(0.0), Some(0)),
+            (Data::Float(1.005), None),
+            (Data::Float(0.001), None),
+            (Data::Int(54), Some(5400)),
             (Data::Float(f64::NAN), None),
             (Data::Float(f64::INFINITY), None),
             (Data::Float(f64::NEG_INFINITY), None),
             (Data::Float(-0.01), None),
             (Data::Float(1.0e300), None),
+            (Data::Float(50_000_000.0), Some(5_000_000_000)),
             (Data::Float(50_000_000.01), None),
             (Data::Int(-3), None),
+            (Data::Int(50_000_000), Some(5_000_000_000)),
+            (Data::Int(50_000_001), None),
             (Data::Int(i64::MAX), None),
             (Data::Bool(true), None),
             (Data::Error(calamine::CellErrorType::Div0), None),
         ] {
             let found = match price(&cell) {
-                Price::Number(value) => Some(value),
+                Price::Cents(value) => Some(value),
                 Price::Empty | Price::Invalid(_) => None,
             };
             assert_eq!(found, expected, "{cell:?}");
@@ -814,7 +880,7 @@ mod tests {
             .find(|(key, _)| *key == "icms_18")
             .unwrap()
             .1;
-        assert_eq!(price, Some(1234.5));
+        assert_eq!(price, Some(123_450));
         assert_eq!(list.unparsed_prices, 0);
     }
 
