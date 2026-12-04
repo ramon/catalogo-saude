@@ -1,4 +1,5 @@
 use crate::cmed::PmcList;
+use crate::log_text::{log_list, log_text};
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
 use crate::source_limits::{
@@ -276,12 +277,18 @@ pub struct Medicines {
     /// The `source_identifier` of each inactive product (no active line), sorted
     /// and without repetition.
     pub inactive: Vec<String>,
+    /// The class codes of the active products that the reference does not have,
+    /// with the number of products that have each one.
+    pub unknown_classes: BTreeMap<String, usize>,
+    /// The identifiers whose lines have more than one `CO_SEQ_PRODUTO`, sorted.
+    pub several_sequences: Vec<String>,
 }
 
-/// The identifier of a product: its registration, else its notification number,
-/// else its process, as the source has them (no zero added or dropped). `None`
-/// when the line has none of the three.
-fn medicine_identifier(row: &CsvRow) -> Option<String> {
+/// The identifier of a product as `(kind, number)`: its registration, else its
+/// notification number, else its process, as the source has them (no zero added
+/// or dropped); the `source_identifier` is `kind:number`. `None` when the line
+/// has none of the three.
+fn medicine_identifier(row: &CsvRow) -> Option<(&'static str, String)> {
     [
         ("registration", "NU_REGISTRO_PRODUTO"),
         ("notification", "CO_SEQ_NOTIFICACAO"),
@@ -290,8 +297,15 @@ fn medicine_identifier(row: &CsvRow) -> Option<String> {
     .into_iter()
     .find_map(|(kind, column)| {
         let number = get(row, column);
-        (!number.is_empty()).then(|| format!("{kind}:{number}"))
+        (!number.is_empty()).then_some((kind, number))
     })
+}
+
+/// The lines of one product.
+struct ProductRows {
+    kind: &'static str,
+    number: String,
+    rows: Vec<CsvRow>,
 }
 
 /// `NU_CNPJ_EMPRESA` as 14 digits, or `""`.
@@ -337,13 +351,45 @@ fn normalize_medicines_with(
     let mappings = load_anvisa_mappings(root)?;
     let portaria_classifier = PortariaClassifier::new(portaria_lists);
     let description_expander = PresentationDescriptionExpander::load(root)?;
-    let mut by_product: BTreeMap<String, Vec<CsvRow>> = BTreeMap::new();
+    let mut by_product: BTreeMap<String, ProductRows> = BTreeMap::new();
     let mut unidentified = 0usize;
     for row in consult_rows {
         match medicine_identifier(&row) {
-            Some(id) => by_product.entry(id).or_default().push(row),
+            Some((kind, number)) => by_product
+                .entry(format!("{kind}:{number}"))
+                .or_insert_with(|| ProductRows {
+                    kind,
+                    number,
+                    rows: Vec::new(),
+                })
+                .rows
+                .push(row),
             None => unidentified += 1,
         }
+    }
+    // One identifier is one product, so its lines have one `CO_SEQ_PRODUTO`:
+    // more than one would be two products in one item. Nothing is split or
+    // dropped for it; it is reported.
+    let several_sequences: Vec<String> = by_product
+        .iter()
+        .filter(|(_, product)| {
+            product
+                .rows
+                .iter()
+                .map(|row| get(row, "CO_SEQ_PRODUTO"))
+                .filter(|sequence| !sequence.is_empty())
+                .collect::<BTreeSet<_>>()
+                .len()
+                > 1
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !several_sequences.is_empty() {
+        eprintln!(
+            "Medicamentos: {} identificadores com mais de um CO_SEQ_PRODUTO (mantidos como um produto): {}",
+            several_sequences.len(),
+            log_list(&several_sequences, |id| log_text(id))
+        );
     }
     eprintln!(
         "Medicamentos: {} produtos agrupados, {unidentified} linhas sem registro, notificação nem processo descartadas",
@@ -366,7 +412,9 @@ fn normalize_medicines_with(
     let mut linked_products = 0usize;
     let mut active_by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     let product_count = by_product.len();
-    for (product_index, (source_id, rows)) in by_product.into_iter().enumerate() {
+    let mut unknown_classes: BTreeMap<String, usize> = BTreeMap::new();
+    for (product_index, (source_id, product)) in by_product.into_iter().enumerate() {
+        let ProductRows { kind, number, rows } = product;
         if product_index == 0
             || (product_index + 1) % 5_000 == 0
             || product_index + 1 == product_count
@@ -382,14 +430,12 @@ fn normalize_medicines_with(
             inactive.push(source_id);
             continue;
         };
-        let kind = if source_id.starts_with("registration:") {
-            "registro"
-        } else if source_id.starts_with("notification:") {
-            "notificação"
-        } else {
-            "processo"
+        let kind_label = match kind {
+            "registration" => "registro",
+            "notification" => "notificação",
+            _ => "processo",
         };
-        *active_by_kind.entry(kind).or_default() += 1;
+        *active_by_kind.entry(kind_label).or_default() += 1;
         let mut forms = BTreeSet::new();
         let mut restrictions = BTreeSet::new();
         let mut restriction_types = BTreeSet::new();
@@ -398,7 +444,10 @@ fn normalize_medicines_with(
         let mut ingredients = BTreeSet::new();
         let mut synonyms = BTreeSet::new();
         let mut therapeutic_classes = BTreeSet::new();
-        for r in &rows {
+        let mut unknown_of_product = BTreeSet::new();
+        // The sets are those of the lines of the active situation: a line that
+        // ended carries what the product no longer is.
+        for r in rows.iter().filter(|row| is_active(row)) {
             for (field, target) in [
                 ("CO_FORMA_FISICA", &mut forms),
                 ("CO_RESTRICAO", &mut restrictions),
@@ -413,7 +462,12 @@ fn normalize_medicines_with(
                     .filter(|s| !s.is_empty() && *s != "-")
                 {
                     let val = if let Some(map) = mappings.get(field) {
-                        map.get(code).cloned().unwrap_or_else(|| code.to_string())
+                        map.get(code).cloned().unwrap_or_else(|| {
+                            if field == "CO_CATEGORIA_PRODUTO" {
+                                unknown_of_product.insert(code.to_string());
+                            }
+                            code.to_string()
+                        })
                     } else {
                         code.to_string()
                     };
@@ -436,6 +490,9 @@ fn normalize_medicines_with(
                     }
                 }
             }
+        }
+        for code in unknown_of_product {
+            *unknown_classes.entry(code).or_default() += 1;
         }
         let registration = get(first, "NU_REGISTRO_PRODUTO");
         let mut presentations = Vec::new();
@@ -480,7 +537,6 @@ fn normalize_medicines_with(
             "1" => "MEDICAMENTO".to_string(),
             other => other.to_string(),
         };
-        let number = source_id.split_once(':').map_or("", |(_, number)| number);
         items.push(json!({
             "source_identifier": source_id,
             "regulatory_identifier": number,
@@ -523,7 +579,21 @@ fn normalize_medicines_with(
             .join(", "),
         inactive.len()
     );
-    Ok(Medicines { items, inactive })
+    if !unknown_classes.is_empty() {
+        let codes = unknown_classes.keys().cloned().collect::<Vec<_>>();
+        eprintln!(
+            "Medicamentos: {} códigos de classe terapêutica fora da referência, publicados como vieram, em {} produtos ativos: {}",
+            unknown_classes.len(),
+            unknown_classes.values().sum::<usize>(),
+            log_list(&codes, |code| log_text(code))
+        );
+    }
+    Ok(Medicines {
+        items,
+        inactive,
+        unknown_classes,
+        several_sequences,
+    })
 }
 
 /// The `id` of a reference entry: a number or a text (the codes of the
@@ -1949,5 +2019,145 @@ mod tests {
         assert_eq!(by("444444444")["portaria_344_lists"], json!(["B1"]));
         assert_eq!(by("444444444")["sncr_prescription_types"], json!(["NRB"]));
         assert_eq!(by("222222222")["sncr_prescription_types"], json!([]));
+    }
+
+    #[test]
+    fn the_sets_of_an_active_product_come_only_from_its_active_lines() {
+        let active = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_FORMA_FISICA", "1"),
+            ("CO_TARJA", "1"),
+            ("CO_RESTRICAO", "27823"),
+            ("SINONIMOS", "aaa"),
+            ("CO_CATEGORIA_PRODUTO", "0109045"),
+            ("SUBSTANCIAS_MEDICAMENTOS", "dipirona"),
+        ];
+        // The line of a situation that ended: its forms, tarja, restrictions,
+        // synonyms, classes and substances are not the product's.
+        let ended = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+            ("CO_FORMA_FISICA", "376"),
+            ("CO_TARJA", "2"),
+            ("CO_RESTRICAO", "27414"),
+            ("SINONIMOS", "bbb"),
+            ("CO_CATEGORIA_PRODUTO", "0109037, L01AA"),
+            ("SUBSTANCIAS_MEDICAMENTOS", "tramadol"),
+        ];
+        // A second active line adds to the first.
+        let second = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_FORMA_FISICA", "1, 376"),
+            ("SINONIMOS", "ccc"),
+        ];
+        let lists = vec![
+            json!({"code":"A2","prescription_notice":"Notificacao de Receita A", "entries":[{"name":"tramadol"}], "addenda":[]}),
+        ];
+        let result = medicines(&[&active, &ended, &second], vec![], &lists);
+        let product = item(&result, "registration:111111111");
+        assert_eq!(
+            product["physical_forms"],
+            json!(["ADESIVO TRANSDERMICO", "SOLUÇAO DERMATOLOGICA"])
+        );
+        assert_eq!(product["tarja"], json!(["Sem Tarja"]));
+        assert_eq!(
+            product["regulatory_restrictions"],
+            json!(["Embalagem múltipla"])
+        );
+        assert_eq!(product["regulatory_restriction_types"], json!(["D"]));
+        assert_eq!(product["synonyms"], json!(["aaa", "ccc"]));
+        assert_eq!(product["therapeutic_classes"], json!(["ANTILIPEMICOS"]));
+        // The substances that classify the product are the active lines' too:
+        // the tramadol of the ended line does not put it in a list of the Portaria.
+        assert_eq!(product["portaria_344_lists"], json!([]));
+        assert_eq!(product["sncr_prescription_types"], json!([]));
+        // The fields that were always the first active line's do not change.
+        assert_eq!(product["active_ingredients"], "dipirona");
+    }
+
+    #[test]
+    fn a_class_code_the_reference_does_not_have_is_counted_by_product() {
+        let known = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", "0109045"),
+        ];
+        let unknown_a = [
+            ("NU_REGISTRO_PRODUTO", "222222222"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", "L01AA, 0109045, L01AA"),
+        ];
+        let unknown_b = [
+            ("CO_SEQ_NOTIFICACAO", "3"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", "L01AA, A02"),
+        ];
+        // An unknown code only of an ended line is not the product's.
+        let ended = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+            ("CO_CATEGORIA_PRODUTO", "ZZZ"),
+        ];
+        let result = medicines(&[&known, &unknown_a, &unknown_b, &ended], vec![], &[]);
+        // The products that have each code, not the lines or the repetitions.
+        assert_eq!(
+            result.unknown_classes,
+            BTreeMap::from([("A02".to_string(), 1), ("L01AA".to_string(), 2)])
+        );
+        assert!(medicines(&[&known], vec![], &[]).unknown_classes.is_empty());
+    }
+
+    #[test]
+    fn an_identifier_with_more_than_one_product_sequence_is_reported() {
+        let line =
+            |id: &'static str, sequence: &'static str| -> Vec<(&'static str, &'static str)> {
+                vec![
+                    ("NU_REGISTRO_PRODUTO", id),
+                    ("CO_SEQ_PRODUTO", sequence),
+                    ("VALIDADE_SITUACAO", "Ativo"),
+                ]
+            };
+        let rows = [
+            line("111111111", "1"),
+            line("111111111", "2"),
+            line("222222222", "3"),
+            line("222222222", "3"),
+            // An empty sequence is no sequence.
+            line("333333333", ""),
+            line("333333333", "4"),
+            // An inactive product is checked too: the identifier is the unit.
+            vec![
+                ("NU_REGISTRO_PRODUTO", "444444444"),
+                ("CO_SEQ_PRODUTO", "5"),
+                ("VALIDADE_SITUACAO", "Inativo"),
+            ],
+            vec![
+                ("NU_REGISTRO_PRODUTO", "444444444"),
+                ("CO_SEQ_PRODUTO", "6"),
+                ("VALIDADE_SITUACAO", "Inativo"),
+            ],
+        ];
+        let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let result = medicines(&refs, vec![], &[]);
+        assert_eq!(
+            result.several_sequences,
+            ["registration:111111111", "registration:444444444"]
+        );
+        // Nothing is dropped or merged because of it.
+        assert_eq!(
+            ids(&result),
+            [
+                "registration:111111111",
+                "registration:222222222",
+                "registration:333333333"
+            ]
+        );
+        assert!(
+            medicines(&[refs[2]], vec![], &[])
+                .several_sequences
+                .is_empty()
+        );
     }
 }
