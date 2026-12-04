@@ -501,6 +501,16 @@ pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
 /// A larger value is read as no price and counted.
 pub const CMED_PMC_MAX_PRICE: f64 = 50_000_000.0;
 
+/// The fewest presentations (rows with a `REGISTRO` of 13 digits) the PMC list
+/// may have: a list that is empty or cut short publishes every product without
+/// a price. The list of 2026-11-09 has 26.693; the floor is 37% of that.
+pub const CMED_PMC_MIN_ROWS: usize = 10_000;
+
+/// The most presentations the PMC list may have in one registration (its 9
+/// first digits). The list of 2026-11-09 has at most 57 (`125680195`; the median
+/// registration has 2); the limit is 4,49 times that.
+pub const CMED_PMC_MAX_PER_REGISTRATION: usize = 256;
+
 /// A workbook opened by [`open_xlsx`].
 pub type Workbook<'a> = Xlsx<Cursor<&'a [u8]>>;
 

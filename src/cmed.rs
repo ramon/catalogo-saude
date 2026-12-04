@@ -8,8 +8,9 @@
 
 use crate::log_text::{log_list, log_text};
 use crate::source_limits::{
-    CMED_PMC_MAX_PRICE, CMED_PMC_WORKBOOK, SheetBudget, WorkbookLimits, canonical_sheet_header,
-    check_sheet_header, expected_sheet_header_sha256, open_xlsx, read_sheet,
+    CMED_PMC_MAX_PER_REGISTRATION, CMED_PMC_MAX_PRICE, CMED_PMC_MIN_ROWS, CMED_PMC_WORKBOOK,
+    LimitExceeded, SheetBudget, WorkbookLimits, canonical_sheet_header, check_sheet_header,
+    expected_sheet_header_sha256, open_xlsx, read_sheet,
 };
 use calamine::{Data, Reader};
 use std::collections::HashMap;
@@ -97,8 +98,23 @@ pub fn read_pmc(bytes: &[u8]) -> Result<PmcList, BoxError> {
     read_pmc_with(
         bytes,
         &CMED_PMC_WORKBOOK,
-        Some(expected_sheet_header_sha256(SOURCE)),
+        &Checks {
+            header: Some(expected_sheet_header_sha256(SOURCE)),
+            min_rows: CMED_PMC_MIN_ROWS,
+            max_per_registration: CMED_PMC_MAX_PER_REGISTRATION,
+        },
     )
+}
+
+/// What a list is held to besides the limits of the workbook; `read_pmc` has
+/// the values of the code, the tests have their own.
+struct Checks<'a> {
+    /// The SHA-256 the header has to hash to; `None` skips the check.
+    header: Option<&'a str>,
+    /// The fewest presentations a list may have.
+    min_rows: usize,
+    /// The most presentations a registration (its 9 first digits) may have.
+    max_per_registration: usize,
 }
 
 /// How many examples of what was left out the list keeps for the log.
@@ -114,12 +130,11 @@ fn cell_text(cell: &Data) -> String {
     }
 }
 
-/// `read_pmc` with explicit limits and header hash (`None` skips the check),
-/// for the tests.
+/// `read_pmc` with explicit limits and checks, for the tests.
 fn read_pmc_with(
     bytes: &[u8],
     limits: &WorkbookLimits,
-    expected_header: Option<&str>,
+    checks: &Checks<'_>,
 ) -> Result<PmcList, BoxError> {
     let mut workbook = open_xlsx(bytes, SOURCE, limits)?;
     let sheets = workbook.sheet_names();
@@ -154,7 +169,7 @@ fn read_pmc_with(
             )
         })?;
     let header = cells_of(range.rows().nth(header_index).unwrap_or_default());
-    let variable_header = match expected_header {
+    let variable_header = match checks.header {
         Some(expected) => check_sheet_header(SOURCE, &header, expected)?,
         None => canonical_sheet_header(SOURCE, &header).1,
     };
@@ -187,6 +202,7 @@ fn read_pmc_with(
         variable_header,
         ..PmcList::default()
     };
+    let mut per_registration: HashMap<String, usize> = HashMap::new();
     for row in range.rows().skip(header_index + 1) {
         if row.iter().all(|cell| matches!(cell, Data::Empty)) {
             continue;
@@ -205,6 +221,19 @@ fn read_pmc_with(
                 list.ignored_examples.push(registration);
             }
             continue;
+        }
+        let presentations = per_registration
+            .entry(registration[..9].to_owned())
+            .or_default();
+        *presentations += 1;
+        if *presentations > checks.max_per_registration {
+            return Err(LimitExceeded::new(
+                SOURCE,
+                "apresentações de um mesmo registro (9 primeiros dígitos)",
+                *presentations as u64,
+                checks.max_per_registration as u64,
+            )
+            .into());
         }
         let code =
             |index: usize| Some(text_at(index)).filter(|text| !text.is_empty() && text != "-");
@@ -237,6 +266,14 @@ fn read_pmc_with(
             icms_exempt: yes_or_no(&text_at(exempt_column)),
             pmc,
         });
+    }
+    if list.rows.len() < checks.min_rows {
+        return Err(format!(
+            "Fonte {SOURCE}: a lista tem {} apresentações com REGISTRO de 13 dígitos, abaixo do piso de {} (lista vazia ou truncada?); a fonte foi recusada",
+            list.rows.len(),
+            checks.min_rows
+        )
+        .into());
     }
     eprintln!(
         "Lista PMC: {} apresentações lidas (colunas do cabeçalho com ano: {}), {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} preços que não são número{}",
@@ -405,8 +442,20 @@ mod tests {
         sheet_header_sha256(&canonical_sheet_header(SOURCE, &header()).0)
     }
 
+    fn checks_of<'a>(hash: &'a str, min_rows: usize, max_per_registration: usize) -> Checks<'a> {
+        Checks {
+            header: Some(hash),
+            min_rows,
+            max_per_registration,
+        }
+    }
+
     fn read(bytes: &[u8]) -> Result<PmcList, BoxError> {
-        read_pmc_with(bytes, &CMED_PMC_WORKBOOK, Some(&real_hash()))
+        read_pmc_with(
+            bytes,
+            &CMED_PMC_WORKBOOK,
+            &checks_of(&real_hash(), 0, CMED_PMC_MAX_PER_REGISTRATION),
+        )
     }
 
     fn error_of(result: Result<PmcList, BoxError>) -> String {
@@ -563,8 +612,87 @@ mod tests {
         missing.retain(|name| name != "REGISTRO");
         let cells: Vec<Cell> = missing.iter().map(|text| Cell::Text(text)).collect();
         let bytes = workbook(&[(SHEET, &[&cells])]);
-        let error = error_of(read_pmc_with(&bytes, &CMED_PMC_WORKBOOK, None));
+        let error = error_of(read_pmc_with(
+            &bytes,
+            &CMED_PMC_WORKBOOK,
+            &Checks {
+                header: None,
+                min_rows: 0,
+                max_per_registration: CMED_PMC_MAX_PER_REGISTRATION,
+            },
+        ));
         assert!(error.contains("REGISTRO"), "{error}");
+    }
+
+    #[test]
+    fn a_list_below_the_floor_of_presentations_is_refused() {
+        let hash = real_hash();
+        let read_with = |bytes: &[u8], min_rows: usize| {
+            read_pmc_with(
+                bytes,
+                &CMED_PMC_WORKBOOK,
+                &checks_of(&hash, min_rows, CMED_PMC_MAX_PER_REGISTRATION),
+            )
+        };
+        // The list that is only its header, and the one whose registrations are
+        // all unusable, have no presentation.
+        let empty = workbook_of(0, &[]);
+        let unusable = workbook_of(0, &[data_row(&[("REGISTRO", "-")])]);
+        let one = workbook_of(0, &[baycuten()]);
+        for bytes in [&empty, &unusable] {
+            let error = error_of(read_with(bytes, 1));
+            assert!(
+                error.contains("abaixo do piso de 1") && error.contains("a fonte foi recusada"),
+                "{error}"
+            );
+        }
+        assert!(read_with(&one, 1).is_ok());
+        let error = error_of(read_with(&one, 2));
+        assert!(
+            error.contains("tem 1 apresentações") && error.contains("piso de 2"),
+            "{error}"
+        );
+        // The floor of the code is 10.000, well under the 26.693 of the list of
+        // 2026-11-09, and refuses a list of one presentation.
+        assert_eq!(CMED_PMC_MIN_ROWS, 10_000);
+        let error = error_of(read_pmc(&workbook_of(0, &[baycuten()])));
+        assert!(error.contains("abaixo do piso de 10000"), "{error}");
+    }
+
+    #[test]
+    fn a_registration_with_too_many_presentations_is_refused() {
+        let hash = real_hash();
+        let row = |registration: &str| data_row(&[("REGISTRO", registration)]);
+        let read_with = |rows: &[Vec<String>], max: usize| {
+            read_pmc_with(
+                &workbook_of(0, rows),
+                &CMED_PMC_WORKBOOK,
+                &checks_of(&hash, 0, max),
+            )
+        };
+        // The presentations of one registration are counted by its 9 first digits.
+        let same = [
+            row("1705600230032"),
+            row("1705600230032"),
+            row("1705600230049"),
+        ];
+        assert_eq!(read_with(&same, 3).unwrap().rows.len(), 3);
+        let error = error_of(read_with(&same, 2));
+        assert!(
+            error.contains("apresentações de um mesmo registro") && error.contains("3 > 2"),
+            "{error}"
+        );
+        // Another registration does not add to it.
+        let other = [
+            row("1705600230032"),
+            row("1705600240032"),
+            row("1705600250032"),
+        ];
+        assert_eq!(read_with(&other, 1).unwrap().rows.len(), 3);
+        // The most the list of 2026-11-09 has in a registration is 57
+        // (`125680195`): the limit is 4,49 times that.
+        assert_eq!(CMED_PMC_MAX_PER_REGISTRATION, 256);
+        assert!(CMED_PMC_MAX_PER_REGISTRATION >= 4 * 57);
     }
 
     #[test]
