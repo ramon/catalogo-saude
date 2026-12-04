@@ -9,12 +9,30 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ### Adicionado
 
 - Leitura da lista PMC da CMED (`src/cmed.rs`): o link da lista mais recente é
-  descoberto na página da CMED (só `https://www.gov.br`), o arquivo é limitado a
-  2× o tamanho de 2026-12-04 (25 MiB), a planilha tem tetos próprios de forma e
-  o cabeçalho da aba `Lista PMC` é conferido por hash (`SHEET_HEADER_SHA256`;
-  a coluna `COMERCIALIZAÇÃO <ano>` muda todo ano e exige revisão do hash). O
-  `xl/sharedStrings.xml` de toda planilha tem agora um teto próprio medido
-  descompactando (32 MiB, como o teto de uma entrada, nas demais planilhas).
+  descoberto na página da CMED (só `https://www.gov.br`, na pasta
+  `/anvisa/pt-br/assuntos/medicamentos/cmed/precos/`, com data de calendário
+  que não seja futura; um link fora disso é ignorado e contado no log, sem
+  derrubar a descoberta); o arquivo é limitado a 2× o tamanho de 2026-12-04
+  (25 MiB); a planilha tem tetos próprios de forma (60.000 linhas, 160
+  colunas, 4.000.000 de células, 20 MiB de `sharedStrings.xml`, 4 abas
+  declaradas no máximo), e a lista é recusada com menos de 10.000 apresentações
+  (tem 26.693) ou com mais de 256 em um registro (o máximo real é 57); o
+  cabeçalho da aba `Lista PMC` é conferido por hash (`SHEET_HEADER_SHA256`), e
+  a coluna `COMERCIALIZAÇÃO <ano>` é uma célula variável declarada: o ano não
+  entra no hash (a virada do ano não derruba `medicines`) e vai para o log. O
+  preço é lido no formato brasileiro, com o ponto só como separador de milhar,
+  e vale se for finito e estiver entre R$ 0 e R$ 50 milhões; os outros valores
+  não vazios viram `null` e são contados no aviso do log. Uma lista baixada e
+  recusada sai do `download-control.json`, para o `--reuse-sources` seguinte
+  não a reutilizar como a mais nova.
+- Todo XLSX (DCB, MAPA, ANS e a lista PMC) tem as entradas do ZIP classificadas
+  pelo nome que o calamine procura (barra invertida como `/`, minúsculas):
+  `sharedStrings.xml` em qualquer pasta e caixa tem teto próprio (32 MiB nas
+  planilhas comuns e 20 MiB na lista PMC, que mede 8.891.810 B); qualquer parte
+  que não seja aba (`workbook.xml`, `styles.xml`, relações) tem 32 MiB; nomes
+  que só diferem por caixa ou barra recusam a planilha; os elementos `sheet`
+  declarados no `workbook.xml` são contados antes da abertura (64 nas planilhas
+  comuns, 4 na lista PMC).
 - Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
   `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
@@ -66,11 +84,24 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     `notification:<CO_SEQ_NOTIFICACAO>` (notificados sem registro) ou
     `process:<NU_PROCESSO>` (os 107 notificados sem registro e sem número de
     notificação, como oxigênio medicinal e radiofármacos: 104 ativos). Os
-    números ficam como na fonte, sem zeros acrescentados ou retirados. Os
-    identificadores antigos (`process:<processo>` e `sequence:…`) deixam de
-    existir: `process_number` traz o processo para conciliar, e o número de
-    notificação é o `CO_SEQ_PRODUTO` do identificador `sequence:` antigo.
-    `regulatory_identifier` é o número do identificador novo.
+    números ficam como na fonte, sem zeros acrescentados ou retirados.
+    **`regulatory_identifier` mudou de significado:** era o número do processo
+    da fonte aberta (ou, sem ele, o do registro) e passa a ser o número do
+    identificador novo; quem o usava como processo deve usar `process_number`.
+  - **Migração dos identificadores** (base de 2026-11-11, 43.665 itens):
+    `process:<P>` de um registrado (32.880 itens) vira
+    `registration:<NU_REGISTRO_PRODUTO>`, e o item novo traz `P` em
+    `process_number` (o antigo não tinha `process_number`; o antigo tirava os
+    zeros à esquerda de `P`); `process:<P>` de um notificado sem número de
+    notificação (107) continua `process:<NU_PROCESSO>`;
+    `sequence:<S>:<nome>:<empresa>:<categoria>` (10.678) vira
+    `notification:<S>` (`S` é o `CO_SEQ_NOTIFICACAO`, 1:1; o sufixo some); um
+    `process:<P>` de notificado que passe a ter número de notificação viraria
+    `notification:<N>` (nenhum hoje); `registration:<N>` antigo (só de produto
+    sem processo) continua o mesmo (nenhum hoje). Os zeros à esquerda agora
+    ficam (nenhum `NU_PROCESSO` os tem; 2 registros inativos têm). A
+    reconciliação por `process_number` vale só para os ativos: o
+    `inactive.json` traz só o identificador novo.
   - O catálogo publica só os produtos ativos (alguma linha da consulta com
     `VALIDADE_SITUACAO` `Ativo`), cerca de 17,3 mil itens contra 43,7 mil. Os
     inativos saem de `medicines/inativos/` (a pasta é removida) e ficam só como
@@ -80,21 +111,30 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   - Apresentações e preço vêm da lista PMC, ligados por igualdade exata dos 9
     primeiros dígitos do `REGISTRO` com o `NU_REGISTRO_PRODUTO`; sem junção por
     prefixo e sem completar zeros (um registro de tamanho diferente de 9 fica
-    como publicado e sem apresentações). `maximum_price` (PF 18%) sai; entra o
+    como publicado e sem apresentações). `maximum_price` (PF 18%) sai sem
+    equivalente: o `pmc` é outro preço (o preço máximo ao consumidor), não o
+    PF, e o PF não é publicado. Entra o
     objeto `pmc` com as 26 alíquotas (`without_taxes`, `icms_0` a `icms_23`
     com as variantes `_alc`), `null` quando vazio (apresentações hospitalares:
     todas `null`). Entram `additional_eans` e `icms_exempt`;
-    `hospital_restricted` passa a ser booleano (`Sim`/`Não` da CMED).
+    `hospital_restricted` era o texto cru `ST_REST_HOSP` (`"S"`, `"N"`,
+    `""`) e passa a ser `true`/`false`/`null` (`Sim`/`Não`/outro da CMED); no
+    catálogo clínico já era booleano.
   - `therapeutic_classes` vem da consulta: `CO_CATEGORIA_PRODUTO` decodificado
-    por `references/anvisa/classe_terapeutica.json`, com todas as classes de um
-    código multivalorado.
+    por `references/anvisa/classe_terapeutica.json` (agora exigido na pasta
+    `references/`), com todas as classes de um código multivalorado; um código
+    fora da referência sai como veio e é contado no log. Formas, restrições,
+    tarjas, sinônimos, substâncias e classes do produto ativo vêm só das suas
+    linhas ativas (em 2026-11-11 nenhum item muda por isso).
   - Campos novos do produto: `process_number` e `authorization_type`. Nome,
     empresa, CNPJ, categoria e tipo de produto passam a vir da consulta (nomes
     deixam de ser maiúsculos e cortados em 70 caracteres).
   - O catálogo clínico copia `pmc` e `hospital_restricted` no lugar de
     `maximum_price`, e usa os identificadores novos nos registros e itens.
     Como as apresentações mudam, a sugestão SNCR e as regras de dose de alguns
-    grupos mudam com elas.
+    grupos mudam com elas, e o conjunto de grupos troca: dos 3.957 da base, 374
+    `key` deixam de existir e 736 são novas (3.583 nos dois, com o mesmo `id`);
+    reconcilie pela `key`.
 
 - Casamento por denominação com as listas da Portaria 344 (regra compartilhada
   por `medicines`, `dcb` e `clinical_medicines`, ADR 0004). Uma equivalência
@@ -220,8 +260,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   posições na alocação densa) falha em menos de um segundo.
 - Cabeçalho dos CSVs conferido por SHA-256: o código guarda só o hash da linha
   de cabeçalho (sem BOM e sem terminador, texto já decodificado) de
-  `medicines_consultation`, `medicines_open`, `medicines_prices`, `cannabis`,
-  `cosmetics` e dos layouts do SIGTAP. Se diferir, a fonte é recusada e o
+  `medicines_consultation`, `cannabis`, `cosmetics` e dos layouts do SIGTAP. Se diferir, a fonte é recusada e o
   catálogo falha com a fonte, o hash esperado, o encontrado e o que fazer
   (revisar o código e atualizar o hash em `src/source_limits.rs`). A regra não
   pega linhas duplicadas.
@@ -230,15 +269,15 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   copiavam o texto por nível: 200 KB levavam 167 MB e 3,9 s). A saída com a
   Portaria real é idêntica.
 - O orçamento de bytes materializados cobre a leitura das fontes, não a
-  normalização (junção produto × preço dos medicamentos e cópias do SIGTAP,
-  que ficam para a tarefa 2026-12-04-limites-normalizacao): não há pior caso
-  garantido para essas etapas. O orçamento dos medicamentos (4× o teto) deixa
-  só 1,19 a 1,32 vez de folga sobre um arquivo de 2× o tamanho de referência.
+  normalização. A dos medicamentos tem pior caso medido (junção linear, teto de
+  256 apresentações por registro: 884 MiB de pico contra 680 MiB da lista real,
+  ADR 0006); as cópias do SIGTAP seguem sem pior caso garantido e ficam para a
+  tarefa 2026-12-04-limites-normalizacao. O orçamento da consulta (4× o teto)
+  deixa só 1,32 vez de folga sobre um arquivo de 2× o tamanho de referência.
 - Teto de bytes dos arquivos de medicamentos em 2× o tamanho de 2026-12-04
-  (`TA_CONSULTA_MEDICAMENTOS` 115.190.840 B, `DADOS_ABERTOS_MEDICAMENTOS`
-  46.158.347 B, `TA_PRECOS_MEDICAMENTOS` 10.671.353 B): 220, 89 e 21 MiB. Acima
-  disso a fonte é recusada, e a mensagem diz o tamanho encontrado, o teto e que
-  ele é 2× o tamanho de referência.
+  (`TA_CONSULTA_MEDICAMENTOS` 115.190.840 B e a lista PMC da CMED 12.844.990
+  B): 220 e 25 MiB. Acima disso a fonte é recusada, e a mensagem diz o tamanho
+  encontrado, o teto e que ele é 2× o tamanho de referência.
 - Redirecionamentos só são seguidos para `https`, no mesmo host e porta (até
   10); qualquer outro é erro da fonte. O controle e o manifesto registram o URL
   final da resposta. A planilha da DCB só é escolhida entre links `.xlsx`.

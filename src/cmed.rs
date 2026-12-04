@@ -970,7 +970,7 @@ mod tests {
             max_total_bytes: u64::MAX / 2,
         };
         let mut archive = open_zip(&bytes, &huge, SOURCE).unwrap();
-        let (mut largest, mut total, mut shared) = (0u64, 0u64, 0u64);
+        let (mut largest, mut total, mut shared, mut other) = (0u64, 0u64, 0u64, 0u64);
         let entries = archive.len();
         for index in 0..entries {
             let mut entry = archive.by_index(index).unwrap();
@@ -988,10 +988,12 @@ mod tests {
             total += size;
             if name == "xl/sharedStrings.xml" {
                 shared = size;
+            } else if !name.starts_with("xl/worksheets/sheet") {
+                other = other.max(size);
             }
         }
         println!(
-            "zip: {entries} entries, largest {largest}, total {total}, sharedStrings {shared}"
+            "zip: {entries} entries, largest {largest}, total {total}, sharedStrings {shared}, largest other part {other}"
         );
 
         // The sheet, read without the limits of the box, to measure it.
@@ -1088,6 +1090,38 @@ mod tests {
         margin("zip largest entry", largest, limits.zip.max_entry_bytes);
         margin("zip total", total, limits.zip.max_total_bytes);
         margin("sharedStrings", shared, limits.max_shared_strings_bytes);
+        margin(
+            "largest part that is not a sheet",
+            other,
+            limits.max_part_bytes,
+        );
+        let declared = open_xlsx(&bytes, SOURCE, limits)
+            .unwrap()
+            .sheet_names()
+            .len();
+        margin(
+            "sheets declared",
+            declared as u64,
+            limits.sheets.max_sheets as u64,
+        );
+        let mut per_registration: HashMap<&str, u64> = HashMap::new();
+        for row in &list.rows {
+            *per_registration.entry(&row.registration[..9]).or_default() += 1;
+        }
+        let most = per_registration.values().copied().max().unwrap_or(0);
+        println!("most presentations in one registration: {most}");
+        margin(
+            "presentations per registration",
+            most,
+            CMED_PMC_MAX_PER_REGISTRATION as u64,
+        );
+        // The floor is below the list, with 2,67 times to spare.
+        println!(
+            "rows read {}, floor {CMED_PMC_MIN_ROWS}: the list is {:.2}x the floor",
+            list.rows.len(),
+            list.rows.len() as f64 / CMED_PMC_MIN_ROWS as f64
+        );
+        assert!(list.rows.len() >= 2 * CMED_PMC_MIN_ROWS);
         margin("rows", height, limits.sheets.max_rows);
         margin("columns", width, limits.sheets.max_columns);
         margin("box", height * width, limits.sheets.max_box_cells);

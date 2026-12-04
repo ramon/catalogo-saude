@@ -17,7 +17,8 @@
 //! the real source is at least 4.5 times, except for the byte limits of the
 //! two medicine files, which are twice their size on 2026-12-04 (see
 //! `DOWNLOAD_LIMITS`), and for the workbook limits of the PMC list of the CMED,
-//! which are 2,1 to 2,8 times what it measures (see `CMED_PMC_WORKBOOK`). See the README; when a real source grows past its
+//! which are 2,08 to 2,76 times what it measures, and 4,9 times for the entries
+//! (see `CMED_PMC_WORKBOOK`). See the README; when a real source grows past its
 //! limit, raise it here in a new release.
 
 use crate::log_text::log_text;
@@ -412,7 +413,8 @@ fn open_zip_by<'a>(
 /// Limits for one worksheet and for the workbook that holds it.
 #[derive(Clone, Copy, Debug)]
 pub struct SheetLimits {
-    /// Sheets read from one workbook.
+    /// Sheets read from one workbook, and also the most `sheet` elements a
+    /// `workbook.xml` may declare (counted before the calamine allocates them).
     pub max_sheets: usize,
     /// Rows of the box that holds the non-empty cells of a sheet.
     pub max_rows: u64,
@@ -472,11 +474,15 @@ pub const WORKBOOK_LIMITS: WorkbookLimits = WorkbookLimits {
 /// other workbooks. Measured on the list of 2026-11-09: 13 ZIP entries, 70.257.049
 /// bytes in the largest (`xl/worksheets/sheet2.xml`) and 79.194.524 in total;
 /// 8.891.810 bytes of shared strings; 26.695 rows, 74 columns, a box of
-/// 1.975.430 positions, 1.922.172 non-empty cells and 15.173.908 bytes of cell text. Limits, 2,2 to 2,8 times
-/// those, so that the limit of bytes of the file (twice its size) is the first
-/// to trip when the list grows in proportion: 64 entries, 160 MiB an entry and
-/// 192 MiB in all; 20 MiB of shared strings; 60.000 rows, 160 columns, a box of
-/// 4.500.000 positions, 4.000.000 cells and 40 MiB of cell text.
+/// 1.975.430 positions, 1.922.172 non-empty cells and 15.173.908 bytes of cell
+/// text; 2 sheets declared and no part but the sheet and the shared strings over
+/// 11 KB. Limits, 2,08 to 2,76 times those (4,92 times for the entries), so that
+/// the limit of bytes of the file (twice its size) is the first to trip when the
+/// list grows in proportion: 64 entries, 160 MiB for a sheet and 192 MiB in all
+/// (margins 4,92, 2,39 and 2,54); 20 MiB of shared strings (2,36); 32 MiB for any
+/// other part; 4 sheets declared; 60.000 rows (2,25), 160 columns (2,16), a box
+/// of 4.500.000 positions (2,28), 4.000.000 cells (2,08) and 40 MiB of cell text
+/// (2,76). The margins are printed by the ignored test of the real list.
 pub const CMED_PMC_WORKBOOK: WorkbookLimits = WorkbookLimits {
     zip: ZipLimits {
         max_entries: 64,
