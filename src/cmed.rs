@@ -8,8 +8,8 @@
 
 use crate::log_text::{log_list, log_text};
 use crate::source_limits::{
-    CMED_PMC_MAX_PRICE, CMED_PMC_WORKBOOK, SheetBudget, WorkbookLimits, check_sheet_header,
-    expected_sheet_header_sha256, open_xlsx, read_sheet,
+    CMED_PMC_MAX_PRICE, CMED_PMC_WORKBOOK, SheetBudget, WorkbookLimits, canonical_sheet_header,
+    check_sheet_header, expected_sheet_header_sha256, open_xlsx, read_sheet,
 };
 use calamine::{Data, Reader};
 use std::collections::HashMap;
@@ -80,6 +80,9 @@ pub struct PmcRow {
 #[derive(Debug, Default)]
 pub struct PmcList {
     pub rows: Vec<PmcRow>,
+    /// The header cells that carry a year (`COMERCIALIZAÇÃO 2025`), as read: the
+    /// hash holds the header to the placeholder, and the log says the year.
+    pub variable_header: Vec<String>,
     /// Rows whose `REGISTRO` is not 13 digits: not read.
     pub ignored_registrations: usize,
     /// The first of those texts.
@@ -151,9 +154,10 @@ fn read_pmc_with(
             )
         })?;
     let header = cells_of(range.rows().nth(header_index).unwrap_or_default());
-    if let Some(expected) = expected_header {
-        check_sheet_header(SOURCE, &header, expected)?;
-    }
+    let variable_header = match expected_header {
+        Some(expected) => check_sheet_header(SOURCE, &header, expected)?,
+        None => canonical_sheet_header(SOURCE, &header).1,
+    };
     let mut columns: HashMap<&str, usize> = HashMap::new();
     for (index, name) in header.iter().enumerate() {
         columns.entry(name.as_str()).or_insert(index);
@@ -179,7 +183,10 @@ fn read_pmc_with(
         pmc_columns.push((key, name, column(name)?));
     }
 
-    let mut list = PmcList::default();
+    let mut list = PmcList {
+        variable_header,
+        ..PmcList::default()
+    };
     for row in range.rows().skip(header_index + 1) {
         if row.iter().all(|cell| matches!(cell, Data::Empty)) {
             continue;
@@ -232,8 +239,9 @@ fn read_pmc_with(
         });
     }
     eprintln!(
-        "Lista PMC: {} apresentações lidas, {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} preços que não são número{}",
+        "Lista PMC: {} apresentações lidas (colunas do cabeçalho com ano: {}), {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} preços que não são número{}",
         list.rows.len(),
+        log_list(&list.variable_header, |cell| log_text(cell)),
         list.ignored_registrations,
         examples(&list.ignored_examples),
         list.unparsed_prices,
@@ -394,7 +402,7 @@ mod tests {
     }
 
     fn real_hash() -> String {
-        sheet_header_sha256(&header())
+        sheet_header_sha256(&canonical_sheet_header(SOURCE, &header()).0)
     }
 
     fn read(bytes: &[u8]) -> Result<PmcList, BoxError> {
@@ -434,7 +442,7 @@ mod tests {
         assert_eq!(header().len(), 74);
         assert_eq!(
             real_hash(),
-            "d26aa277bc884f744fcb6d8276a5bbd6951a9d30e9ab621f6931193f97f18443"
+            "09694337ad25f69e19dbc9d37dc4e70decc82c9b7b9b8798572a7b7e9528c458"
         );
         assert_eq!(real_hash(), expected_sheet_header_sha256(SOURCE));
     }
@@ -487,24 +495,69 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_header_that_is_not_the_recorded_one_refuses_the_source() {
-        // Neither a renamed column nor the new year in `COMERCIALIZAÇÃO` is read.
-        let mut renamed = header();
-        let year = renamed
+    /// The header of the list with the year column named `year_cell`.
+    fn workbook_with_year_cell(year_cell: &str) -> Vec<u8> {
+        let mut named = header();
+        let year = named
             .iter()
             .position(|name| name.starts_with("COMERCIALIZA"))
             .unwrap();
-        renamed[year] = "COMERCIALIZAÇÃO 2026".to_string();
+        named[year] = year_cell.to_string();
+        let cells: Vec<Cell> = named.iter().map(|text| Cell::Text(text)).collect();
+        workbook(&[(SHEET, &[&cells, &data_cells(&named)])])
+    }
+
+    /// A data row (a presentation) for the header `named`.
+    fn data_cells(named: &[String]) -> Vec<Cell<'static>> {
+        let registration = named.iter().position(|name| name == "REGISTRO").unwrap();
+        (0..named.len())
+            .map(|index| {
+                if index == registration {
+                    Cell::Text("1705600230032")
+                } else {
+                    Cell::Empty
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_year_in_the_commercialization_column_is_read_and_reported_not_refused() {
+        // The list of 2026-11-09 says 2025; the next year must not stop the catalog.
+        for year in [
+            "COMERCIALIZAÇÃO 2025",
+            "COMERCIALIZAÇÃO 2026",
+            "COMERCIALIZAÇÃO 1999",
+        ] {
+            let list = read(&workbook_with_year_cell(year)).unwrap();
+            assert_eq!(list.variable_header, [year]);
+            assert_eq!(list.rows.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_header_that_is_not_the_recorded_one_refuses_the_source() {
+        // A column that was renamed is refused, and so is a variation of the
+        // year column that is not the declared one.
+        for renamed in [
+            "COMERCIALIZAÇÃO 26",
+            "COMERCIALIZAÇÃO 2026 ",
+            "COMERCIALIZACAO 2026",
+            "COMERCIALIZAÇÃO",
+        ] {
+            let error = error_of(read(&workbook_with_year_cell(renamed)));
+            assert!(
+                error.contains("cabeçalho da planilha diferente do esperado")
+                    && error.contains(&format!("esperado {}", real_hash()))
+                    && error.contains("SHEET_HEADER_SHA256"),
+                "{renamed}: {error}"
+            );
+        }
+        let mut renamed = header();
+        renamed[1].push_str("X");
         let cells: Vec<Cell> = renamed.iter().map(|text| Cell::Text(text)).collect();
-        let bytes = workbook(&[(SHEET, &[&cells])]);
-        let error = error_of(read(&bytes));
-        assert!(
-            error.contains("cabeçalho da planilha diferente do esperado")
-                && error.contains(&format!("esperado {}", real_hash()))
-                && error.contains("SHEET_HEADER_SHA256"),
-            "{error}"
-        );
+        let error = error_of(read(&workbook(&[(SHEET, &[&cells])])));
+        assert!(error.contains("cabeçalho da planilha diferente do esperado"));
         // Without a hash to hold the header to, a missing column is still an error.
         let mut missing = header();
         missing.retain(|name| name != "REGISTRO");

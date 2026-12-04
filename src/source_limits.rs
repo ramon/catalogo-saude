@@ -826,13 +826,41 @@ pub fn check_header(
 /// What the header row of a worksheet has to hash to (ADR 0006, decision 4).
 ///
 /// Like [`CSV_HEADER_SHA256`], the code keeps only the SHA-256 (hex) of the
-/// header, never its columns. The row is serialized by [`sheet_header_sha256`].
-/// The PMC list of the CMED has a column that changes its name every year
-/// (`COMERCIALIZAÇÃO <ano>`): the new year refuses the source until the code
-/// that reads it is reviewed and the hash is updated here.
+/// header, never its columns. The hash is over the header after
+/// [`canonical_sheet_header`] and serialized by [`sheet_header_sha256`]. The
+/// PMC list of the CMED has one column that carries a year in its name
+/// (`COMERCIALIZAÇÃO <ano>`, `COMERCIALIZAÇÃO 2025` in the list of 2026-11-09),
+/// declared in [`SHEET_HEADER_VARIABLE_CELLS`]: the hash is over the placeholder
+/// in its place, so a new year does not refuse the source. Any other change
+/// does, until the code that reads it is reviewed and the hash is updated here.
 pub const SHEET_HEADER_SHA256: &[(&str, &str)] = &[(
     "medicines_pmc",
-    "d26aa277bc884f744fcb6d8276a5bbd6951a9d30e9ab621f6931193f97f18443",
+    "09694337ad25f69e19dbc9d37dc4e70decc82c9b7b9b8798572a7b7e9528c458",
+)];
+
+/// A header cell whose text varies in a declared way.
+#[derive(Debug)]
+pub struct VariableCell {
+    /// What the whole cell starts with.
+    pub prefix: &'static str,
+    /// How many ASCII digits (`0-9`) follow the prefix, and nothing else.
+    pub digits: usize,
+    /// What the cell is hashed as.
+    pub canonical: &'static str,
+}
+
+/// The header cells that vary, by source; only the PMC list has any. A cell
+/// that is the prefix and exactly `digits` ASCII digits, as a whole (no
+/// trimming, no case folding), is hashed as `canonical`; every other cell is
+/// hashed as it is, so a variation of the name, another position or a second
+/// column of the kind changes the hash and refuses the source.
+pub const SHEET_HEADER_VARIABLE_CELLS: &[(&str, &[VariableCell])] = &[(
+    "medicines_pmc",
+    &[VariableCell {
+        prefix: "COMERCIALIZAÇÃO ",
+        digits: 4,
+        canonical: "COMERCIALIZAÇÃO <ano>",
+    }],
 )];
 
 /// The header hash expected for `source`, a name of [`SHEET_HEADER_SHA256`].
@@ -844,10 +872,39 @@ pub fn expected_sheet_header_sha256(source: &str) -> &'static str {
         .unwrap_or_else(|| panic!("sheet source {source} has no header hash"))
 }
 
+/// The cells of a header as they are hashed, and the texts of the variable
+/// cells that were replaced (for the log). See [`SHEET_HEADER_VARIABLE_CELLS`].
+pub fn canonical_sheet_header(source: &str, cells: &[String]) -> (Vec<String>, Vec<String>) {
+    let variable = SHEET_HEADER_VARIABLE_CELLS
+        .iter()
+        .find(|(known, _)| *known == source)
+        .map_or(&[][..], |(_, variable)| *variable);
+    let mut replaced = Vec::new();
+    let canonical = cells
+        .iter()
+        .map(|cell| {
+            let declared = variable.iter().find(|declared| {
+                cell.strip_prefix(declared.prefix).is_some_and(|rest| {
+                    rest.len() == declared.digits && rest.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            });
+            match declared {
+                Some(declared) => {
+                    replaced.push(cell.clone());
+                    declared.canonical.to_owned()
+                }
+                None => cell.clone(),
+            }
+        })
+        .collect();
+    (canonical, replaced)
+}
+
 /// SHA-256, in lowercase hex, of the header row of a worksheet: its cells from
-/// column A to the last non-empty one, each as the text read (an empty cell is
+/// column A to the last non-empty one, each as the text given (an empty cell is
 /// the empty text), joined by U+0009 (tab), in UTF-8. Nothing is normalized, not
-/// even by `trim` (which in Rust also removes U+00A0).
+/// even by `trim` (which in Rust also removes U+00A0); the variable cells are
+/// replaced before, by [`canonical_sheet_header`].
 pub fn sheet_header_sha256(cells: &[String]) -> String {
     use sha2::{Digest, Sha256};
     let used = cells
@@ -861,9 +918,15 @@ pub fn sheet_header_sha256(cells: &[String]) -> String {
 }
 
 /// Refuses the worksheet when its header row (`cells`, see
-/// [`sheet_header_sha256`]) does not hash to `expected`.
-pub fn check_sheet_header(source: &str, cells: &[String], expected: &str) -> Result<(), BoxError> {
-    let found = sheet_header_sha256(cells);
+/// [`canonical_sheet_header`] and [`sheet_header_sha256`]) does not hash to
+/// `expected`. Returns the texts of the variable cells found, for the log.
+pub fn check_sheet_header(
+    source: &str,
+    cells: &[String],
+    expected: &str,
+) -> Result<Vec<String>, BoxError> {
+    let (canonical, variable) = canonical_sheet_header(source, cells);
+    let found = sheet_header_sha256(&canonical);
     if found != expected {
         return Err(HeaderMismatch {
             source: source.to_owned(),
@@ -874,7 +937,7 @@ pub fn check_sheet_header(source: &str, cells: &[String], expected: &str) -> Res
         }
         .into());
     }
-    Ok(())
+    Ok(variable)
 }
 
 /// Limits for a CSV read whole into memory.
@@ -1976,6 +2039,116 @@ mod tests {
                 "{changed:?}: {error}"
             );
         }
+    }
+
+    const YEAR_CELL: &str = "COMERCIALIZAÇÃO";
+
+    /// The header of a list with the year column at `position`.
+    fn header_with(year_cell: &str) -> Vec<String> {
+        row(&["SUBSTÂNCIA", "REGISTRO", year_cell, "DESTINAÇÃO COMERCIAL"])
+    }
+
+    fn recorded_hash() -> String {
+        sheet_header_sha256(&row(&[
+            "SUBSTÂNCIA",
+            "REGISTRO",
+            "COMERCIALIZAÇÃO <ano>",
+            "DESTINAÇÃO COMERCIAL",
+        ]))
+    }
+
+    #[test]
+    fn the_year_of_the_commercialization_column_is_not_part_of_the_hash() {
+        let expected = recorded_hash();
+        for year in ["2025", "2026", "1999", "0000", "9999"] {
+            let found = check_sheet_header(
+                "medicines_pmc",
+                &header_with(&format!("{YEAR_CELL} {year}")),
+                &expected,
+            )
+            .unwrap_or_else(|error| panic!("{year}: {error}"));
+            // The year read is returned for the log.
+            assert_eq!(found, [format!("{YEAR_CELL} {year}")]);
+        }
+        // The hash of the header as written is not the recorded one: the
+        // placeholder is what is hashed.
+        assert_ne!(
+            sheet_header_sha256(&header_with("COMERCIALIZAÇÃO 2025")),
+            expected
+        );
+        assert_eq!(
+            sheet_header_sha256(
+                &canonical_sheet_header("medicines_pmc", &header_with("COMERCIALIZAÇÃO 2025")).0
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn only_a_whole_cell_of_the_name_and_four_digits_is_a_year() {
+        let expected = recorded_hash();
+        for refused in [
+            "COMERCIALIZAÇÃO 2025 ",
+            " COMERCIALIZAÇÃO 2025",
+            "COMERCIALIZAÇÃO 2025\u{a0}",
+            "COMERCIALIZAÇÃO\u{a0}2025",
+            "COMERCIALIZAÇÃO  2025",
+            "COMERCIALIZAÇÃO 25",
+            "COMERCIALIZAÇÃO 20255",
+            "COMERCIALIZAÇÃO 202",
+            "COMERCIALIZAÇÃO",
+            "COMERCIALIZAÇÃO ",
+            "COMERCIALIZACAO 2025",
+            "comercialização 2025",
+            "COMERCIALIZAÇÃO 2O25",
+            "COMERCIALIZAÇÃO ٢٠٢٥",
+            "COMERCIALIZAÇÃO 2025/2026",
+            "COMERCIALIZAÇÃO <ano>x",
+            "XCOMERCIALIZAÇÃO 2025",
+        ] {
+            let error = message(check_sheet_header(
+                "medicines_pmc",
+                &header_with(refused),
+                &expected,
+            ));
+            assert!(
+                error.contains("cabeçalho da planilha diferente do esperado"),
+                "{refused:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_year_column_has_to_be_where_it_was_and_only_once() {
+        let expected = recorded_hash();
+        let year = "COMERCIALIZAÇÃO 2026";
+        for moved in [
+            row(&["SUBSTÂNCIA", year, "REGISTRO", "DESTINAÇÃO COMERCIAL"]),
+            row(&["SUBSTÂNCIA", "REGISTRO", "DESTINAÇÃO COMERCIAL", year]),
+            // Two columns of the kind, one of them in place of another column.
+            row(&["SUBSTÂNCIA", year, year, "DESTINAÇÃO COMERCIAL"]),
+            // Two columns of the kind, the recorded one and one more.
+            row(&["SUBSTÂNCIA", "REGISTRO", year, year, "DESTINAÇÃO COMERCIAL"]),
+            row(&["SUBSTÂNCIA", "REGISTRO", year, "DESTINAÇÃO COMERCIAL", year]),
+            // The column absent.
+            row(&["SUBSTÂNCIA", "REGISTRO", "DESTINAÇÃO COMERCIAL"]),
+        ] {
+            assert!(
+                check_sheet_header("medicines_pmc", &moved, &expected).is_err(),
+                "{moved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_pmc_list_has_a_variable_cell() {
+        // Another source gets no canonical cell: the year is part of its hash.
+        let cells = header_with("COMERCIALIZAÇÃO 2025");
+        let (canonical, found) = canonical_sheet_header("dcb", &cells);
+        assert_eq!(canonical, cells);
+        assert!(found.is_empty());
+        assert_eq!(SHEET_HEADER_VARIABLE_CELLS.len(), 1);
+        assert_eq!(SHEET_HEADER_VARIABLE_CELLS[0].0, "medicines_pmc");
     }
 
     #[test]
