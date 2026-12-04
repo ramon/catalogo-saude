@@ -180,8 +180,8 @@ fn normalize_products(rows: Vec<Value>) -> Result<Vec<Value>, Box<dyn std::error
             if registration.is_empty() || product_name.is_empty() {
                 return Err(format!(
                     "Produto MAPA sem nome ou registro: nome=\"{}\", registro=\"{}\"",
-                    log_text(&product_name),
-                    log_text(&registration)
+                    log_text(product_name),
+                    log_text(registration)
                 )
                 .into());
             }
