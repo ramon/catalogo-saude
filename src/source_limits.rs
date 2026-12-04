@@ -261,12 +261,14 @@ pub const ARCHIVE: ZipLimits = ZipLimits {
     max_total_bytes: 512 * MIB,
 };
 
-/// XLSX workbooks (DCB, MAPA and the ANS workbook): 22 entries, 11,5 MB in
-/// total and 4,2 MB in the largest entry.
+/// XLSX workbooks (DCB, MAPA and the ANS workbook). Measured: 22 entries at
+/// most, 11,5 MB in total and 4,15 MB in the largest entry (the shared strings
+/// of the MAPA). Limit: 32 MiB for an entry, which is what bounds the shared
+/// strings that `Xlsx::new` loads whole, and 64 MiB in total.
 pub const WORKBOOK: ZipLimits = ZipLimits {
     max_entries: 1000,
-    max_entry_bytes: 128 * MIB,
-    max_total_bytes: 256 * MIB,
+    max_entry_bytes: 32 * MIB,
+    max_total_bytes: 64 * MIB,
 };
 
 /// Checks the entries of a ZIP archive by decompressing each one without
@@ -338,18 +340,25 @@ pub struct SheetLimits {
     pub max_cells: u64,
     /// Characters of one cell.
     pub max_cell_chars: usize,
+    /// Bytes of text the cells of the whole workbook may hold, counting a
+    /// shared string every time a cell refers to it (reading copies it).
+    pub max_text_bytes: u64,
 }
 
-/// Sheets: 2, 5 and 1 in the DCB, the ANS and the MAPA; boxes of at most
-/// 12.773 rows, 35 columns and 103.220 cells; at most 103.220 non-empty cells.
+/// Measured: 2, 5 and 1 sheets in the DCB, the ANS and the MAPA; boxes of at
+/// most 12.773 rows, 35 columns and 103.220 positions; at most 103.220
+/// non-empty cells; at most 5,02 MB of cell text in a workbook (the MAPA, plus
+/// 1,9 MB of keys). Limits: the box holds what the dense `Range` allocates (about 32
+/// bytes per position), and the text is what reading copies out of the file.
 pub const SHEETS: SheetLimits = SheetLimits {
     max_sheets: 64,
     max_rows: 250_000,
     max_columns: 256,
-    max_box_cells: 10_000_000,
+    max_box_cells: 1_000_000,
     max_cells: 2_000_000,
     // The limit of the Excel itself.
     max_cell_chars: 32_767,
+    max_text_bytes: 64 * MIB,
 };
 
 /// Limits of a workbook: its ZIP container and its sheets.
@@ -386,7 +395,17 @@ pub fn open_xlsx<'a>(
         )
         .into());
     }
-    check_zip(bytes, &limits.zip, source)?;
+    let mut archive = open_zip(bytes, &limits.zip, source)?;
+    // Any other ZIP (an ODS, for one) is not a workbook; `Xlsx::new` would
+    // answer with the name of a missing part.
+    if archive.by_name("xl/workbook.xml").is_err() {
+        return Err(format!(
+            "Fonte {}: formato não suportado (esperado XLSX), o ZIP não tem xl/workbook.xml",
+            log_text(source)
+        )
+        .into());
+    }
+    drop(archive);
     Ok(Xlsx::new(Cursor::new(bytes))?)
 }
 
@@ -396,6 +415,7 @@ pub struct SheetBudget {
     limits: SheetLimits,
     sheets: usize,
     cells: u64,
+    text: ByteBudget,
 }
 
 impl SheetBudget {
@@ -405,11 +425,33 @@ impl SheetBudget {
             limits: *limits,
             sheets: 0,
             cells: 0,
+            text: ByteBudget::new(
+                source,
+                "bytes de texto da pasta de trabalho",
+                limits.max_text_bytes,
+            ),
         }
+    }
+
+    /// Charges `bytes` of text that the caller copies out of the sheets (for
+    /// instance, a column name per row) to the text budget of the workbook.
+    pub fn charge_text(&mut self, bytes: u64, what: &'static str) -> Result<(), BoxError> {
+        self.text.charge_as(bytes, what)
     }
 
     fn exceeded(&self, what: &'static str, found: u64, limit: u64) -> BoxError {
         LimitExceeded::new(&self.source, what, found, limit).into()
+    }
+}
+
+/// The text a cell holds, if it holds text.
+fn cell_text<'v>(value: &'v calamine::DataRef<'_>) -> Option<&'v str> {
+    match value {
+        calamine::DataRef::String(text)
+        | calamine::DataRef::DateTimeIso(text)
+        | calamine::DataRef::DurationIso(text) => Some(text.as_str()),
+        calamine::DataRef::SharedString(text) => Some(text),
+        _ => None,
     }
 }
 
@@ -451,29 +493,21 @@ pub fn read_sheet(
         if budget.cells > limits.max_cells {
             return Err(budget.exceeded("células não vazias", budget.cells, limits.max_cells));
         }
-        let text_length = match value {
-            calamine::DataRef::String(text)
-            | calamine::DataRef::DateTimeIso(text)
-            | calamine::DataRef::DurationIso(text) => Some(text.len()),
-            calamine::DataRef::SharedString(text) => Some(text.len()),
-            _ => None,
-        };
-        // A byte count over the limit may still be a short text in characters.
-        if let Some(length) = text_length.filter(|length| *length > limits.max_cell_chars) {
-            let chars = match value {
-                calamine::DataRef::String(text)
-                | calamine::DataRef::DateTimeIso(text)
-                | calamine::DataRef::DurationIso(text) => text.chars().count(),
-                calamine::DataRef::SharedString(text) => text.chars().count(),
-                _ => length,
-            };
-            if chars > limits.max_cell_chars {
-                return Err(budget.exceeded(
-                    "caracteres em uma célula",
-                    chars as u64,
-                    limits.max_cell_chars as u64,
-                ));
+        if let Some(text) = cell_text(&value) {
+            // A byte count over the limit may still be a short text in characters.
+            if text.len() > limits.max_cell_chars {
+                let chars = text.chars().count();
+                if chars > limits.max_cell_chars {
+                    return Err(budget.exceeded(
+                        "caracteres em uma célula",
+                        chars as u64,
+                        limits.max_cell_chars as u64,
+                    ));
+                }
             }
+            // `Data::from` copies the text, a shared string every time a cell
+            // refers to it.
+            budget.charge_text(text.len() as u64, "bytes de texto da pasta de trabalho")?;
         }
         let (row, column) = cell.get_position();
         first_row = first_row.min(row);
@@ -525,9 +559,14 @@ impl ByteBudget {
     /// Adds `bytes` to what was used (saturating) and fails when the sum is
     /// over the limit; the error carries the sum.
     pub fn charge(&mut self, bytes: u64) -> Result<(), BoxError> {
+        self.charge_as(bytes, self.what)
+    }
+
+    /// `charge`, naming in the error what the bytes are for.
+    pub fn charge_as(&mut self, bytes: u64, what: &'static str) -> Result<(), BoxError> {
         self.used = self.used.saturating_add(bytes);
         if self.used > self.limit {
-            return Err(LimitExceeded::new(&self.source, self.what, self.used, self.limit).into());
+            return Err(LimitExceeded::new(&self.source, what, self.used, self.limit).into());
         }
         Ok(())
     }
@@ -999,6 +1038,7 @@ mod tests {
             max_box_cells: 500,
             max_cells: 6,
             max_cell_chars: 5,
+            max_text_bytes: u64::MAX,
         };
         let run = |items: &[(u32, u32, Fixture)]| {
             let bytes = workbook_cells(&[("P", items)]);
@@ -1041,6 +1081,84 @@ mod tests {
             .map(|column| (0, column % 10, Fixture::Empty))
             .collect::<Vec<_>>();
         assert!(run(&empties).is_ok());
+    }
+
+    #[test]
+    fn read_sheet_charges_every_shared_string_reference() {
+        // One text of 1.000 characters, referred to by 200 cells: 1 KB in the
+        // file's strings, 200 KB once every cell holds its own copy.
+        let text = "x".repeat(1000);
+        let items = (0..200u32)
+            .map(|row| (row, 0, Fixture::Shared(&text)))
+            .collect::<Vec<_>>();
+        let bytes = workbook_cells(&[("P", &items)]);
+        let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+        let limits = SheetLimits {
+            max_text_bytes: 100_000,
+            ..SHEETS
+        };
+        let error = message(read_sheet(
+            &mut book,
+            "P",
+            &mut SheetBudget::new("dcb", &limits),
+        ));
+        assert!(
+            error.contains("bytes de texto da pasta de trabalho") && error.contains("> 100000"),
+            "{error}"
+        );
+        // The production budget holds the same cells.
+        let range = read_sheet(&mut book, "P", &mut production_budget()).unwrap();
+        assert_eq!(range.height(), 200);
+    }
+
+    #[test]
+    fn sheet_budget_charge_text_adds_to_the_cell_text() {
+        let limits = SheetLimits {
+            max_text_bytes: 10,
+            ..SHEETS
+        };
+        let mut budget = SheetBudget::new("mapa", &limits);
+        budget.charge_text(10, "chaves das linhas do MAPA").unwrap();
+        let error = message(budget.charge_text(1, "chaves das linhas do MAPA"));
+        assert!(
+            error.contains("chaves das linhas do MAPA") && error.contains("11 > 10"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn read_sheet_rejects_a_box_over_one_million_positions() {
+        // Within the rows and columns limits (3.907 x 256), but 1.000.192
+        // positions are what the dense range would allocate.
+        let bytes = workbook_cells(&[(
+            "P",
+            &cells(&[(0, 0, Fixture::Text("a")), (3906, 255, Fixture::Text("b"))]),
+        )]);
+        let started = Instant::now();
+        let mut book = open_xlsx(&bytes, "dcb", &WORKBOOK_LIMITS).unwrap();
+        let error = message(read_sheet(&mut book, "P", &mut production_budget()));
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+        assert!(
+            error.contains("linhas x colunas da planilha") && error.contains("1000192 > 1000000"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn open_xlsx_rejects_a_zip_without_workbook() {
+        // An ODS is a ZIP too, and so is any other archive.
+        let ods = small_zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet".to_vec(),
+            ),
+            ("content.xml", b"<office:document-content/>".to_vec()),
+        ]);
+        let error = message(open_xlsx(&ods, "dcb", &WORKBOOK_LIMITS));
+        assert!(
+            error.contains("formato não suportado (esperado XLSX)") && error.contains("dcb"),
+            "{error}"
+        );
     }
 
     #[test]

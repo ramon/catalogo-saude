@@ -1,8 +1,8 @@
 use crate::downloads::{DownloadControl, Manifest, save_source_bytes};
 use crate::log_text::{log_excerpt, log_text};
 use crate::source_limits::{
-    DISCOVERY_LIMIT, SheetBudget, WORKBOOK, WORKBOOK_LIMITS, bounded_bytes, bounded_text,
-    download_limit, open_xlsx, open_zip, read_sheet,
+    DISCOVERY_LIMIT, SheetBudget, SheetLimits, WORKBOOK, WORKBOOK_LIMITS, WorkbookLimits,
+    bounded_bytes, bounded_text, download_limit, open_xlsx, open_zip, read_sheet,
 };
 use calamine::{Data, Reader};
 use chrono::{Duration as ChronoDuration, NaiveDate};
@@ -646,13 +646,21 @@ fn validate_xlsx(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Rows of the first sheet of the export, read within the limits of ADR 0005.
 fn read_xlsx(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let mut workbook = open_xlsx(bytes, SOURCE, &WORKBOOK_LIMITS)?;
+    read_xlsx_with(bytes, &WORKBOOK_LIMITS)
+}
+
+/// `read_xlsx` with explicit limits, for the tests.
+fn read_xlsx_with(
+    bytes: &[u8],
+    limits: &WorkbookLimits,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut workbook = open_xlsx(bytes, SOURCE, limits)?;
     let sheet_name = workbook
         .sheet_names()
         .first()
         .cloned()
         .ok_or("XLSX do MAPA não contém planilhas")?;
-    let mut budget = SheetBudget::new(SOURCE, &WORKBOOK_LIMITS.sheets);
+    let mut budget = SheetBudget::new(SOURCE, &limits.sheets);
     let range = read_sheet(&mut workbook, &sheet_name, &mut budget)?;
     let mut rows = range.rows();
     let header_row = rows.next().ok_or("Planilha do MAPA está vazia")?;
@@ -681,6 +689,15 @@ fn read_xlsx(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
             return Err(format!("XLSX do MAPA sem a coluna de controle {required}").into());
         }
     }
+    // The keys of an object are `String`s, so every row of the output holds a
+    // copy of every header: the copies are charged before they are made.
+    let keys: u64 = headers.iter().map(|header| header.len() as u64).sum();
+    budget.charge_text(
+        (range.height() as u64)
+            .saturating_sub(1)
+            .saturating_mul(keys),
+        "chaves das linhas do MAPA",
+    )?;
     let output = rows
         .filter(|row| row.iter().any(|cell| !matches!(cell, Data::Empty)))
         .map(|row| {
@@ -784,6 +801,42 @@ mod tests {
             error.contains("XLSX válido") && !error.contains('\u{1b}'),
             "{error}"
         );
+    }
+
+    #[test]
+    fn read_xlsx_charges_the_header_keys_of_every_row() {
+        // 64 headers of 1.000 characters and 200 rows: the keys are copied for
+        // every row of the output, 12,8 MB of keys from a few KB of file.
+        let headers = (0..64)
+            .map(|n| match n {
+                0 => "CS_GRUPO_CONTROLE".to_string(),
+                1 => "ST_INSUMO_CONTROLADO_PRODUTO".to_string(),
+                n => format!("{n:0>1000}"),
+            })
+            .collect::<Vec<_>>();
+        let mut cells = headers
+            .iter()
+            .enumerate()
+            .map(|(column, header)| (0, column as u32, Cell::Text(header)))
+            .collect::<Vec<_>>();
+        for row in 1..=200 {
+            cells.push((row, 0, Cell::Text("C1")));
+        }
+        let bytes = workbook_cells(&[("P", &cells)]);
+        let small = WorkbookLimits {
+            sheets: SheetLimits {
+                max_text_bytes: 1_000_000,
+                ..WORKBOOK_LIMITS.sheets
+            },
+            ..WORKBOOK_LIMITS
+        };
+        let error = read_xlsx_with(&bytes, &small).unwrap_err().to_string();
+        assert!(
+            error.contains("chaves das linhas do MAPA") && error.contains("> 1000000"),
+            "{error}"
+        );
+        // With the production budget the same sheet is read.
+        assert_eq!(read_xlsx(&bytes).unwrap().len(), 200);
     }
 
     #[test]
