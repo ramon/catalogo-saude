@@ -72,10 +72,16 @@ pub fn latest_sigtap_url(
         .filter(|entry| entry.name.starts_with("TabelaUnificada_") && entry.name.ends_with(".zip"))
         .max_by(|left, right| left.name.cmp(&right.name))
         .ok_or("Nenhum ZIP TabelaUnificada encontrado no diretório SIGTAP")?;
-    let url = latest
-        .download_url
-        .ok_or_else(|| format!("GitHub não informou URL para {}", latest.name))?;
-    eprintln!("ZIP SIGTAP mais recente: {}", latest.name);
+    let url = latest.download_url.ok_or_else(|| {
+        format!(
+            "GitHub não informou URL para {}",
+            crate::log_text::log_text(&latest.name)
+        )
+    })?;
+    eprintln!(
+        "ZIP SIGTAP mais recente: {}",
+        crate::log_text::log_text(&latest.name)
+    );
     Ok(url)
 }
 

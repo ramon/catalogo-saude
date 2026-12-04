@@ -1,4 +1,5 @@
 use crate::anvisa::get;
+use crate::log_text::log_text;
 use calamine::{Reader, Xlsx};
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
@@ -51,9 +52,10 @@ pub fn normalize_sigtap(
     let table_count = table_names.len();
     for (table_index, t) in table_names.into_iter().enumerate() {
         eprintln!(
-            "SIGTAP: lendo tabela {} de {} ({t})",
+            "SIGTAP: lendo tabela {} de {} ({})",
             table_index + 1,
-            table_count
+            table_count,
+            log_text(&t)
         );
         let layout = read_zip(&mut z, &format!("{t}_layout.txt"))?;
         let layout_text = String::from_utf8_lossy(&layout);
@@ -86,7 +88,11 @@ pub fn normalize_sigtap(
             }
             rows.push(row)
         }
-        eprintln!("SIGTAP: tabela {t} contém {} linhas", rows.len());
+        eprintln!(
+            "SIGTAP: tabela {} contém {} linhas",
+            log_text(&t),
+            rows.len()
+        );
         tables.insert(t, rows);
     }
     let groups = index(&tables, "tb_grupo", "CO_GRUPO");
@@ -115,9 +121,13 @@ pub fn normalize_sigtap(
         }
         let (subgroup, org) = procedure_hierarchy(p)?;
         let group_code = &code[..2];
-        let group_row = groups
-            .get(group_code)
-            .ok_or_else(|| format!("Grupo SIGTAP {group_code} ausente para {code}"))?;
+        let group_row = groups.get(group_code).ok_or_else(|| {
+            format!(
+                "Grupo SIGTAP {} ausente para {}",
+                log_text(group_code),
+                log_text(&code)
+            )
+        })?;
         let subgroup_row = subgroups.get(&subgroup);
         let organization_row = organizations.get(&org);
         all_codes.insert(code.clone());
@@ -241,7 +251,7 @@ fn procedure_hierarchy(
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let code = get(row, "CO_PROCEDIMENTO");
     if code.len() != 10 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("Código SIGTAP inválido: {code}").into());
+        return Err(format!("Código SIGTAP inválido: {}", log_text(&code)).into());
     }
     Ok((code[..4].to_string(), code[..6].to_string()))
 }

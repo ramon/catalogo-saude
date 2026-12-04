@@ -1,6 +1,7 @@
 use crate::downloads::{
     DCB_COLLECTION, DownloadControl, Manifest, fetch, has_preserved_source, latest_dcb_url,
 };
+use crate::log_text::{log_list, log_text};
 use crate::portaria::{PortariaClassifier, normalize_text};
 use calamine::{Data, Range, Reader, open_workbook_auto_from_rs};
 use reqwest::blocking::Client;
@@ -222,11 +223,7 @@ fn locate_list(bytes: &[u8]) -> Result<Candidate, Box<dyn Error>> {
     if candidates.is_empty() {
         return Err(format!(
             "Planilha DCB sem aba com as colunas Nº DCB, denominação, CAS e classificação (abas: {})",
-            sheet_names
-                .iter()
-                .map(|name| log_text(name))
-                .collect::<Vec<_>>()
-                .join(", ")
+            log_list(&sheet_names, |name| log_text(name))
         )
         .into());
     }
@@ -340,28 +337,6 @@ pub fn normalize_dcb(
     Ok((rows, summary))
 }
 
-/// Longest cell text copied into a log line.
-const LOG_TEXT_LIMIT: usize = 80;
-
-/// Makes spreadsheet text safe to print: control characters (such as ESC or
-/// line breaks) are escaped so a cell cannot forge log lines or drive the
-/// terminal, and long values are truncated.
-fn log_text(text: &str) -> String {
-    let mut shown = String::new();
-    for (index, character) in text.chars().enumerate() {
-        if index == LOG_TEXT_LIMIT {
-            shown.push('\u{2026}');
-            break;
-        }
-        if character.is_control() {
-            shown.extend(character.escape_default());
-        } else {
-            shown.push(character);
-        }
-    }
-    shown
-}
-
 /// Log lines summarizing data quality problems of the normalized sheet.
 fn summary_warnings(
     without_number: usize,
@@ -378,11 +353,7 @@ fn summary_warnings(
     if !duplicated.is_empty() {
         warnings.push(format!(
             "DCB: aviso: números DCB repetidos: {}",
-            duplicated
-                .iter()
-                .map(|number| log_text(number))
-                .collect::<Vec<_>>()
-                .join(", ")
+            log_list(duplicated, |number| log_text(number))
         ));
     }
     if empty_classification > 0 {
@@ -393,11 +364,10 @@ fn summary_warnings(
     if !unknown.is_empty() {
         warnings.push(format!(
             "DCB: siglas sem legenda: {}",
-            unknown
-                .iter()
-                .map(|(code, count)| format!("{} ({count})", log_text(code)))
-                .collect::<Vec<_>>()
-                .join(", ")
+            log_list(unknown, |(code, count)| format!(
+                "{} ({count})",
+                log_text(code)
+            ))
         ));
     }
     warnings
@@ -753,17 +723,6 @@ mod tests {
     }
 
     #[test]
-    fn log_text_escapes_control_characters_and_truncates() {
-        assert_eq!(log_text("IFA"), "IFA");
-        assert_eq!(log_text("Ação"), "Ação");
-        assert_eq!(log_text("a\u{1b}[31mb\nc\r"), "a\\u{1b}[31mb\\nc\\r");
-        let long = "x".repeat(200);
-        let shown = log_text(&long);
-        assert_eq!(shown.chars().count(), LOG_TEXT_LIMIT + 1);
-        assert!(shown.ends_with('\u{2026}'));
-    }
-
-    #[test]
     fn warnings_report_empty_classification_and_sanitize_cells() {
         let duplicated = BTreeSet::from(["7\u{1b}[2J".to_string()]);
         let unknown = vec![("Outro\n".to_string(), 2usize)];
@@ -778,6 +737,29 @@ mod tests {
             ]
         );
         assert!(summary_warnings(0, &BTreeSet::new(), 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn warnings_cap_long_lists_of_repeated_numbers_and_codes() {
+        let duplicated = (1..=12).map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        let unknown = (1..=11)
+            .map(|n| (format!("X{n}"), n))
+            .collect::<Vec<(String, usize)>>();
+        let warnings = summary_warnings(0, &duplicated, 0, &unknown);
+        assert!(
+            warnings[0].starts_with(
+                "DCB: aviso: números DCB repetidos: 12 valores, primeiros 10: 1, 10, 11, 12, 2,"
+            ),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1]
+                .starts_with("DCB: siglas sem legenda: 11 valores, primeiros 10: X1 (1), X2 (2)"),
+            "{}",
+            warnings[1]
+        );
+        assert!(!warnings[1].contains("X11"));
     }
 
     #[test]

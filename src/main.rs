@@ -4,6 +4,7 @@ mod clinical;
 mod cosmetics;
 mod dcb;
 mod downloads;
+mod log_text;
 mod mapa;
 mod output;
 mod portaria;
