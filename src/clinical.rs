@@ -2376,86 +2376,122 @@ mod tests {
         assert_eq!(dose_mg(NO_CONCENTRATION), None);
     }
 
-    /// Builds one group of 20.000 registrations, each with its own concentration,
-    /// and checks that it takes linear time. A quadratic build takes minutes.
+    /// Times `build` on inputs of the small and of the large size and fails when the
+    /// time grows much faster than the size. The proof is the ratio between two
+    /// sizes on the same machine, not an absolute time, so it does not depend on the
+    /// speed or on the load of the machine: going from the small to the large size
+    /// (8 times larger) a linear build grows about 8 times and a quadratic one about
+    /// 64 times, and the limit sits at twice the linear growth. Each size keeps its fastest run, which discards the
+    /// noise of a busy machine. Returns the build of the large size.
+    ///
+    /// The proof sees a superlinear step whose cost is comparable to the rest of the
+    /// build (the scan of every key for every member that once made a 20,000 group
+    /// take minutes). A scan of cheap comparisons, such as a linear
+    /// `member_position`, is lost in the cost of the rest and is not caught.
+    ///
+    /// The proof sees a superlinear step whose cost is comparable to the rest of the
+    /// build (the scan of every key for every member that once made a 20,000 group
+    /// take minutes). A scan of cheap comparisons, such as a linear
+    /// `member_position`, is lost in the cost of the rest and is not caught.
+    fn assert_build_grows_linearly(
+        small_size: usize,
+        large_size: usize,
+        rows_of: impl Fn(usize) -> Vec<Value>,
+    ) -> Built {
+        let limit = 2.0 * large_size as f64 / small_size as f64;
+        let rules = load_rules(repository_root()).unwrap();
+        let dcb = dcb();
+        let classifier = classifier();
+        let fastest = |size: usize, runs: usize| {
+            let inputs = rows_of(size).iter().filter_map(project).collect::<Vec<_>>();
+            let mut best = None::<(std::time::Duration, Built)>;
+            for _ in 0..runs {
+                let started = std::time::Instant::now();
+                let built = build(&inputs, &dcb, &classifier, &rules).unwrap();
+                let elapsed = started.elapsed();
+                if best.as_ref().is_none_or(|(time, _)| elapsed < *time) {
+                    best = Some((elapsed, built));
+                }
+            }
+            best.unwrap()
+        };
+        let (small, _) = fastest(small_size, 3);
+        let (large, built) = fastest(large_size, 2);
+        let growth = large.as_secs_f64() / small.as_secs_f64();
+        assert!(
+            growth < limit,
+            "{small_size} -> {large_size} items took {small:?} -> {large:?}, {growth:.1} times (limit {limit})"
+        );
+        built
+    }
+
+    /// One group with a registration per item, each with its own concentration.
     fn assert_large_group_is_built_in_linear_time(ingredient: &str, lists: &[&str]) {
-        let rows = (0..20_000)
-            .map(|index| {
-                medicine(
-                    &format!("registration:{index}"),
-                    &format!("P{index}"),
-                    ingredient,
-                    &["COMPRIMIDO"],
-                    &[],
-                    lists,
-                    &[],
-                    &[(&format!("{} MG", index + 1), "Comprimido")],
-                )
-            })
-            .collect::<Vec<_>>();
-        let started = std::time::Instant::now();
-        let built = build_with(&rows);
-        let elapsed = started.elapsed();
+        let built = assert_build_grows_linearly(500, 4_000, |size| {
+            (0..size)
+                .map(|index| {
+                    medicine(
+                        &format!("registration:{index}"),
+                        &format!("P{index}"),
+                        ingredient,
+                        &["COMPRIMIDO"],
+                        &[],
+                        lists,
+                        &[],
+                        &[(&format!("{} MG", index + 1), "Comprimido")],
+                    )
+                })
+                .collect()
+        });
         assert_eq!(built.groups.len(), 1);
         assert_eq!(
             built.groups[0]["presentations"].as_array().unwrap().len(),
-            20_000
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(20),
-            "building took {elapsed:?}"
+            4_000
         );
     }
 
     #[test]
-    fn a_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+    fn a_group_of_thousands_of_registrations_is_built_in_linear_time() {
         assert_large_group_is_built_in_linear_time("amoxicilina", &[]);
     }
 
     #[test]
-    fn a_dose_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+    fn a_dose_group_of_thousands_of_registrations_is_built_in_linear_time() {
         // Covers the per-presentation vote of a dose group, whose cost is dominated
-        // by `keys_of`. A linear scan in `member_position` (about 2 x 10^8
-        // comparisons at this size) would stay under the limit, so the time limit
-        // does not protect it.
+        // by `keys_of`.
         assert_large_group_is_built_in_linear_time("cloridrato de tramadol", &["A2"]);
     }
 
     #[test]
-    fn a_registration_with_twenty_thousand_distinct_concentrations_is_built_in_linear_time() {
-        let mut offered = (0..20_000)
-            .map(|index| format!("{} MG", index + 1))
-            .collect::<Vec<_>>();
-        // Repeats, with and without padding, must not be published twice.
-        offered.push("5 MG".to_string());
-        offered.push(" 7 MG ".to_string());
-        let presentations = offered
-            .iter()
-            .map(|concentration| (concentration.as_str(), "Comprimido"))
-            .collect::<Vec<_>>();
-        let rows = [medicine(
-            "registration:a",
-            "A",
-            "amoxicilina",
-            &["COMPRIMIDO"],
-            &[],
-            &[],
-            &[],
-            &presentations,
-        )];
-        let started = std::time::Instant::now();
-        let built = build_with(&rows);
-        let elapsed = started.elapsed();
+    fn a_registration_with_thousands_of_distinct_concentrations_is_built_in_linear_time() {
+        let built = assert_build_grows_linearly(1_000, 8_000, |size| {
+            let mut offered = (0..size)
+                .map(|index| format!("{} MG", index + 1))
+                .collect::<Vec<_>>();
+            // Repeats, with and without padding, must not be published twice.
+            offered.push("5 MG".to_string());
+            offered.push(" 7 MG ".to_string());
+            let presentations = offered
+                .iter()
+                .map(|concentration| (concentration.as_str(), "Comprimido"))
+                .collect::<Vec<_>>();
+            vec![medicine(
+                "registration:a",
+                "A",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &presentations,
+            )]
+        });
         let published = built.groups[0]["registrations"][0]["concentrations"]
             .as_array()
             .unwrap();
-        assert_eq!(published.len(), 20_000);
+        assert_eq!(published.len(), 8_000);
         assert_eq!(published[0], "1 MG");
-        assert_eq!(published[19_999], "20000 MG");
-        assert!(
-            elapsed < std::time::Duration::from_secs(20),
-            "building took {elapsed:?}"
-        );
+        assert_eq!(published[7_999], "8000 MG");
     }
 
     #[test]
