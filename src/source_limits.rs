@@ -333,7 +333,8 @@ pub fn check_zip(bytes: &[u8], limits: &ZipLimits, source: &str) -> Result<(), B
     open_zip(bytes, limits, source).map(drop)
 }
 
-/// Opens a ZIP archive already checked by [`check_zip`].
+/// Checks the entries of a ZIP archive as [`check_zip`] does and, if they are
+/// within the limits, opens it for reading.
 pub fn open_zip<'a>(
     bytes: &'a [u8],
     limits: &ZipLimits,
@@ -1119,10 +1120,14 @@ mod tests {
             max_total_bytes: 1000,
         };
         let started = Instant::now();
-        let result = check_zip(&zip, &limits, "dcb");
+        let error = message(check_zip(&zip, &limits, "dcb"));
         assert!(started.elapsed().as_secs_f64() < 1.0);
-        // Either the limit trips or the zip crate refuses the lie; never success.
-        assert!(result.is_err());
+        // The limit trips on what was measured, one byte past it, and not on
+        // the size in the headers.
+        assert!(
+            error.contains("descompactado") && error.contains("1001 > 1000"),
+            "{error}"
+        );
     }
 
     fn cells<'a>(items: &'a [(u32, u32, Fixture<'a>)]) -> Vec<(u32, u32, Fixture<'a>)> {
