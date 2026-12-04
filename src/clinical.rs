@@ -2381,13 +2381,9 @@ mod tests {
     /// sizes on the same machine, not an absolute time, so it does not depend on the
     /// speed or on the load of the machine: going from the small to the large size
     /// (8 times larger) a linear build grows about 8 times and a quadratic one about
-    /// 64 times, and the limit sits at twice the linear growth. Each size keeps its fastest run, which discards the
-    /// noise of a busy machine. Returns the build of the large size.
-    ///
-    /// The proof sees a superlinear step whose cost is comparable to the rest of the
-    /// build (the scan of every key for every member that once made a 20,000 group
-    /// take minutes). A scan of cheap comparisons, such as a linear
-    /// `member_position`, is lost in the cost of the rest and is not caught.
+    /// 64 times, and the limit sits at twice the linear growth. Each size keeps its
+    /// fastest run, which discards the noise of a busy machine. Returns the build of
+    /// the large size.
     ///
     /// The proof sees a superlinear step whose cost is comparable to the rest of the
     /// build (the scan of every key for every member that once made a 20,000 group
