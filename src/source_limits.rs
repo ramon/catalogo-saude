@@ -500,45 +500,173 @@ pub fn read_sheet(
     Ok(Range::from_sparse(cells))
 }
 
+/// Bytes a reader has materialized from a source, against a limit. The units
+/// limits (rows, columns, cells) do not bound memory by themselves: text that
+/// is copied per unit does, so every reader charges what it builds here before
+/// it allocates it (ADR 0005).
+#[derive(Debug)]
+pub struct ByteBudget {
+    source: String,
+    what: &'static str,
+    limit: u64,
+    used: u64,
+}
+
+impl ByteBudget {
+    pub fn new(source: &str, what: &'static str, limit: u64) -> Self {
+        Self {
+            source: source.to_owned(),
+            what,
+            limit,
+            used: 0,
+        }
+    }
+
+    /// Adds `bytes` to what was used (saturating) and fails when the sum is
+    /// over the limit; the error carries the sum.
+    pub fn charge(&mut self, bytes: u64) -> Result<(), BoxError> {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.limit {
+            return Err(LimitExceeded::new(&self.source, self.what, self.used, self.limit).into());
+        }
+        Ok(())
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+}
+
 /// Limits for a CSV read whole into memory.
 #[derive(Clone, Copy, Debug)]
 pub struct CsvLimits {
+    /// Fields of any record, the header included.
     pub max_columns: usize,
-    /// Lines times columns, the number of cells the reader builds.
+    /// Bytes of the header record.
+    pub max_header_bytes: usize,
+    /// Records times columns of the header.
     pub max_cells: u64,
+    /// Estimated bytes the rows take in memory.
+    pub max_materialized_bytes: u64,
 }
 
-/// Medicine and cannabis CSV: 50 columns at most and 11.757.700 cells at most
-/// (235.154 lines of the consultation).
+pub const CSV_AMPLIFICATION: u64 = 4;
+
+/// What one CSV record costs besides its text: the `StringRecord` allocation
+/// and the vector of field ends (approximate, checked against the RSS of the
+/// real sources).
+pub const CSV_ROW_COST: u64 = 160;
+/// What one CSV field costs besides its text: its end index.
+pub const CSV_FIELD_COST: u64 = 8;
+
+/// CSV of the medicines and cannabis.
 pub const CSV: CsvLimits = CsvLimits {
     max_columns: 512,
+    max_header_bytes: 16 * KIB as usize,
     max_cells: 100_000_000,
+    max_materialized_bytes: 0,
 };
 
-/// Checks the shape of a CSV before the rows are built. The lines are counted
-/// by their line feeds, which overestimates when a quoted field has line
-/// breaks: the error is on the safe side.
-pub fn check_csv_shape(
-    bytes: &[u8],
-    columns: usize,
+/// Limits of the CSV of `source`: the budget of bytes is
+/// [`CSV_AMPLIFICATION`] times the byte limit of the source.
+pub fn csv_limits(source: &str) -> CsvLimits {
+    CsvLimits {
+        max_materialized_bytes: CSV_AMPLIFICATION * download_limit(source),
+        ..CSV
+    }
+}
+
+/// What [`scan_csv`] counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CsvShape {
+    /// Non-empty records, the header included.
+    pub records: u64,
+    /// Fields of the header record.
+    pub header_columns: usize,
+}
+
+/// Counts the records and the fields of a CSV and checks them against the
+/// limits, without keeping anything. It runs the same state machine as the
+/// `csv::Reader` that will read the rows (`csv_core`, same delimiter, quote and
+/// terminator), over the same bytes, so a line end that the reader understands
+/// (`\n`, `\r` or `\r\n`) is counted here too, and a field is counted once
+/// however long it is. It stops at the first excess: the 513th field of any
+/// record (the header included), a header over `max_header_bytes`, or more
+/// records times header columns than `max_cells`.
+pub fn scan_csv(
+    decoded: &[u8],
+    delimiter: u8,
     limits: &CsvLimits,
     source: &str,
-) -> Result<(), BoxError> {
-    if columns > limits.max_columns {
-        return Err(LimitExceeded::new(
-            source,
-            "colunas do cabeçalho",
-            columns as u64,
-            limits.max_columns as u64,
-        )
-        .into());
+) -> Result<CsvShape, BoxError> {
+    use csv_core::ReadFieldResult;
+    let mut reader = csv_core::ReaderBuilder::new().delimiter(delimiter).build();
+    // The text of the fields is read and dropped: only the structure matters.
+    let mut sink = [0u8; 64 * 1024];
+    let mut input = decoded;
+    let mut shape = CsvShape {
+        records: 0,
+        header_columns: 0,
+    };
+    let mut fields = 0usize;
+    let mut empty_reads = 0;
+    loop {
+        let (result, consumed, _) = reader.read_field(input, &mut sink);
+        input = &input[consumed..];
+        let in_header = shape.records == 0;
+        match result {
+            ReadFieldResult::End => break,
+            ReadFieldResult::InputEmpty => {
+                // An empty input tells the reader that the data ended; it
+                // answers with the last field or with `End`.
+                empty_reads += 1;
+                if empty_reads > 2 {
+                    break;
+                }
+            }
+            ReadFieldResult::OutputFull => {}
+            ReadFieldResult::Field { record_end } => {
+                fields += 1;
+                if fields > limits.max_columns {
+                    return Err(LimitExceeded::new(
+                        source,
+                        "campos em um registro",
+                        fields as u64,
+                        limits.max_columns as u64,
+                    )
+                    .into());
+                }
+                if record_end {
+                    shape.records += 1;
+                    if shape.records == 1 {
+                        shape.header_columns = fields;
+                    }
+                    fields = 0;
+                    let cells = shape.records.saturating_mul(shape.header_columns as u64);
+                    if cells > limits.max_cells {
+                        return Err(LimitExceeded::new(
+                            source,
+                            "registros x colunas",
+                            cells,
+                            limits.max_cells,
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        let header_bytes = decoded.len() - input.len();
+        if in_header && header_bytes > limits.max_header_bytes {
+            return Err(LimitExceeded::new(
+                source,
+                "bytes do cabeçalho",
+                header_bytes as u64,
+                limits.max_header_bytes as u64,
+            )
+            .into());
+        }
     }
-    let lines = bytes.iter().filter(|byte| **byte == b'\n').count() as u64 + 1;
-    let cells = lines.saturating_mul(columns as u64);
-    if cells > limits.max_cells {
-        return Err(LimitExceeded::new(source, "linhas x colunas", cells, limits.max_cells).into());
-    }
-    Ok(())
+    Ok(shape)
 }
 
 /// Limits for a CSV read line by line.
@@ -975,32 +1103,55 @@ mod tests {
     }
 
     #[test]
-    fn check_csv_shape_rejects_columns_and_cells() {
+    fn byte_budget_charges_saturating_and_reports_used() {
+        let mut budget = ByteBudget::new("medicines_open", "bytes materializados", 10);
+        budget.charge(4).unwrap();
+        assert_eq!(budget.used(), 4);
+        budget.charge(6).unwrap();
+        assert_eq!(budget.used(), 10);
+        let error = message(budget.charge(1));
+        assert!(
+            error.contains("Fonte medicines_open")
+                && error.contains("bytes materializados")
+                && error.contains("11 > 10"),
+            "{error}"
+        );
+        // A sum past u64 saturates instead of wrapping around to a small value.
+        let error = message(budget.charge(u64::MAX));
+        assert!(error.contains(&format!("{} > 10", u64::MAX)), "{error}");
+    }
+
+    #[test]
+    fn scan_csv_stops_at_the_first_excess() {
         let limits = CsvLimits {
             max_columns: 4,
-            max_cells: 20,
+            max_header_bytes: 64,
+            max_cells: 12,
+            max_materialized_bytes: u64::MAX,
         };
-        let csv = b"a;b;c\n1;2;3\n4;5;6\n";
-        assert!(check_csv_shape(csv, 3, &limits, "medicines_open").is_ok());
-        let error = message(check_csv_shape(csv, 5, &limits, "medicines_open"));
+        let scan = |csv: &[u8]| scan_csv(csv, b';', &limits, "cannabis");
+        assert_eq!(
+            scan(b"a;b;c\n1;2;3\n4;5;6\n").unwrap(),
+            CsvShape {
+                records: 3,
+                header_columns: 3
+            }
+        );
+        // The header too is held to the columns, before its record ends.
+        let error = message(scan(b"a;b;c;d;e;f;g;h\n"));
         assert!(
-            error.contains("colunas do cabeçalho") && error.contains("5 > 4"),
+            error.contains("campos em um registro") && error.contains("5 > 4"),
             "{error}"
         );
-        // Four line feeds, five lines of four columns.
-        let error = message(check_csv_shape(
-            b"\n\n\n\n",
-            4,
-            &CsvLimits {
-                max_cells: 19,
-                ..limits
-            },
-            "medicines_open",
-        ));
+        // Four records of three columns: twelve cells fit, thirteen do not.
+        assert!(scan(b"a;b;c\n1;2;3\n4;5;6\n7;8;9\n").is_ok());
+        let error = message(scan(b"a;b;c\n1;2;3\n4;5;6\n7;8;9\n0;0;0\n"));
         assert!(
-            error.contains("linhas x colunas") && error.contains("20 > 19"),
+            error.contains("registros x colunas") && error.contains("15 > 12"),
             "{error}"
         );
+        let error = message(scan(format!("a;{}\n", "b".repeat(100)).as_bytes()));
+        assert!(error.contains("bytes do cabeçalho"), "{error}");
     }
 
     #[test]

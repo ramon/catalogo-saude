@@ -1,6 +1,8 @@
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
-use crate::source_limits::{CSV, CsvLimits, check_csv_shape};
+use crate::source_limits::{
+    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, csv_limits, scan_csv,
+};
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -9,19 +11,54 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::Path,
+    rc::Rc,
 };
 
 fn decode(bytes: &[u8]) -> String {
     WINDOWS_1252.decode(bytes).0.into_owned()
 }
-/// Rows of a CSV source, each a map from the header to the trimmed field. The
-/// shape is checked against the limits of `source` before any row is built.
+/// A CSV record with the header it was read under. The header is shared by
+/// all the rows of a source (an index from column name to position), so a row
+/// costs its text and one index per field, not one copy of every column name.
+pub(crate) struct CsvRow {
+    header: Rc<HashMap<String, usize>>,
+    record: csv::StringRecord,
+}
+
+/// Read access to the fields of a row by column name.
+pub(crate) trait Fields {
+    fn field(&self, key: &str) -> Option<&str>;
+}
+
+impl Fields for CsvRow {
+    fn field(&self, key: &str) -> Option<&str> {
+        self.header
+            .get(key)
+            .map(|&index| self.record.get(index).unwrap_or(""))
+    }
+}
+
+impl Fields for HashMap<String, String> {
+    fn field(&self, key: &str) -> Option<&str> {
+        self.get(key).map(String::as_str)
+    }
+}
+
+impl<T: Fields> Fields for Rc<T> {
+    fn field(&self, key: &str) -> Option<&str> {
+        self.as_ref().field(key)
+    }
+}
+
+/// Rows of a CSV source: each has its fields trimmed, and `get` gives the
+/// field of a column. The shape and the memory are checked against the limits
+/// of `source` before any row is built.
 fn csv_rows(
     bytes: &[u8],
     delimiter: u8,
     source: &str,
-) -> Result<Vec<HashMap<String, String>>, Box<dyn std::error::Error>> {
-    csv_rows_with(bytes, delimiter, source, &CSV)
+) -> Result<Vec<CsvRow>, Box<dyn std::error::Error>> {
+    csv_rows_with(bytes, delimiter, source, &csv_limits(source))
 }
 
 fn csv_rows_with(
@@ -29,34 +66,65 @@ fn csv_rows_with(
     delimiter: u8,
     source: &str,
     limits: &CsvLimits,
-) -> Result<Vec<HashMap<String, String>>, Box<dyn std::error::Error>> {
+) -> Result<Vec<CsvRow>, Box<dyn std::error::Error>> {
+    csv_rows_measured(bytes, delimiter, source, limits).map(|(rows, _)| rows)
+}
+
+/// `csv_rows_with` and the bytes it estimated for the rows.
+fn csv_rows_measured(
+    bytes: &[u8],
+    delimiter: u8,
+    source: &str,
+    limits: &CsvLimits,
+) -> Result<(Vec<CsvRow>, u64), Box<dyn std::error::Error>> {
+    let mut budget = ByteBudget::new(
+        source,
+        "bytes materializados (estimativa)",
+        limits.max_materialized_bytes,
+    );
+    // Windows-1252 becomes UTF-8 in at most three bytes per byte over 0x7F.
+    // Charged before the text is decoded.
+    let non_ascii = bytes.iter().filter(|byte| **byte >= 0x80).count() as u64;
+    budget.charge(bytes.len() as u64 + 2 * non_ascii)?;
     let decoded = decode(bytes).into_bytes();
+    // Counted by the state machine of the reader that builds the rows, over
+    // the same bytes.
+    let shape = scan_csv(&decoded, delimiter, limits, source)?;
+    // The text the records hold, their fixed cost and their field indexes.
+    budget.charge(
+        decoded.len() as u64
+            + shape.records * CSV_ROW_COST
+            + shape.records * shape.header_columns as u64 * CSV_FIELD_COST,
+    )?;
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
         .from_reader(decoded.as_slice());
-    let headers = reader
-        .headers()?
-        .iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    check_csv_shape(&decoded, headers.len(), limits, source)?;
-    reader
+    let mut header = HashMap::new();
+    for (index, name) in reader.headers()?.iter().enumerate() {
+        // A repeated name keeps its last column.
+        header.insert(name.to_string(), index);
+    }
+    let columns = reader.headers()?.len();
+    let header = Rc::new(header);
+    let rows = reader
         .records()
         .map(|result| {
-            let rec = result?;
-            Ok(headers
-                .iter()
-                .enumerate()
-                .map(|(i, h)| (h.clone(), rec.get(i).unwrap_or("").trim().to_string()))
-                .collect())
+            let mut record = result?;
+            record.truncate(columns);
+            record.trim();
+            Ok(CsvRow {
+                header: Rc::clone(&header),
+                record,
+            })
         })
-        .collect()
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    Ok((rows, budget.used()))
 }
-pub(crate) fn get(row: &HashMap<String, String>, key: &str) -> String {
-    row.get(key).cloned().unwrap_or_default()
+pub(crate) fn get(row: &impl Fields, key: &str) -> String {
+    row.field(key).unwrap_or("").to_owned()
 }
-fn medicine_source_identifier(row: &HashMap<String, String>) -> String {
+fn medicine_source_identifier(row: &CsvRow) -> String {
     let process = get(row, "NU_PROCESSO");
     if !process.is_empty() {
         return format!("process:{}", normalized_id(&process));
@@ -267,22 +335,23 @@ pub fn normalize_medicines(
         consult_rows.len(),
         price_rows.len()
     );
-    let mut open_by_id: HashMap<String, Vec<HashMap<String, String>>> = HashMap::new();
+    let mut open_by_id: HashMap<String, Vec<Rc<CsvRow>>> = HashMap::new();
     for r in open_rows {
+        let r = Rc::new(r);
         for k in ["NUMERO_PROCESSO", "NUMERO_REGISTRO_PRODUTO"] {
             let id = get(&r, k);
             if !id.is_empty() {
                 open_by_id
                     .entry(normalized_id(&id))
                     .or_default()
-                    .push(r.clone());
+                    .push(Rc::clone(&r));
             }
         }
     }
     let mappings = load_anvisa_mappings(root)?;
     let portaria_classifier = PortariaClassifier::new(portaria_lists);
     let description_expander = PresentationDescriptionExpander::load(root)?;
-    let mut by_product: BTreeMap<String, Vec<HashMap<String, String>>> = BTreeMap::new();
+    let mut by_product: BTreeMap<String, Vec<CsvRow>> = BTreeMap::new();
     for r in consult_rows {
         let id = medicine_source_identifier(&r);
         by_product.entry(id).or_default().push(r);
@@ -336,7 +405,8 @@ pub fn normalize_medicines(
         let matching = [process.as_str(), reg.as_str()]
             .iter()
             .filter(|id| !id.is_empty())
-            .find_map(|id| open_by_id.get(&normalized_id(id)).and_then(|v| v.first()));
+            .find_map(|id| open_by_id.get(&normalized_id(id)).and_then(|v| v.first()))
+            .map(Rc::as_ref);
         let mut therapeutic_classes = BTreeSet::new();
         for row in &rows {
             let matched_rows = [get(row, "NU_PROCESSO"), get(row, "NU_REGISTRO_PRODUTO")]
@@ -583,6 +653,24 @@ pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_limits::scan_csv;
+
+    /// Limits with room everywhere but where a test squeezes them.
+    fn roomy_limits() -> CsvLimits {
+        CsvLimits {
+            max_columns: 512,
+            max_header_bytes: 16 * 1024,
+            max_cells: 100_000_000,
+            max_materialized_bytes: u64::MAX,
+        }
+    }
+
+    fn error_of(csv: &[u8], source: &str, limits: &CsvLimits) -> String {
+        match csv_rows_with(csv, b';', source, limits) {
+            Ok(rows) => panic!("expected an error, got {} rows", rows.len()),
+            Err(error) => error.to_string(),
+        }
+    }
 
     #[test]
     fn csv_rows_rejects_inflated_shape_before_parsing() {
@@ -594,27 +682,24 @@ mod tests {
         let line = ";".repeat(49);
         let csv = format!("{columns}\n{}", format!("{line}\n").repeat(1000));
         let limits = CsvLimits {
-            max_columns: 512,
             max_cells: 10_000,
+            ..roomy_limits()
         };
-        let error = csv_rows_with(csv.as_bytes(), b';', "medicines_consultation", &limits)
-            .unwrap_err()
-            .to_string();
+        let error = error_of(csv.as_bytes(), "medicines_consultation", &limits);
+        // It stops at the 201st record of 50 columns, not at the end.
         assert!(
             error.contains("Fonte medicines_consultation")
-                && error.contains("linhas x colunas")
-                && error.contains("50100 > 10000"),
+                && error.contains("registros x colunas")
+                && error.contains("10050 > 10000"),
             "{error}"
         );
         let wide = CsvLimits {
             max_columns: 49,
             ..limits
         };
-        let error = csv_rows_with(csv.as_bytes(), b';', "cannabis", &wide)
-            .unwrap_err()
-            .to_string();
+        let error = error_of(csv.as_bytes(), "cannabis", &wide);
         assert!(
-            error.contains("colunas do cabeçalho") && error.contains("50 > 49"),
+            error.contains("campos em um registro") && error.contains("50 > 49"),
             "{error}"
         );
         let roomy = CsvLimits {
@@ -627,6 +712,245 @@ mod tests {
                 .len(),
             1000
         );
+    }
+
+    #[test]
+    fn csv_rows_rejects_cr_terminated_inflation() {
+        // 512 columns and 2.000 records ended by a lone CR: the lines were
+        // counted by line feeds, so this was one line to the old check.
+        let columns = (0..512)
+            .map(|n| format!("C{n}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let row = vec!["1"; 512].join(";");
+        let csv = format!("{columns}\r{}", format!("{row}\r").repeat(2000));
+        let limits = CsvLimits {
+            max_cells: 10_000,
+            ..roomy_limits()
+        };
+        let error = error_of(csv.as_bytes(), "medicines_open", &limits);
+        assert!(
+            error.contains("registros x colunas") && error.contains("> 10000"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn csv_rows_rejects_a_wide_header_before_the_parser_builds_it() {
+        // 1 MiB of separators is a header of a million empty columns; with the
+        // production limits it fails at the 513th, not after the parser built
+        // them (about 42 bytes of memory per byte of header).
+        let csv = ";".repeat(1024 * 1024);
+        let started = std::time::Instant::now();
+        let error = error_of(
+            csv.as_bytes(),
+            "medicines_consultation",
+            &csv_limits("medicines_consultation"),
+        );
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+        assert!(
+            error.contains("campos em um registro") && error.contains("513 > 512"),
+            "{error}"
+        );
+        // A header of few columns but 20 KiB of text.
+        let long = format!("A;{}\n1;2\n", "B".repeat(20 * 1024));
+        let error = error_of(long.as_bytes(), "cannabis", &csv_limits("cannabis"));
+        assert!(error.contains("bytes do cabeçalho"), "{error}");
+    }
+
+    #[test]
+    fn csv_rows_rejects_a_wide_record_after_a_valid_header() {
+        let wide = vec!["x"; 600].join(";");
+        let csv = format!("A;B;C\n1;2;3\n{wide}\n");
+        let error = error_of(csv.as_bytes(), "cannabis", &csv_limits("cannabis"));
+        assert!(
+            error.contains("campos em um registro") && error.contains("513 > 512"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn csv_rows_budget_rejects_tiny_row_amplification() {
+        // One column and many records of two bytes: small input, but every
+        // record costs a fixed amount of memory.
+        let csv = format!("A\n{}", "1\n".repeat(50_000));
+        let limits = CsvLimits {
+            max_materialized_bytes: 300_000,
+            ..roomy_limits()
+        };
+        let error = error_of(csv.as_bytes(), "cannabis", &limits);
+        assert!(
+            error.contains("bytes materializados") && error.contains("> 300000"),
+            "{error}"
+        );
+        let roomy = CsvLimits {
+            max_materialized_bytes: 50_000 * 200,
+            ..limits
+        };
+        assert_eq!(
+            csv_rows_with(csv.as_bytes(), b';', "cannabis", &roomy)
+                .unwrap()
+                .len(),
+            50_000
+        );
+    }
+
+    /// The reading of the rows before the header was shared: a map from the
+    /// header to the trimmed field of each record. `csv_rows` has to give the
+    /// same value for every key.
+    fn reference_rows(decoded: &[u8]) -> Vec<HashMap<String, String>> {
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(b';')
+            .flexible(true)
+            .from_reader(decoded);
+        let headers = reader
+            .headers()
+            .unwrap()
+            .iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        reader
+            .records()
+            .map(|result| {
+                let rec = result.unwrap();
+                headers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| (h.clone(), rec.get(i).unwrap_or("").trim().to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn csv_rows_match_the_hashmap_reference() {
+        let cases: &[&str] = &[
+            // Repeated header: the last column wins, as in the map.
+            "A;B;A\n1;2;3\n4;5;6\n",
+            // Short and long records, empty lines and Windows line ends.
+            "A;B;C\r\n1;2\r\n\r\n4;5;6;7;8\r\n;;\r\n",
+            // Unicode spaces and tabs around fields, quotes with line breaks.
+            "A;B\n\u{a0}x\u{a0};\t y \t\n\"a\nb\";\"c;d\"\n",
+            // A lone CR as terminator and a quote that opens in the middle.
+            "A;B\r1;2\rx\"y;z\r",
+            // Header only, no final line end, and accented text.
+            "A;B",
+            "NOME;AÇÃO\nCafé;Não\n",
+        ];
+        for case in cases {
+            // Windows-1252 text, like the sources, decoded the way csv_rows does.
+            let bytes = WINDOWS_1252.encode(case).0.into_owned();
+            let rows = csv_rows_with(&bytes, b';', "cannabis", &roomy_limits()).unwrap();
+            let expected = reference_rows(decode(&bytes).as_bytes());
+            assert_eq!(rows.len(), expected.len(), "{case:?}");
+            let keys = ["A", "B", "C", "NOME", "AÇÃO", "ABSENT", ""];
+            for (row, wanted) in rows.iter().zip(&expected) {
+                for key in keys {
+                    assert_eq!(
+                        get(row, key),
+                        wanted.get(key).cloned().unwrap_or_default(),
+                        "{case:?} key {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the real sources of CATALOGO_REAL_SOURCES"]
+    fn csv_rows_match_the_reference_on_real_sources() {
+        let folder = std::env::var("CATALOGO_REAL_SOURCES")
+            .expect("set CATALOGO_REAL_SOURCES to a folder with the preserved sources");
+        let mut compared = 0;
+        for source in [
+            "cannabis",
+            "medicines_prices",
+            "medicines_open",
+            "medicines_consultation",
+        ] {
+            let path = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!("{source}-"))
+                })
+                .unwrap_or_else(|| panic!("{source} not in {folder}"));
+            let bytes = std::fs::read(&path).unwrap();
+            let limits = csv_limits(source);
+            let (rows, estimate) = csv_rows_measured(&bytes, b';', source, &limits).unwrap();
+            let decoded = decode(&bytes);
+            // The old shape, one row at a time so that it does not take the
+            // memory the shared header saves.
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(b';')
+                .flexible(true)
+                .from_reader(decoded.as_bytes());
+            let headers = reader
+                .headers()
+                .unwrap()
+                .iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let mut count = 0;
+            for (index, result) in reader.records().enumerate() {
+                let rec = result.unwrap();
+                let row = &rows[index];
+                for (i, header) in headers.iter().enumerate() {
+                    // The last column of a repeated name wins in both.
+                    let expected = rec.get(i).unwrap_or("").trim();
+                    if headers.iter().rposition(|other| other == header) == Some(i) {
+                        assert_eq!(get(row, header), expected, "{source} row {index} {header}");
+                    }
+                }
+                count += 1;
+            }
+            assert_eq!(count, rows.len(), "{source}");
+            eprintln!(
+                "{source}: {} bytes, {} rows, {} columns, estimate {} bytes, budget {} ({:.2}x the estimate)",
+                bytes.len(),
+                rows.len(),
+                headers.len(),
+                estimate,
+                limits.max_materialized_bytes,
+                limits.max_materialized_bytes as f64 / estimate as f64
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 4);
+    }
+
+    #[test]
+    fn scan_csv_counts_like_the_csv_reader_of_csv_rows() {
+        // A field bigger than the scanner buffer is one field, not many.
+        let big = format!("A;B\n{};2\n", "x".repeat(200 * 1024));
+        let cases: Vec<Vec<u8>> = vec![
+            b"A;B\n1;2\n3;4\n".to_vec(),
+            b"A;B\r\n1;2\r\n\r\n3;4".to_vec(),
+            b"A;B\r1;2\r3;4\r".to_vec(),
+            b"A;B\n\"x\ny\";\"z\r\nw\"\n\n\n1;2\n".to_vec(),
+            // A UTF-8 BOM followed by a quote: after the decoding of the
+            // source it is three characters, and the quote still opens a field.
+            b"\xef\xbb\xbf\"A\";B\n1;2\n".to_vec(),
+            big.into_bytes(),
+            Vec::new(),
+            b"\n\n".to_vec(),
+        ];
+        for case in cases {
+            let decoded = decode(&case);
+            let shape = scan_csv(decoded.as_bytes(), b';', &roomy_limits(), "cannabis").unwrap();
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(b';')
+                .flexible(true)
+                .from_reader(decoded.as_bytes());
+            let header_columns = reader.headers().unwrap().len();
+            let data_records = reader.records().count() as u64;
+            assert_eq!(shape.header_columns, header_columns, "{case:?}");
+            let header_records = u64::from(header_columns > 0);
+            assert_eq!(shape.records, data_records + header_records, "{case:?}");
+        }
     }
 
     #[test]
