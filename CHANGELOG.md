@@ -29,7 +29,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   pelo nome que o calamine procura (barra invertida como `/`, minúsculas):
   `sharedStrings.xml` em qualquer pasta e caixa tem teto próprio (32 MiB nas
   planilhas comuns e 20 MiB na lista PMC, que mede 8.891.810 B); qualquer parte
-  que não seja aba (`workbook.xml`, `styles.xml`, relações) tem 32 MiB; nomes
+  que não seja aba (`workbook.xml`, `styles.xml`, relações) tem 32 MiB nas
+  planilhas comuns e 4 MiB na lista PMC (a maior real tem 10.525 B); nomes
   que só diferem por caixa ou barra recusam a planilha; os elementos `sheet`
   declarados no `workbook.xml` são contados antes da abertura (64 nas planilhas
   comuns, 4 na lista PMC).
@@ -129,8 +130,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   - Campos novos do produto: `process_number` e `authorization_type`. Nome,
     empresa, CNPJ, categoria e tipo de produto passam a vir da consulta (nomes
     deixam de ser maiúsculos e cortados em 70 caracteres).
-  - O catálogo clínico copia `pmc` e `hospital_restricted` no lugar de
-    `maximum_price`, e usa os identificadores novos nos registros e itens.
+  - O catálogo clínico copia `pmc` (campo novo de preço) e
+    `hospital_restricted`; o `maximum_price` (PF 18%) saiu sem equivalente. Os
+    registros e itens usam os identificadores novos.
     Como as apresentações mudam, a sugestão SNCR e as regras de dose de alguns
     grupos mudam com elas, e o conjunto de grupos troca: dos 3.957 da base, 374
     `key` deixam de existir e 736 são novas (3.583 nos dois, com o mesmo `id`);
