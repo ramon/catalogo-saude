@@ -162,6 +162,22 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   medicamentos e para a DCB obtidas pelo catálogo `clinical_medicines`. Uma
   planilha com células esparsas nos cantos opostos (cerca de 17 bilhões de
   posições na alocação densa) falha em menos de um segundo.
+- Cabeçalho dos CSVs conferido por SHA-256: o código guarda só o hash da linha
+  de cabeçalho (sem BOM e sem terminador, texto já decodificado) de
+  `medicines_consultation`, `medicines_open`, `medicines_prices`, `cannabis`,
+  `cosmetics` e dos layouts do SIGTAP. Se diferir, a fonte é recusada e o
+  catálogo falha com a fonte, o hash esperado, o encontrado e o que fazer
+  (revisar o código e atualizar o hash em `src/source_limits.rs`). A regra não
+  pega linhas duplicadas.
+- Portaria 344: aninhamento de `p`/`tr` limitado a 16 elementos e orçamento de
+  16 MiB para o texto dos blocos, cobrado texto a texto (tabelas aninhadas
+  copiavam o texto por nível: 200 KB levavam 167 MB e 3,9 s). A saída com a
+  Portaria real é idêntica.
+- O orçamento de bytes materializados cobre a leitura das fontes, não a
+  normalização (junção produto × preço dos medicamentos e cópias do SIGTAP,
+  que ficam para a tarefa 2026-12-04-limites-normalizacao): não há pior caso
+  garantido para essas etapas. O orçamento dos medicamentos (4× o teto) deixa
+  só 1,19 a 1,32 vez de folga sobre um arquivo de 2× o tamanho de referência.
 - Teto de bytes dos arquivos de medicamentos em 2× o tamanho de 2026-12-04
   (`TA_CONSULTA_MEDICAMENTOS` 115.190.840 B, `DADOS_ABERTOS_MEDICAMENTOS`
   46.158.347 B, `TA_PRECOS_MEDICAMENTOS` 10.671.353 B): 220, 89 e 21 MiB. Acima

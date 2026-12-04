@@ -147,17 +147,17 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     // of 2026-11-11 (114,9 MB, 46,1 MB and 10,7 MB) fit.
     (
         "medicines_consultation",
-        twice_in_mib(115_190_840),
+        twice_in_mib(REFERENCE_2026_12_04_CONSULTATION.bytes),
         Some(REFERENCE_2026_12_04_CONSULTATION),
     ),
     (
         "medicines_open",
-        twice_in_mib(46_158_347),
+        twice_in_mib(REFERENCE_2026_12_04_OPEN.bytes),
         Some(REFERENCE_2026_12_04_OPEN),
     ),
     (
         "medicines_prices",
-        twice_in_mib(10_671_353),
+        twice_in_mib(REFERENCE_2026_12_04_PRICES.bytes),
         Some(REFERENCE_2026_12_04_PRICES),
     ),
     // 2,2 MB, 1,1 MB and 1,3 MB
