@@ -165,7 +165,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - O texto de fontes copiado para logs e erros escapa também os caracteres de
   formato (bidirecionais, largura zero, BOM, hífen condicional) e os separadores
   de linha e de parágrafo (U+2028, U+2029), além dos de controle. Listas de
-  aviso mostram no máximo 10 itens (`N valores, primeiros 10: …`).
+  aviso mostram no máximo 10 itens (`N valores, primeiros 10: …`). A mensagem de falha de cada catálogo (log e `catalog_errors` do manifesto) passa pelo mesmo escape, sem truncar, e o `download_url` do SIGTAP é usado na forma interpretada pela `Url`.
 
 ## [0.5.1] - 2026-10-31
 
