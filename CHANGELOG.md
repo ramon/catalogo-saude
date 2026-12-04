@@ -21,8 +21,10 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   a coluna `COMERCIALIZAÇÃO <ano>` é uma célula variável declarada: o ano não
   entra no hash (a virada do ano não derruba `medicines`) e vai para o log. O
   preço é lido no formato brasileiro, com o ponto só como separador de milhar,
-  e vale se for finito e estiver entre R$ 0 e R$ 50 milhões; os outros valores
-  não vazios viram `null` e são contados no aviso do log. Uma lista baixada e
+  direto do texto para um inteiro em centavos (`1.927,21` é `192721`), e vale
+  se estiver entre R$ 0 e R$ 50 milhões (5.000.000.000 centavos); os outros
+  valores não vazios (inclusive com mais de duas casas decimais) viram `null` e
+  são contados no aviso do log. Uma lista baixada e
   recusada sai do `download-control.json`, para o `--reuse-sources` seguinte
   não a reutilizar como a mais nova.
 - Todo XLSX (DCB, MAPA, ANS e a lista PMC) tem as entradas do ZIP classificadas
@@ -114,7 +116,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     prefixo e sem completar zeros (um registro de tamanho diferente de 9 fica
     como publicado e sem apresentações). `maximum_price` (PF 18%) sai sem
     equivalente: o `pmc` é outro preço (o preço máximo ao consumidor), não o
-    PF, e o PF não é publicado. Entra o
+    PF, e o PF não é publicado. **O preço é um inteiro em centavos**
+    (`"1927,21"` na lista é `192721` no JSON; o antigo `maximum_price` era um
+    decimal em reais, e quem lê o `pmc` divide por 100 para ter reais). Entra o
     objeto `pmc` com as 26 alíquotas (`without_taxes`, `icms_0` a `icms_23`
     com as variantes `_alc`), `null` quando vazio (apresentações hospitalares:
     todas `null`). Entram `additional_eans` e `icms_exempt`;
