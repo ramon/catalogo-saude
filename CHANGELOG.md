@@ -139,19 +139,39 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Segurança
 
-- Tetos de tamanho e de forma para toda fonte externa (ADR 0005): bytes por
-  fonte no download, na reutilização e nas páginas de descoberta; ZIP medido
-  pela descompactação real (entradas, bytes por entrada e total), não pelo
-  tamanho declarado; planilhas lidas célula a célula, com teto de linhas,
-  colunas, linhas × colunas, células e caracteres por célula, antes da
-  alocação densa; CSV com teto de colunas e de linhas × colunas; cosméticos com
-  teto de bytes por linha, linhas e colunas; SIGTAP com teto de colunas de
-  layout e de células. Uma fonte acima do teto falha só no catálogo dela, sem
-  nova tentativa, com a mensagem `Fonte <fonte>: <o quê> excede o teto
+- Tetos de tamanho e de forma para toda fonte externa (ADR 0005), com um
+  orçamento de bytes materializados em cada leitor, porque tetos de unidades
+  não bastam (arquivos de 10 KB a 1 MB chegavam a gigabytes quando o texto era
+  copiado por unidade): bytes por fonte no download, na reutilização e nas
+  páginas de descoberta; ZIP medido pela descompactação real (entradas, bytes
+  por entrada e total), não pelo tamanho declarado; planilhas lidas célula a
+  célula, com teto de linhas, colunas, linhas × colunas (1 milhão), células,
+  caracteres por célula e bytes de texto por pasta de trabalho (cada
+  referência a uma shared string e as chaves do MAPA contam); CSV de
+  medicamentos e cannabis medido por uma pré-passada com o mesmo analisador do
+  leitor (conta `\r`, `\n` e `\r\n`; 512 campos por registro, 16 KiB de
+  cabeçalho, 100 milhões de registros × colunas) e um orçamento de 4× o teto de
+  bytes da fonte; cosméticos com teto de bytes por linha, linhas e colunas;
+  SIGTAP com layout de até 64 KiB e 64 colunas, `1 ≤ Inicio ≤ Fim ≤ 32.768`
+  sem sobreposição e um orçamento de 1 GiB para as tabelas; HTML da DCB (1 MiB)
+  e da Portaria (2 MiB) com prazo de 10 s de parse. Uma fonte acima do teto
+  falha só no catálogo dela (e nos que dependem dela: Portaria 344 alimenta
+  Medicamentos e DCB, e estes alimentam os medicamentos clínicos), sem nova
+  tentativa, com a mensagem `Fonte <fonte>: <o quê> excede o teto
   (<encontrado> > <teto>)`. Os tetos valem também para as fontes de
   medicamentos e para a DCB obtidas pelo catálogo `clinical_medicines`. Uma
   planilha com células esparsas nos cantos opostos (cerca de 17 bilhões de
   posições na alocação densa) falha em menos de um segundo.
+- Teto de bytes dos arquivos de medicamentos em 2× o tamanho de 2026-12-04
+  (`TA_CONSULTA_MEDICAMENTOS` 115.190.840 B, `DADOS_ABERTOS_MEDICAMENTOS`
+  46.158.347 B, `TA_PRECOS_MEDICAMENTOS` 10.671.353 B): 220, 89 e 21 MiB. Acima
+  disso a fonte é recusada, e a mensagem diz o tamanho encontrado, o teto e que
+  ele é 2× o tamanho de referência.
+- Redirecionamentos só são seguidos para `https`, no mesmo host e porta (até
+  10); qualquer outro é erro da fonte. O controle e o manifesto registram o URL
+  final da resposta. A planilha da DCB só é escolhida entre links `.xlsx`.
+- O pico de memória da etapa de medicamentos caiu de 2,23 GiB para 0,77 GiB
+  com as fontes de 2026-11-11 (cabeçalho do CSV compartilhado entre as linhas).
 - `--reuse-sources` só aceita fontes preservadas em `sources/<arquivo>`
   (caminho absoluto, `..` ou subpasta no `download-control.json` são erro, não
   "fonte ausente"). A integridade passa a ser o SHA-256, gravado com a `url`

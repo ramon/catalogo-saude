@@ -13,7 +13,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
 - **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), com as apresentações por concentração, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344; o catálogo de medicamentos não muda.
 
-O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download. A DCB só é lida como XLSX, o formato que a Anvisa publica; um arquivo em outro formato (`.xls`, `.ods`, uma página HTML) falha com "formato não suportado (esperado XLSX)".
+O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download. A DCB só é lida como XLSX, o formato que a Anvisa publica; um arquivo em outro formato (`.xls`, `.ods`, uma página HTML) falha com "formato não suportado (esperado XLSX)". O link da planilha é escolhido só entre os `.xlsx` do item vigente: se a Anvisa publicar só `.xls`, a DCB falha com "não apresentou planilha XLSX", em vez de baixar um arquivo que não seria lido.
 
 ## Executar
 
@@ -319,37 +319,51 @@ Campos não identificados recebem `null`. Códigos sem correspondência oficial,
 
 ## Tetos das fontes externas
 
-Toda fonte externa é medida antes de ser materializada em memória (ADR 0005, `src/source_limits.rs`). A fonte que passa de um teto falha sozinha, sem nova tentativa e sem deixar arquivo parcial nem entrada no `download-control.json`, com uma mensagem como `Fonte dcb: colunas da planilha excede o teto (16384 > 256); os tetos ficam em src/source_limits.rs`; os demais catálogos seguem. Os tetos são fixos no código, sem opção de linha de comando, e têm folga de pelo menos cerca de 4,5 vezes sobre as fontes reais medidas em 2026-11-11 (a planilha DCB, em 2026-11-30); nos medicamentos a folga é de cerca de 9 vezes, porque `TA_CONSULTA_MEDICAMENTOS` e `DADOS_ABERTOS_MEDICAMENTOS` passaram de cerca de 43,6 mil para cerca de 229,5 mil linhas entre 2026-09-30 e 2026-11-11 (os registros e apresentações distintos ficaram estáveis, em cerca de 33 mil). Se uma fonte real passar do teto, revise o valor em `src/source_limits.rs` numa nova versão.
+Toda fonte externa é medida antes de ser materializada em memória (ADR 0005, `src/source_limits.rs`). Os tetos de unidades (linhas, colunas, células) não bastam sozinhos: texto copiado por unidade é o que enche a memória. Por isso cada leitor também tem um **orçamento de bytes materializados**, cobrado antes de alocar. A fonte que passa de um teto falha sozinha, sem nova tentativa e sem deixar arquivo parcial nem entrada no `download-control.json`, com uma mensagem como `Fonte dcb: colunas da planilha excede o teto (16384 > 256); os tetos ficam em src/source_limits.rs`. Os tetos são fixos no código, sem opção de linha de comando, e cada constante documenta o que foi medido (2026-11-11; a planilha DCB, em 2026-11-30; os arquivos de medicamentos também em 2026-12-04) separado do teto. A folga sobre a fonte real é de pelo menos cerca de 4,5 vezes, **exceto o teto de bytes dos três arquivos de medicamentos, que é 2 vezes o tamanho de referência** (abaixo).
+
+**Falha de uma fonte e dependentes.** O catálogo da fonte falha sozinho, mas não os que dependem dele: a Portaria 344 alimenta Medicamentos e DCB, e Portaria, Medicamentos e DCB alimentam os medicamentos clínicos. Um teto excedido na Portaria 344 derruba, portanto, `medicines`, `dcb` e `clinical_medicines`; um teto excedido em qualquer arquivo de medicamentos ou na DCB derruba também `clinical_medicines`. Cosméticos, cannabis, SIGTAP, MAPA e biomarcadores seguem.
+
+**Quando um teto dispara (operador).** A mensagem vai para o `stderr` e para `catalog_errors` do `manifest.json`, com a fonte, o quê, o valor encontrado e o teto. Confira o SHA-256 e a `url` da fonte no `download-control.json` (ou no `manifest.json` de uma execução anterior): se o arquivo é o publicado e cresceu de verdade, abra uma nova versão do programa com o teto revisto em `src/source_limits.rs`; se não for, trate-o como fonte suspeita. `--reuse-sources` não contorna o teto: o arquivo preservado passa pelos mesmos tetos de bytes e de forma antes de ser lido.
 
 **Bytes por fonte** (download, reutilização e exportação do MAPA):
 
 | Fonte | Medido | Teto |
 |---|---:|---:|
-| `cosmetics` | 230,0 MB | 1 GiB |
-| `medicines_consultation` | 114,9 MB | 1 GiB |
-| `medicines_open` | 46,1 MB | 512 MiB |
-| `medicines_prices` | 10,7 MB | 256 MiB |
-| `sigtap`, `ans_tuss_sigtap`, `mapa_veterinary_pharmaceutical_products` | 2,2 / 1,1 / 1,3 MB | 64 MiB |
-| `dcb` | 0,58 MB | 32 MiB |
-| `portaria_344`, `cannabis` | 0,37 MB / 20 KB | 16 MiB |
-| Páginas de descoberta (coleção e item da DCB, listagem do GitHub) e corpos de erro | cerca de 120 a 128 KB | 8 MiB |
+| `cosmetics` | 230,0 MB (2026-11-11) | 1 GiB |
+| `medicines_consultation` (`TA_CONSULTA_MEDICAMENTOS.CSV`) | 115.190.840 B (referência, 2026-12-04) | 220 MiB (2× a referência) |
+| `medicines_open` (`DADOS_ABERTOS_MEDICAMENTOS.csv`) | 46.158.347 B (referência, 2026-12-04) | 89 MiB (2× a referência) |
+| `medicines_prices` (`TA_PRECOS_MEDICAMENTOS.csv`) | 10.671.353 B (referência, 2026-12-04) | 21 MiB (2× a referência) |
+| `sigtap`, `ans_tuss_sigtap`, `mapa_veterinary_pharmaceutical_products` | 2,2 / 1,1 / 1,3 MB (2026-11-11) | 64 MiB |
+| `dcb` | 0,58 MB (2026-11-30) | 32 MiB |
+| `portaria_344` | 0,37 MB (2026-11-11) | 2 MiB (a página é lida como HTML) |
+| `cannabis` | 20 KB (2026-11-11) | 16 MiB |
+| Páginas da DCB (coleção e item) | 127.781 e 119.645 B (2026-12-04) | 1 MiB |
+| Listagem do GitHub, corpos do MAPA e de erro | 6.387 B (listagem) | 8 MiB |
+
+**Medicamentos: 2× o tamanho de referência.** Os três arquivos de medicamentos da Anvisa cresceram de cerca de 43,6 mil para cerca de 229,5 mil linhas entre 2026-09-30 e 2026-11-11, com os registros e apresentações distintos estáveis (cerca de 33 mil): a Anvisa deve corrigir os arquivos. Por decisão de 2026-12-04, o teto de cada um é o dobro do tamanho medido nesse dia (`Content-Length`, `Last-Modified` 2026-12-04), arredondado para cima em MiB. Os arquivos de 2026-11-11 (114.866.963, 46.062.137 e 10.670.502 B) cabem. Acima do teto a fonte é recusada, com uma mensagem como `Fonte medicines_prices: bytes declarados (Content-Length) excede o teto (22020097 > 22020096); o teto é 2× o tamanho de referência (10671353 bytes em 2026-12-04); os tetos ficam em src/source_limits.rs`. O valor é o declarado pelo servidor (`Content-Length`) ou, sem ele, "ao menos" o teto mais 1 byte, quando o corpo é cortado. Para aceitar arquivos maiores é preciso uma nova versão, com a referência revista em `src/source_limits.rs`.
 
 **ZIP e XLSX.** O tamanho é medido descompactando cada entrada sem guardá-la, nunca pelo tamanho declarado no cabeçalho (o `zip` não limita o deflate pelo tamanho declarado):
 
 | Preset | Entradas | Por entrada | Total |
 |---|---:|---:|---:|
 | ZIP do SIGTAP e da ANS | 1.000 (real 87) | 256 MiB (real 17,6 MB) | 512 MiB (real 34,2 MB) |
-| XLSX (DCB, MAPA, ANS) | 1.000 (real 22) | 128 MiB (real 4,2 MB) | 256 MiB (real 11,5 MB) |
+| XLSX (DCB, MAPA, ANS) | 1.000 (real 22) | 32 MiB (real 4,15 MB) | 64 MiB (real 11,5 MB) |
 
-**Planilhas**, lidas célula a célula, por aba, com o orçamento de células por pasta de trabalho: 64 abas, 250.000 linhas e 256 colunas na caixa das células usadas, 10.000.000 de linhas × colunas (a alocação densa de cerca de 320 MB), 2.000.000 de células não vazias e 32.767 caracteres por célula. A caixa é medida pelas posições reais das células, e não pela tag `<dimension>`, que pode mentir.
+Um ZIP sem `xl/workbook.xml` (um ODS, por exemplo) falha com "formato não suportado (esperado XLSX)".
 
-**CSV.** Medicamentos e cannabis: 512 colunas no cabeçalho e 100.000.000 de linhas × colunas (a consulta real tem cerca de 11,8 milhões de células). Cosméticos: 64 KiB por linha, 10.000.000 de linhas e 512 colunas. SIGTAP: 64 colunas por layout e 20.000.000 de células (linhas × colunas) nas tabelas.
+**Planilhas**, lidas célula a célula, por aba, com orçamentos por pasta de trabalho. Limites: 64 abas; 250.000 linhas e 256 colunas na caixa das células usadas; 1.000.000 de linhas × colunas (a alocação densa custa cerca de 32 bytes por posição); 2.000.000 de células não vazias; 32.767 caracteres por célula; 64 MiB de texto, contando cada referência a uma shared string (a leitura a copia) e, no MAPA, as chaves copiadas para cada linha. Medido: 2, 5 e 1 abas na DCB, na ANS e no MAPA; caixa de até 103.220 posições e 103.220 células não vazias; texto de até 5,02 MB no MAPA (mais 1,9 MB de chaves), 1,64 MB na ANS e 1,36 MB na DCB. A caixa é medida pelas posições reais das células, e não pela tag `<dimension>`, que pode mentir.
 
-O teto de CSV barra a amplificação absurda (linhas de 1 ou 2 bytes com dezenas de colunas), mas não é um teto de memória: `csv_rows` guarda um mapa por linha. Com as fontes de 2026-11-11 (cerca de 16 milhões de células nas três fontes de medicamentos), a etapa de medicamentos chega a 2,23 GiB de RSS (medido com `/usr/bin/time -v`, `--reuse-sources --catalog medicines`), cerca de 150 bytes por célula; no teto, uma única fonte de 100 milhões de células pediria da ordem de 10 a 15 GB. O catálogo DCB isolado usa cerca de 37 MB.
+**CSV de medicamentos e cannabis.** Uma pré-passada com `csv-core` (o mesmo analisador do leitor, sobre os mesmos bytes) conta registros e campos sem alocar: `\n`, `\r` e `\r\n` terminam registros, e aspas valem como no leitor. Limites: 512 campos por registro (o cabeçalho incluído), 16 KiB de cabeçalho e 100.000.000 de registros × colunas; medido: 45 colunas, 750 B de cabeçalho e 10.329.300 células (a consulta, com 229.540 registros). As linhas guardam o registro e um índice do cabeçalho compartilhado por todas, e o orçamento de bytes materializados é **4 vezes o teto de bytes da fonte**: 880 MiB (consulta), 356 MiB (aberto), 84 MiB (preços) e 64 MiB (cannabis). A estimativa (texto decodificado duas vezes, 160 B por registro, 8 B por campo) das fontes de 2026-11-11 é 350, 150 e 37 MB (63 KB a cannabis), 2,6, 2,5 e 2,4 vezes abaixo do orçamento; um arquivo de até 2× o tamanho de referência, com a mesma forma, cabe. O pior caso da etapa de medicamentos, com as três fontes no teto de bytes, soma 1.320 MiB. Cosméticos (lidos em streaming): 64 KiB por linha, 10.000.000 de linhas e 512 colunas; medido: 401 B na maior linha, 1.215.965 linhas e 34 colunas.
+
+**SIGTAP.** O layout de cada tabela tem teto de 64 KiB (medido 551 B) e 64 colunas (medido 16), conferido enquanto é lido. Cada coluna precisa de `1 ≤ Inicio ≤ Fim ≤ 32.768` (medido: `Fim` até 4.154) e as colunas não podem se sobrepor. As tabelas somam até 20.000.000 de linhas × colunas (medido 1.454.861 em 41 tabelas) e a estimativa de memória delas, até 1 GiB (medido: cerca de 172 MB).
+
+**HTML.** O parse das páginas da DCB e da Portaria é feito em pedaços de 16 KiB com prazo de 10 s por página (o parser do HTML não é linear no aninhamento dos elementos: 200 KB de `<div>` dentro de `<div>` levam segundos). As páginas reais levam de 2 a 13 ms em release.
+
+**Memória medida.** Com as fontes de 2026-11-11, o pico de RSS da etapa de medicamentos (`/usr/bin/time -v`, `--reuse-sources --catalog medicines`) caiu de 2,23 GiB (2.341.764 KB, antes do orçamento de bytes e do cabeçalho compartilhado, cerca de 150 bytes por célula) para 0,77 GiB (808.376 KB). O catálogo DCB isolado usa cerca de 37 MB.
 
 **Premissa da pasta de saída.** A pasta de saída (`sources/`, `download-control.json`) é uma premissa de confiança. O SHA-256 detecta corrupção e truncamento, não adulteração por quem pode escrever nela; quem consome os lotes confere o SHA-256 publicado no `manifest.json`.
 
-**Endereços aceitos.** Os links da DCB (coleção, item e planilha) só valem em `https://bibliotecadigital.anvisa.gov.br` e o `download_url` do SIGTAP só em `https://raw.githubusercontent.com`, o único host que a API de conteúdos do GitHub devolveu para o repositório em 2026-12-04. A conferência é do endereço, antes da requisição; um redirecionamento do servidor para outro host não é conferido de novo.
+**Endereços aceitos.** Os links da DCB (coleção, item e planilha) só valem em `https://bibliotecadigital.anvisa.gov.br` e o `download_url` do SIGTAP só em `https://raw.githubusercontent.com`, o único host que a API de conteúdos do GitHub devolveu para o repositório em 2026-12-04. Redirecionamentos só são seguidos para `https`, no mesmo host e porta do endereço pedido (até 10); qualquer outro é erro do catálogo, sem nova tentativa. O `download-control.json` e o `manifest.json` registram o URL final da resposta. Em 2026-12-04 nenhuma fonte fixa redirecionava (o MAPA não foi conferido).
 
 ## Memória e processamento de cosméticos
 
