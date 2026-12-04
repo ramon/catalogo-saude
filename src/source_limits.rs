@@ -1009,6 +1009,11 @@ pub fn canonical_sheet_header(source: &str, cells: &[String]) -> (Vec<String>, V
                     replaced.push(cell.clone());
                     declared.canonical.to_owned()
                 }
+                // A cell that spells the placeholder out is not a year: it gets a
+                // mark that no header can have, so it never hashes like one.
+                None if variable.iter().any(|declared| cell == declared.canonical) => {
+                    format!("\u{0}{cell}")
+                }
                 None => cell.clone(),
             }
         })
@@ -2490,6 +2495,9 @@ mod tests {
             "COMERCIALIZAÇÃO ٢٠٢٥",
             "COMERCIALIZAÇÃO 2025/2026",
             "COMERCIALIZAÇÃO <ano>x",
+            // The placeholder itself is not a year: a header that spells it
+            // out must not hash like one that has a year.
+            "COMERCIALIZAÇÃO <ano>",
             "XCOMERCIALIZAÇÃO 2025",
         ] {
             let error = message(check_sheet_header(
