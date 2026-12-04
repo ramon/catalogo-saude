@@ -37,7 +37,7 @@ Os logs copiavam texto das fontes só com Cc escapado (F-vingador-4/F-eric-5).
 - Crescimento real de fonte além da folga exige nova versão com teto revisto. A mensagem aponta o arquivo.
 - A DCB deixa de aceitar `.xls`/`.ods`: só XLSX, com erro claro.
 - Os tetos são fixos no código, sem opção de linha de comando.
-- O teto de CSV (100 milhões de células) barra a amplificação absurda, mas não é um teto de memória confortável: `csv_rows` guarda um mapa por linha. O pico de memória real da etapa de medicamentos está medido no relatório da tarefa e no README.
+- O teto de CSV (100 milhões de células) barra a amplificação absurda, mas não é um teto de memória confortável: `csv_rows` guarda um mapa por linha. Com as fontes de 2026-11-11 (cerca de 16 milhões de células nas três fontes), a etapa de medicamentos chega a 2,23 GiB de RSS, cerca de 150 bytes por célula; no teto, uma fonte pediria da ordem de 10 a 15 GB. Reduzir o teto (por exemplo, para 50 milhões) ou reescrever `csv_rows` em streaming são os caminhos se isso for um problema.
 - A cópia da DCB mantida até a etapa de medicamentos clínicos não é projetada (cerca de 10 a 20 MB contra um pico de cerca de 580 MiB), o que preserva a decisão 7 do ADR 0003.
 - Cada ZIP/XLSX é descompactado uma vez a mais (menos de 50 MB no total hoje).
 - Novos leitores de fonte devem usar `source_limits`. A revisão de arquitetura confere a fronteira com `git grep`.
