@@ -13,7 +13,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
 - **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), com as apresentações por concentração, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344; o catálogo de medicamentos não muda.
 
-O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download.
+O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download. A DCB só é lida como XLSX, o formato que a Anvisa publica; um arquivo em outro formato (`.xls`, `.ods`, uma página HTML) falha com "formato não suportado (esperado XLSX)".
 
 ## Executar
 
@@ -46,9 +46,9 @@ A cópia de referência fica em `references/biomarkers.json`; o aviso de atribui
 
 ## Denominações Comuns Brasileiras
 
-O catálogo `dcb` descobre o item marcado como vigente na coleção [Farmacopeia: Denominações Comuns Brasileiras](https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933), baixa a planilha XLSX e gera `dcb/batch-000001.json`. O arquivo baixado é preservado em `sources/` e pode ser reutilizado com `--reuse-sources`; nesse caso a coleta não consulta a coleção, e o `manifest.json` registra a URL da coleção em `sources.dcb.url` (a URL exata do arquivo só consta no manifesto da coleta que o baixou).
+O catálogo `dcb` descobre o item marcado como vigente na coleção [Farmacopeia: Denominações Comuns Brasileiras](https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933), baixa a planilha XLSX e gera `dcb/batch-000001.json`. O arquivo baixado é preservado em `sources/` e pode ser reutilizado com `--reuse-sources`; nesse caso a coleta não consulta a coleção, e o `manifest.json` registra em `sources.dcb.url` a URL gravada no `download-control.json` (o endereço da planilha baixada) ou, nas entradas antigas, que não têm `url`, a URL da coleção. Os links da coleção, do item e da planilha só são seguidos em `https://bibliotecadigital.anvisa.gov.br`.
 
-A lista é localizada pelo conteúdo, nunca pelo nome da aba: o catálogo procura, em todas as abas, a linha de cabeçalho com `Nº DCB`, `DENOMINAÇÃO COMUM BRASILEIRA`, `Nº CAS` e `CLASSIFICAÇÃO` (e, quando existir, `HISTÓRICO`). Funciona com as abas genéricas atuais (`Planilha1`, `Planilha2`) e com o layout antigo, sem a coluna de histórico. Se mais de uma aba tiver registros, vale a que tiver o título `LISTA DCB - CONSOLIDADA` acima do cabeçalho; sem título, a primeira.
+A lista é localizada pelo conteúdo, nunca pelo nome da aba: o catálogo procura, aba por aba, a linha de cabeçalho com `Nº DCB`, `DENOMINAÇÃO COMUM BRASILEIRA`, `Nº CAS` e `CLASSIFICAÇÃO` (e, quando existir, `HISTÓRICO`). Funciona com as abas genéricas atuais (`Planilha1`, `Planilha2`) e com o layout antigo, sem a coluna de histórico. Se mais de uma aba tiver registros, vale a que tiver o título `LISTA DCB - CONSOLIDADA` acima do cabeçalho, e a leitura para nela (as abas seguintes não são lidas); sem título, a primeira. No máximo duas abas ficam em memória, e a leitura respeita os tetos da seção "Tetos das fontes externas".
 
 Cada registro tem os campos abaixo, ordenados por `dcb_number` numérico:
 
@@ -67,7 +67,7 @@ A Anvisa esclarece que a classificação não representa aprovação de finalida
 
 ### Legenda das classificações
 
-A legenda das siglas fica em `references/dcb_classifications.json`, com a fonte de cada definição. A fonte é primária: a nota 2 (“Legenda da Classificação”) da página [Denominações Comuns Brasileiras](https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb) da Anvisa, acessada em 2026-12-01. As definições são transcrições literais, sem expansão. Para trocar a fonte, corrigir uma descrição ou incluir uma sigla, basta alterar esse arquivo, que deve acompanhar o executável no pacote de release. A sigla da planilha é casada com a legenda sem diferenciar maiúsculas de minúsculas e ignorando espaços nas pontas (`ifa` vira `IFA` na contagem), mas o campo `classification` de cada registro mantém o valor da planilha. Cada fonte da legenda tem um `id` único, referenciado pelo campo `source` de cada sigla, e um `kind` (`primary` ou `secondary`); o arquivo é validado ao ser carregado e, se estiver inválido, só o catálogo `dcb` falha. Siglas sem legenda (`Outro` e siglas futuras) são mantidas como vieram, com `classification_description` e `classification_source` `null`, e aparecem no log com a contagem (`DCB: siglas sem legenda: ...`); a classificação vazia também fica `null` e aparece no log como `DCB: denominações sem classificação: N`, mas não gera linha na legenda publicada. A coleta não falha por nenhum dos dois. Texto da planilha impresso no log tem os caracteres de controle escapados e é truncado.
+A legenda das siglas fica em `references/dcb_classifications.json`, com a fonte de cada definição. A fonte é primária: a nota 2 (“Legenda da Classificação”) da página [Denominações Comuns Brasileiras](https://www.gov.br/anvisa/pt-br/assuntos/farmacopeia/dcb) da Anvisa, acessada em 2026-12-01. As definições são transcrições literais, sem expansão. Para trocar a fonte, corrigir uma descrição ou incluir uma sigla, basta alterar esse arquivo, que deve acompanhar o executável no pacote de release. A sigla da planilha é casada com a legenda sem diferenciar maiúsculas de minúsculas e ignorando espaços nas pontas (`ifa` vira `IFA` na contagem), mas o campo `classification` de cada registro mantém o valor da planilha. Cada fonte da legenda tem um `id` único, referenciado pelo campo `source` de cada sigla, e um `kind` (`primary` ou `secondary`); o arquivo é validado ao ser carregado e, se estiver inválido, só o catálogo `dcb` falha. Siglas sem legenda (`Outro` e siglas futuras) são mantidas como vieram, com `classification_description` e `classification_source` `null`, e aparecem no log com a contagem (`DCB: siglas sem legenda: ...`); a classificação vazia também fica `null` e aparece no log como `DCB: denominações sem classificação: N`, mas não gera linha na legenda publicada. A coleta não falha por nenhum dos dois. Texto da planilha impresso no log tem escapados os caracteres de controle, os de formato (bidirecionais, largura zero, BOM, hífen condicional) e os separadores de linha e de parágrafo, e é truncado em 80 caracteres; as listas de avisos mostram no máximo 10 itens (`N valores, primeiros 10: …`).
 
 A legenda completa é publicada em `dcb/classifications/batch-000001.json`, com uma linha por sigla da legenda e, depois, uma por sigla da planilha sem legenda: `code`, `description`, `record_count` e `source` (com `kind`, `title`, `url`, `accessed_at` e a fonte citada). O `manifest.json` traz `counts.dcb` e `counts.dcb_classifications`.
 
@@ -245,7 +245,7 @@ As divergências ficam dentro de cada grupo (`divergences`); não há arquivo se
 Cada coleta cria um diretório com os lotes JSON por catálogo, os arquivos brutos usados e dois arquivos de controle:
 
 - `manifest.json`: fontes e URLs, SHA-256, quantidade de registros e tempo de cada etapa.
-- `download-control.json`: nome e data de cada download, caminho do arquivo e SHA-1 usado para validar sua integridade.
+- `download-control.json`: nome e data de cada download, caminho do arquivo (sempre `sources/<arquivo>`), `url` de origem, e os hashes `sha256` (o que a reutilização valida) e `sha1` (mantido para binários antigos e validado só nas entradas sem `sha256`).
 - `sources/`: cópias dos arquivos baixados, preservadas para consulta e reprocessamento.
 
 Os lotes de medicamentos, cosméticos e cannabis são separados por situação regulatória:
@@ -275,7 +275,7 @@ Guarde o diretório da coleta se quiser manter as fontes usadas. Para normalizar
 mise exec -- cargo run --release -- --output ./runs/minha-coleta --reuse-sources
 ```
 
-O loader valida o SHA-1 antes de reutilizar cada fonte. Se um arquivo preservado tiver sido alterado, o catálogo correspondente falha em vez de usar esse arquivo silenciosamente; os demais continuam.
+O loader só aceita arquivos `sources/<arquivo>` (caminho absoluto, `..`, subpasta ou outra pasta no `download-control.json` são erro), confere o tamanho contra o teto da fonte e valida o SHA-256 antes de reutilizar cada fonte; nas entradas antigas, só com SHA-1 e sem `url`, valida o SHA-1, sem regravar o controle. Se um arquivo preservado tiver sido alterado, o catálogo correspondente falha em vez de usar esse arquivo silenciosamente; os demais continuam. Links simbólicos dentro de `sources/` são aceitos (a validação do nome é léxica). O hash detecta corrupção e truncamento, não adulteração por quem pode escrever na pasta de saída: ela é uma premissa de confiança, e o `manifest.json` publicado leva o SHA-256 de cada fonte para quem consome conferir.
 
 Downloads interrompidos por falhas de conexão, corpo incompleto ou HTTP 408/429/500/502/503/504 são repetidos até quatro tentativas, com intervalos de 1, 2 e 4 segundos. Cada tentativa reinicia a transferência e descarta o arquivo parcial; somente downloads completos entram no controle. Erros permanentes, como HTTP 404 ou falta de permissão de escrita, não recebem essas tentativas.
 
@@ -317,9 +317,43 @@ Cada apresentação também inclui `concentration` e `physical_form`. A concentr
 
 Campos não identificados recebem `null`. Códigos sem correspondência oficial, como `COMP`, não ganham expansão presumida. `description`, `expanded_description` e o campo `physical_forms` do produto são preservados. A concentração não é convertida em dose, nem associada por posição a uma substância.
 
+## Tetos das fontes externas
+
+Toda fonte externa é medida antes de ser materializada em memória (ADR 0005, `src/source_limits.rs`). A fonte que passa de um teto falha sozinha, sem nova tentativa e sem deixar arquivo parcial nem entrada no `download-control.json`, com uma mensagem como `Fonte dcb: colunas da planilha excede o teto (16384 > 256); os tetos ficam em src/source_limits.rs`; os demais catálogos seguem. Os tetos são fixos no código, sem opção de linha de comando, e têm folga de pelo menos cerca de 4,5 vezes sobre as fontes reais medidas em 2026-11-11 (a planilha DCB, em 2026-11-30); nos medicamentos a folga é de cerca de 9 vezes, porque `TA_CONSULTA_MEDICAMENTOS` e `DADOS_ABERTOS_MEDICAMENTOS` passaram de cerca de 43,6 mil para cerca de 229,5 mil linhas entre 2026-09-30 e 2026-11-11 (os registros e apresentações distintos ficaram estáveis, em cerca de 33 mil). Se uma fonte real passar do teto, revise o valor em `src/source_limits.rs` numa nova versão.
+
+**Bytes por fonte** (download, reutilização e exportação do MAPA):
+
+| Fonte | Medido | Teto |
+|---|---:|---:|
+| `cosmetics` | 230,0 MB | 1 GiB |
+| `medicines_consultation` | 114,9 MB | 1 GiB |
+| `medicines_open` | 46,1 MB | 512 MiB |
+| `medicines_prices` | 10,7 MB | 256 MiB |
+| `sigtap`, `ans_tuss_sigtap`, `mapa_veterinary_pharmaceutical_products` | 2,2 / 1,1 / 1,3 MB | 64 MiB |
+| `dcb` | 0,58 MB | 32 MiB |
+| `portaria_344`, `cannabis` | 0,37 MB / 20 KB | 16 MiB |
+| Páginas de descoberta (coleção e item da DCB, listagem do GitHub) e corpos de erro | cerca de 120 a 128 KB | 8 MiB |
+
+**ZIP e XLSX.** O tamanho é medido descompactando cada entrada sem guardá-la, nunca pelo tamanho declarado no cabeçalho (o `zip` não limita o deflate pelo tamanho declarado):
+
+| Preset | Entradas | Por entrada | Total |
+|---|---:|---:|---:|
+| ZIP do SIGTAP e da ANS | 1.000 (real 87) | 256 MiB (real 17,6 MB) | 512 MiB (real 34,2 MB) |
+| XLSX (DCB, MAPA, ANS) | 1.000 (real 22) | 128 MiB (real 4,2 MB) | 256 MiB (real 11,5 MB) |
+
+**Planilhas**, lidas célula a célula, por aba, com o orçamento de células por pasta de trabalho: 64 abas, 250.000 linhas e 256 colunas na caixa das células usadas, 10.000.000 de linhas × colunas (a alocação densa de cerca de 320 MB), 2.000.000 de células não vazias e 32.767 caracteres por célula. A caixa é medida pelas posições reais das células, e não pela tag `<dimension>`, que pode mentir.
+
+**CSV.** Medicamentos e cannabis: 512 colunas no cabeçalho e 100.000.000 de linhas × colunas (a consulta real tem cerca de 11,8 milhões de células). Cosméticos: 64 KiB por linha, 10.000.000 de linhas e 512 colunas. SIGTAP: 64 colunas por layout e 20.000.000 de células (linhas × colunas) nas tabelas.
+
+O teto de CSV barra a amplificação absurda (linhas de 1 ou 2 bytes com dezenas de colunas), mas não é um teto de memória: `csv_rows` guarda um mapa por linha. Com as fontes de 2026-11-11 (cerca de 16 milhões de células nas três fontes de medicamentos), a etapa de medicamentos chega a 2,23 GiB de RSS (medido com `/usr/bin/time -v`, `--reuse-sources --catalog medicines`), cerca de 150 bytes por célula; no teto, uma única fonte de 100 milhões de células pediria da ordem de 10 a 15 GB. O catálogo DCB isolado usa cerca de 37 MB.
+
+**Premissa da pasta de saída.** A pasta de saída (`sources/`, `download-control.json`) é uma premissa de confiança. O SHA-256 detecta corrupção e truncamento, não adulteração por quem pode escrever nela; quem consome os lotes confere o SHA-256 publicado no `manifest.json`.
+
+**Endereços aceitos.** Os links da DCB (coleção, item e planilha) só valem em `https://bibliotecadigital.anvisa.gov.br` e o `download_url` do SIGTAP só em `https://raw.githubusercontent.com`, o único host que a API de conteúdos do GitHub devolveu para o repositório em 2026-12-04. A conferência é do endereço, antes da requisição; um redirecionamento do servidor para outro host não é conferido de novo.
+
 ## Memória e processamento de cosméticos
 
-A coleta libera as fontes que já não são necessárias. Downloads e validação de hashes leem e gravam os arquivos em blocos; a normalização de cosméticos lê e decodifica uma linha por vez. As fontes brutas continuam preservadas em `sources/`, com os mesmos campos de controle e validação SHA-1 para reutilização.
+A coleta libera as fontes que já não são necessárias. Downloads e validação de hashes leem e gravam os arquivos em blocos; a normalização de cosméticos lê e decodifica uma linha por vez. As fontes brutas continuam preservadas em `sources/`, com os mesmos campos de controle e validação SHA-256 (SHA-1 nas entradas antigas) para reutilização.
 
 Os cosméticos usam 32 partições CSV temporárias, agrupadas pelo número de processo. Cada partição é deduplicada separadamente, mantendo a validação de registros conflitantes e a precedência da situação inativa. Os registros em memória usam campos compactos e compartilham nomes de fabricantes. Os lotes finais continuam separados em `ativo/` e `inativos/`, com numeração contínua por pasta. A ordem dos cosméticos nos lotes pode variar entre execuções.
 

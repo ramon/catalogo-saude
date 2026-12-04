@@ -6,7 +6,8 @@
 - Preserve os formatos dos lotes e dos arquivos de controle existentes; confira o fluxo em `src/main.rs`, `src/downloads.rs`, `src/anvisa.rs`, `src/sigtap.rs` e `src/output.rs` antes de alterá-lo.
 - Mantenha as referências regulatórias existentes em `references/anvisa/`; elas foram copiadas do `_dumps/anvisa` do projeto consumidor.
 - Expanda descrições somente com códigos e componentes respaldados pelo [Vocabulário Controlado da Anvisa](https://www.gov.br/anvisa/pt-br/centraisdeconteudo/publicacoes/medicamentos/publicacoes-sobre-medicamentos/vocabulario-controlado.pdf/@@display-file/file), registrados em `references/presentation_abbreviations.json`. Preserve códigos sem correspondência oficial como vieram da fonte; não infira expansões.
-- Cada execução conserva as fontes brutas em `runs/<execução>/sources/` e registra os downloads em `download-control.json`. Preserve esses arquivos quando não fizerem parte explícita da tarefa; `--reuse-sources` depende deles e valida o SHA-1.
+- Cada execução conserva as fontes brutas em `runs/<execução>/sources/` e registra os downloads em `download-control.json`. Preserve esses arquivos quando não fizerem parte explícita da tarefa; `--reuse-sources` depende deles, só aceita arquivos `sources/<arquivo>` e valida o SHA-256 (o SHA-1, nas entradas antigas sem `sha256`). `download-control.json` só recebe campos aditivos (`schema_version` 1): binários antigos precisam continuar lendo-o.
+- Toda fonte externa (XLSX, ZIP, CSV, corpo HTTP) é lida pelos leitores de `src/source_limits.rs`, que impõem os tetos de tamanho e de forma (ADR 0005). Fora dele, não chame `open_workbook_auto*`, `worksheet_range`, `Xlsx::new`, `ZipArchive::new` nem `Response::text/bytes`; confira com `git grep -nE 'ZipArchive::new|Xlsx::new|open_workbook_auto|worksheet_range\(|\.text\(\)\?|response\.(text|bytes)\(\)' src/`. Texto vindo de fonte vai para logs e erros por `log_text`/`log_list` (`src/log_text.rs`).
 
 ## Alterações e verificações
 

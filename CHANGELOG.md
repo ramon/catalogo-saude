@@ -111,6 +111,16 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   seguem.
 - A lista DCB é localizada pelo título e pelo cabeçalho da planilha, e não pelo
   nome da aba, porque a Anvisa renomeou as abas para "Planilha1" e "Planilha2".
+- A planilha DCB só é lida como XLSX (formato que a Anvisa publica). Um arquivo
+  `.xls`, `.ods` ou uma página HTML no lugar da planilha falha com
+  "formato não suportado (esperado XLSX)".
+- A lista DCB é lida aba por aba e a leitura para na primeira aba com o título
+  `LISTA DCB - CONSOLIDADA`; no máximo duas abas ficam em memória. Sem título,
+  vale a primeira aba com a lista, como antes.
+- Com `--reuse-sources`, `sources.<fonte>.url` do `manifest.json` passa a ser a
+  URL gravada no `download-control.json` quando existe (na DCB, o endereço da
+  planilha baixada, e não o da coleção). Entradas antigas, sem `url`, seguem
+  registrando a URL pedida.
 
 ### Corrigido
 
@@ -126,6 +136,36 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Testes de isolamento de catálogos deixam de depender de uma contagem fixa de
   etapas (`[5/6]`): agora verificam que a execução chegou à última etapa
   informada no log e que a etapa SIGTAP ocorre após a de cosméticos.
+
+### Segurança
+
+- Tetos de tamanho e de forma para toda fonte externa (ADR 0005): bytes por
+  fonte no download, na reutilização e nas páginas de descoberta; ZIP medido
+  pela descompactação real (entradas, bytes por entrada e total), não pelo
+  tamanho declarado; planilhas lidas célula a célula, com teto de linhas,
+  colunas, linhas × colunas, células e caracteres por célula, antes da
+  alocação densa; CSV com teto de colunas e de linhas × colunas; cosméticos com
+  teto de bytes por linha, linhas e colunas; SIGTAP com teto de colunas de
+  layout e de células. Uma fonte acima do teto falha só no catálogo dela, sem
+  nova tentativa, com a mensagem `Fonte <fonte>: <o quê> excede o teto
+  (<encontrado> > <teto>)`. Os tetos valem também para as fontes de
+  medicamentos e para a DCB obtidas pelo catálogo `clinical_medicines`. Uma
+  planilha com células esparsas nos cantos opostos (cerca de 17 bilhões de
+  posições na alocação densa) falha em menos de um segundo.
+- `--reuse-sources` só aceita fontes preservadas em `sources/<arquivo>`
+  (caminho absoluto, `..` ou subpasta no `download-control.json` são erro, não
+  "fonte ausente"). A integridade passa a ser o SHA-256, gravado com a `url`
+  de origem no `download-control.json`; as entradas antigas, só com SHA-1,
+  continuam válidas, sem regravar o controle. A pasta de saída é uma premissa
+  de confiança: o hash detecta corrupção, não adulteração por quem escreve
+  nela.
+- Os links da DCB (coleção, item e planilha) só são seguidos em
+  `https://bibliotecadigital.anvisa.gov.br`, e o `download_url` do SIGTAP só em
+  `https://raw.githubusercontent.com`.
+- O texto de fontes copiado para logs e erros escapa também os caracteres de
+  formato (bidirecionais, largura zero, BOM, hífen condicional) e os separadores
+  de linha e de parágrafo (U+2028, U+2029), além dos de controle. Listas de
+  aviso mostram no máximo 10 itens (`N valores, primeiros 10: …`).
 
 ## [0.5.1] - 2026-10-31
 
