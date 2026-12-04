@@ -54,7 +54,12 @@ fn csv_source(header: &str, rows: &[&[(&str, &str)]]) -> Vec<u8> {
 /// no-break space), which the program refuses to read in any other form.
 const MEDICINES_PMC_HEADER: &str = include_str!("fixtures/sheet_headers/medicines_pmc.txt");
 
-/// A PMC list with one presentation of the registration `123456789`.
+/// The fewest presentations the program accepts in a PMC list (`CMED_PMC_MIN_ROWS`).
+const PMC_MIN_ROWS: usize = 10_000;
+
+/// A PMC list with one presentation of the registration `123456789`, followed by
+/// the other presentations that bring it to the floor of the program: each of a
+/// registration of its own that no product of the fixtures has.
 fn pmc_source() -> Vec<u8> {
     let header: Vec<&str> = MEDICINES_PMC_HEADER
         .trim_end_matches(['\r', '\n'])
@@ -80,9 +85,29 @@ fn pmc_source() -> Vec<u8> {
                 .map_or(Cell::Empty, |(_, value)| Cell::Text(value))
         })
         .collect();
+    let registration = header.iter().position(|name| *name == "REGISTRO").unwrap();
+    let registrations: Vec<String> = (1..PMC_MIN_ROWS)
+        .map(|index| format!("{:09}0001", 500_000_000 + index))
+        .collect();
+    let filler: Vec<Vec<Cell>> = registrations
+        .iter()
+        .map(|number| {
+            (0..=registration)
+                .map(|column| {
+                    if column == registration {
+                        Cell::Text(number)
+                    } else {
+                        Cell::Empty
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut rows: Vec<&[Cell]> = vec![&head, &row];
+    rows.extend(filler.iter().map(Vec::as_slice));
     workbook(&[
         ("Cabeçalho", &[&[Cell::Text("Secretaria Executiva - CMED")]]),
-        ("Lista PMC", &[&head, &row]),
+        ("Lista PMC", &rows),
     ])
 }
 

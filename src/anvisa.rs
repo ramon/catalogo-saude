@@ -284,6 +284,29 @@ pub struct Medicines {
     pub several_sequences: Vec<String>,
 }
 
+impl Medicines {
+    /// The aggregated warnings of the normalization, one line each and only
+    /// when there is something to say.
+    fn report_warnings(&self) {
+        if !self.several_sequences.is_empty() {
+            eprintln!(
+                "Medicamentos: {} identificadores com mais de um CO_SEQ_PRODUTO (mantidos como um produto): {}",
+                self.several_sequences.len(),
+                log_list(&self.several_sequences, |id| log_text(id))
+            );
+        }
+        if !self.unknown_classes.is_empty() {
+            let codes = self.unknown_classes.keys().cloned().collect::<Vec<_>>();
+            eprintln!(
+                "Medicamentos: {} códigos de classe terapêutica fora da referência, publicados como vieram, em {} produtos ativos: {}",
+                self.unknown_classes.len(),
+                self.unknown_classes.values().sum::<usize>(),
+                log_list(&codes, |code| log_text(code))
+            );
+        }
+    }
+}
+
 /// The identifier of a product as `(kind, number)`: its registration, else its
 /// notification number, else its process, as the source has them (no zero added
 /// or dropped); the `source_identifier` is `kind:number`. `None` when the line
@@ -384,13 +407,7 @@ fn normalize_medicines_with(
         })
         .map(|(id, _)| id.clone())
         .collect();
-    if !several_sequences.is_empty() {
-        eprintln!(
-            "Medicamentos: {} identificadores com mais de um CO_SEQ_PRODUTO (mantidos como um produto): {}",
-            several_sequences.len(),
-            log_list(&several_sequences, |id| log_text(id))
-        );
-    }
+
     eprintln!(
         "Medicamentos: {} produtos agrupados, {unidentified} linhas sem registro, notificação nem processo descartadas",
         by_product.len()
@@ -579,21 +596,14 @@ fn normalize_medicines_with(
             .join(", "),
         inactive.len()
     );
-    if !unknown_classes.is_empty() {
-        let codes = unknown_classes.keys().cloned().collect::<Vec<_>>();
-        eprintln!(
-            "Medicamentos: {} códigos de classe terapêutica fora da referência, publicados como vieram, em {} produtos ativos: {}",
-            unknown_classes.len(),
-            unknown_classes.values().sum::<usize>(),
-            log_list(&codes, |code| log_text(code))
-        );
-    }
-    Ok(Medicines {
+    let medicines = Medicines {
         items,
         inactive,
         unknown_classes,
         several_sequences,
-    })
+    };
+    medicines.report_warnings();
+    Ok(medicines)
 }
 
 /// The `id` of a reference entry: a number or a text (the codes of the

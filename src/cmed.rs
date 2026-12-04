@@ -603,7 +603,7 @@ mod tests {
             );
         }
         let mut renamed = header();
-        renamed[1].push_str("X");
+        renamed[1].push('X');
         let cells: Vec<Cell> = renamed.iter().map(|text| Cell::Text(text)).collect();
         let error = error_of(read(&workbook(&[(SHEET, &[&cells])])));
         assert!(error.contains("cabeçalho da planilha diferente do esperado"));
@@ -692,7 +692,7 @@ mod tests {
         // The most the list of 2026-11-09 has in a registration is 57
         // (`125680195`): the limit is 4,49 times that.
         assert_eq!(CMED_PMC_MAX_PER_REGISTRATION, 256);
-        assert!(CMED_PMC_MAX_PER_REGISTRATION >= 4 * 57);
+        const { assert!(CMED_PMC_MAX_PER_REGISTRATION >= 4 * 57) };
     }
 
     #[test]
