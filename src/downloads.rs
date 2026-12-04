@@ -1,4 +1,6 @@
+use crate::log_text::log_text;
 use crate::output::write_atomic;
+use crate::source_limits::{DISCOVERY_LIMIT, LimitExceeded, bounded_text, download_limit};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -6,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -23,6 +25,12 @@ pub const SIGTAP: &str = "https://api.github.com/repos/RenatoKR/SIGTAP/contents/
 pub const DCB_COLLECTION: &str =
     "https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933";
 pub const ANS: &str = "https://www.gov.br/ans/pt-br/arquivos/assuntos/prestadores/padrao-para-troca-de-informacao-de-saude-suplementar-tiss/padrao-tiss-tabelas-relacionadas/padraotiss_mapeamento_tuss_sigtap.zip";
+
+/// The only host the DCB collection, its items and its spreadsheet may have.
+pub const DCB_HOST: &str = "bibliotecadigital.anvisa.gov.br";
+/// The only host of the SIGTAP ZIP: `download_url` of the GitHub contents API
+/// is `raw.githubusercontent.com` for the files of the repository.
+pub const SIGTAP_DOWNLOAD_HOST: &str = "raw.githubusercontent.com";
 
 #[derive(Serialize)]
 pub struct SourceInfo {
@@ -53,7 +61,15 @@ pub struct DownloadedFile {
     pub name: String,
     pub filename: String,
     pub downloaded_at: String,
+    /// Still written because older binaries require it; the SHA-256 is what
+    /// the reuse validates when it exists.
     pub sha1: String,
+    /// Absent in entries written before ADR 0005.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Where the file came from. Absent in entries written before ADR 0005.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +81,8 @@ struct GitHubDirectoryEntry {
 pub fn latest_sigtap_url(
     client: &reqwest::blocking::Client,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let body = client.get(SIGTAP).send()?.error_for_status()?.text()?;
+    let response = client.get(SIGTAP).send()?.error_for_status()?;
+    let body = bounded_text(response, DISCOVERY_LIMIT, "sigtap (listagem do GitHub)")?;
     let entries: Vec<GitHubDirectoryEntry> = serde_json::from_str(&body)?;
     let latest = entries
         .into_iter()
@@ -78,10 +95,12 @@ pub fn latest_sigtap_url(
             crate::log_text::log_text(&latest.name)
         )
     })?;
-    eprintln!(
-        "ZIP SIGTAP mais recente: {}",
-        crate::log_text::log_text(&latest.name)
-    );
+    check_source_url(
+        &reqwest::Url::parse(&url)?,
+        SIGTAP_DOWNLOAD_HOST,
+        "download_url do SIGTAP",
+    )?;
+    eprintln!("ZIP SIGTAP mais recente: {}", log_text(&latest.name));
     Ok(url)
 }
 
@@ -89,11 +108,14 @@ pub fn latest_dcb_url(
     client: &reqwest::blocking::Client,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let collection_url = reqwest::Url::parse(DCB_COLLECTION)?;
-    let collection_html = client
-        .get(collection_url.clone())
-        .send()?
-        .error_for_status()?
-        .text()?;
+    let collection_html = bounded_text(
+        client
+            .get(collection_url.clone())
+            .send()?
+            .error_for_status()?,
+        DISCOVERY_LIMIT,
+        "dcb (página da coleção)",
+    )?;
     let document = scraper::Html::parse_document(&collection_html);
     let item_selector = scraper::Selector::parse("a[href*='/handle/anvisa/']")?;
     let item_url = document
@@ -108,11 +130,12 @@ pub fn latest_dcb_url(
                 .and_then(|href| collection_url.join(href).ok())
         })
         .ok_or("A coleção DCB não apresentou item marcado como vigente")?;
-    let item_html = client
-        .get(item_url.clone())
-        .send()?
-        .error_for_status()?
-        .text()?;
+    check_source_url(&item_url, DCB_HOST, "item vigente da coleção DCB")?;
+    let item_html = bounded_text(
+        client.get(item_url.clone()).send()?.error_for_status()?,
+        DISCOVERY_LIMIT,
+        "dcb (página do item)",
+    )?;
     let document = scraper::Html::parse_document(&item_html);
     let file_selector = scraper::Selector::parse("a[href*='/bitstream/anvisa/']")?;
     let file_url = document
@@ -125,6 +148,7 @@ pub fn latest_dcb_url(
                 .flatten()
         })
         .ok_or("O item vigente da coleção DCB não apresentou planilha XLSX")?;
+    check_source_url(&file_url, DCB_HOST, "planilha DCB")?;
     eprintln!("Planilha DCB vigente: {file_url}");
     Ok(file_url.into())
 }
@@ -150,16 +174,81 @@ pub fn fetch(
     Ok(fs::read(path)?)
 }
 
-/// True when `--reuse-sources` would reuse the file for `name`: the latest
-/// control entry with that name exists and its file is still on disk. The
-/// SHA-1 is validated later, by `fetch_file`.
-pub fn has_preserved_source(download_control: &DownloadControl, output: &Path, name: &str) -> bool {
-    download_control
+/// Fails unless `url` is `https` on exactly `host`, with no credentials and no
+/// other port. Checked before a link found in a page is requested.
+pub fn check_source_url(
+    url: &reqwest::Url,
+    host: &str,
+    what: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let allowed = url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none();
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what}: endereço fora do permitido (esperado https://{host}): {}",
+            log_text(url.as_str())
+        )
+        .into())
+    }
+}
+
+/// The latest control entry of `name` and the path of its file. The file name
+/// must be exactly `sources/<file>`: an absolute path, `..`, another folder or
+/// a sub-folder is an error, never "absent", so a doctored control cannot make
+/// the reuse hash or read a file outside the preserved sources. The check is
+/// lexical (symbolic links inside `sources/` are followed): the output folder is
+/// trusted (ADR 0005). The file may not exist.
+fn resolve_preserved<'a>(
+    download_control: &'a DownloadControl,
+    output: &Path,
+    name: &str,
+) -> Result<Option<(&'a DownloadedFile, PathBuf)>, Box<dyn std::error::Error>> {
+    let Some(saved) = download_control
         .files
         .iter()
         .rev()
         .find(|entry| entry.name == name)
-        .is_some_and(|entry| output.join(&entry.filename).exists())
+    else {
+        return Ok(None);
+    };
+    let invalid = || {
+        format!(
+            "download-control.json: caminho inválido para {}: {} (esperado sources/<arquivo>)",
+            log_text(name),
+            log_text(&saved.filename)
+        )
+    };
+    let mut components = Path::new(&saved.filename).components();
+    let file = match (components.next(), components.next(), components.next()) {
+        (Some(Component::Normal(folder)), Some(Component::Normal(file)), None)
+            if folder == "sources" =>
+        {
+            file.to_str().ok_or_else(invalid)?
+        }
+        _ => return Err(invalid().into()),
+    };
+    // Rejects spellings that components() flattens, such as `sources/./a`.
+    if saved.filename != format!("sources/{file}") {
+        return Err(invalid().into());
+    }
+    Ok(Some((saved, output.join("sources").join(file))))
+}
+
+/// True when `--reuse-sources` would reuse the file for `name`: the latest
+/// control entry with that name exists and its file is still on disk. The
+/// hash is validated later, by `fetch_file`. An invalid file name in the
+/// control is an error.
+pub fn has_preserved_source(
+    download_control: &DownloadControl,
+    output: &Path,
+    name: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(resolve_preserved(download_control, output, name)?.is_some_and(|(_, path)| path.exists()))
 }
 
 pub fn fetch_file(
@@ -171,31 +260,76 @@ pub fn fetch_file(
     manifest: &mut Manifest,
     download_control: &mut DownloadControl,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    fetch_file_limited(
+        client,
+        name,
+        url,
+        download_limit(name),
+        reuse_sources,
+        output,
+        manifest,
+        download_control,
+    )
+}
+
+/// `fetch_file` with an explicit limit of bytes, for the download and for the
+/// reuse. Tests use small limits.
+#[allow(clippy::too_many_arguments)]
+fn fetch_file_limited(
+    client: &reqwest::blocking::Client,
+    name: &str,
+    url: &str,
+    limit: u64,
+    reuse_sources: bool,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if reuse_sources {
-        if let Some(saved) = download_control
-            .files
-            .iter()
-            .rev()
-            .find(|entry| entry.name == name)
-        {
-            let path = output.join(&saved.filename);
+        if let Some((saved, path)) = resolve_preserved(download_control, output, name)? {
             if path.exists() {
-                let digest = hash_source(BufReader::new(File::open(&path)?), None)?;
-                if digest.sha1 != saved.sha1 {
-                    return Err(format!(
-                        "SHA-1 diverge para a fonte preservada {name}: {}",
-                        saved.filename
-                    )
-                    .into());
+                // `metadata` follows symbolic links, like `File::open`.
+                let size = fs::metadata(&path)?.len();
+                if size > limit {
+                    return Err(
+                        LimitExceeded::new(name, "bytes da fonte preservada", size, limit).into(),
+                    );
                 }
+                let digest = hash_source(BufReader::new(File::open(&path)?), None, name, limit)?;
+                let validated = match &saved.sha256 {
+                    Some(expected) => {
+                        if !digest.sha256.eq_ignore_ascii_case(expected) {
+                            return Err(format!(
+                                "SHA-256 diverge para a fonte preservada {name}: {}",
+                                log_text(&saved.filename)
+                            )
+                            .into());
+                        }
+                        "SHA-256"
+                    }
+                    None => {
+                        if digest.sha1 != saved.sha1 {
+                            return Err(format!(
+                                "SHA-1 diverge para a fonte preservada {name}: {}",
+                                log_text(&saved.filename)
+                            )
+                            .into());
+                        }
+                        "SHA-1"
+                    }
+                };
                 eprintln!(
-                    "Reutilizando {name}: {} ({} bytes, SHA-1 validado)",
-                    saved.filename, digest.bytes
+                    "Reutilizando {name}: {} ({} bytes, {validated} validado)",
+                    log_text(&saved.filename),
+                    digest.bytes
                 );
                 manifest.sources.insert(
                     name.into(),
                     SourceInfo {
-                        url: url.into(),
+                        // The origin the file was downloaded from, when the
+                        // control recorded it; entries from before ADR 0005
+                        // keep the requested URL.
+                        url: saved.url.clone().unwrap_or_else(|| url.into()),
                         sha256: digest.sha256,
                         bytes: digest.bytes,
                         download_elapsed_ms: 0,
@@ -231,8 +365,17 @@ pub fn fetch_file(
         attempt += 1;
         let result = (|| {
             let response = client.get(url).send()?.error_for_status()?;
+            if let Some(declared) = response.content_length().filter(|length| *length > limit) {
+                return Err(LimitExceeded::new(
+                    name,
+                    "bytes declarados (Content-Length)",
+                    declared,
+                    limit,
+                )
+                .into());
+            }
             let mut file = File::create(&temporary_path)?;
-            let digest = hash_source(response, Some(&mut file))?;
+            let digest = hash_source(response, Some(&mut file), name, limit)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary_path, &path)?;
@@ -242,6 +385,10 @@ pub fn fetch_file(
             Ok(digest) => break digest,
             Err(error) => {
                 let _ = fs::remove_file(&temporary_path);
+                // A limit is a property of the source: trying again cannot help.
+                if error.is::<LimitExceeded>() {
+                    return Err(error);
+                }
                 if attempt >= 4 || !retryable_download_error(error.as_ref()) {
                     return Err(format!(
                         "Falha ao baixar {name} ({url}) após {attempt} tentativa(s): {error:?}"
@@ -263,6 +410,8 @@ pub fn fetch_file(
         filename,
         downloaded_at: downloaded_at.to_rfc3339(),
         sha1: digest.sha1,
+        sha256: Some(digest.sha256.clone()),
+        url: Some(url.into()),
     });
     write_atomic(
         &output.join("download-control.json"),
@@ -300,6 +449,10 @@ pub fn save_source_bytes(
     manifest: &mut Manifest,
     download_control: &mut DownloadControl,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let limit = download_limit(name);
+    if bytes.len() as u64 > limit {
+        return Err(LimitExceeded::new(name, "bytes da fonte", bytes.len() as u64, limit).into());
+    }
     let downloaded_at = Utc::now();
     let filename = format!(
         "sources/{}-{}.{}",
@@ -309,12 +462,14 @@ pub fn save_source_bytes(
     );
     let path = output.join(&filename);
     write_atomic(&path, bytes)?;
-    let digest = hash_source(std::io::Cursor::new(bytes), None)?;
+    let digest = hash_source(std::io::Cursor::new(bytes), None, name, limit)?;
     download_control.files.push(DownloadedFile {
         name: name.into(),
         filename,
         downloaded_at: downloaded_at.to_rfc3339(),
         sha1: digest.sha1,
+        sha256: Some(digest.sha256.clone()),
+        url: Some(source_url.into()),
     });
     write_atomic(
         &output.join("download-control.json"),
@@ -368,9 +523,13 @@ struct SourceDigest {
     sha256: String,
 }
 
+/// Hashes `reader` while copying it to `copy`, and stops with a
+/// `LimitExceeded` as soon as it has read more than `limit` bytes.
 fn hash_source(
     mut reader: impl Read,
     mut copy: Option<&mut File>,
+    source: &str,
+    limit: u64,
 ) -> Result<SourceDigest, Box<dyn std::error::Error>> {
     let mut sha1 = Sha1::new();
     let mut sha256 = Sha256::new();
@@ -387,6 +546,15 @@ fn hash_source(
             file.write_all(&buffer[..count])?;
         }
         bytes += count;
+        if bytes as u64 > limit {
+            return Err(LimitExceeded::new(
+                source,
+                "bytes recebidos (ao menos)",
+                bytes as u64,
+                limit,
+            )
+            .into());
+        }
     }
     Ok(SourceDigest {
         bytes,
@@ -629,7 +797,8 @@ mod tests {
         ));
         let bytes = (0..200_000).map(|i| (i % 256) as u8).collect::<Vec<_>>();
         let mut file = File::create(&path).unwrap();
-        let streamed = hash_source(Cursor::new(&bytes), Some(&mut file)).unwrap();
+        let streamed =
+            hash_source(Cursor::new(&bytes), Some(&mut file), "example", u64::MAX).unwrap();
         drop(file);
         assert_eq!(streamed.bytes, bytes.len());
         assert_eq!(
@@ -666,6 +835,8 @@ mod tests {
                 filename: "sources/example.csv".into(),
                 downloaded_at: String::new(),
                 sha1: "incorrect".into(),
+                sha256: None,
+                url: None,
             }],
         };
         let mut manifest = Manifest {
@@ -706,18 +877,373 @@ mod tests {
             filename: filename.into(),
             downloaded_at: String::new(),
             sha1: String::new(),
+            sha256: None,
+            url: None,
         };
         let mut control = DownloadControl {
             schema_version: 1,
             files: vec![entry("dcb", "sources/dcb-old.xlsx")],
         };
-        assert!(!has_preserved_source(&control, &directory, "dcb"));
+        assert!(!has_preserved_source(&control, &directory, "dcb").unwrap());
         fs::write(directory.join("sources/dcb-old.xlsx"), b"x").unwrap();
-        assert!(has_preserved_source(&control, &directory, "dcb"));
-        assert!(!has_preserved_source(&control, &directory, "portaria_344"));
+        assert!(has_preserved_source(&control, &directory, "dcb").unwrap());
+        assert!(!has_preserved_source(&control, &directory, "portaria_344").unwrap());
         // Only the latest entry counts, as in `fetch_file`.
         control.files.push(entry("dcb", "sources/dcb-new.xlsx"));
-        assert!(!has_preserved_source(&control, &directory, "dcb"));
+        assert!(!has_preserved_source(&control, &directory, "dcb").unwrap());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    fn temporary_output(label: &str) -> PathBuf {
+        let output = std::env::temp_dir().join(format!(
+            "catalogo-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(output.join("sources")).unwrap();
+        output
+    }
+
+    fn hex(bytes: &[u8], sha256: bool) -> String {
+        let digest = if sha256 {
+            Sha256::digest(bytes).to_vec()
+        } else {
+            Sha1::digest(bytes).to_vec()
+        };
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn control_entry(
+        name: &str,
+        filename: &str,
+        contents: &[u8],
+        with_sha256: bool,
+        url: Option<&str>,
+    ) -> DownloadControl {
+        DownloadControl {
+            schema_version: 1,
+            files: vec![DownloadedFile {
+                name: name.into(),
+                filename: filename.into(),
+                downloaded_at: String::new(),
+                sha1: hex(contents, false),
+                sha256: with_sha256.then(|| hex(contents, true)),
+                url: url.map(str::to_owned),
+            }],
+        }
+    }
+
+    fn reuse(
+        control: &mut DownloadControl,
+        output: &Path,
+        limit: u64,
+    ) -> (Result<PathBuf, Box<dyn std::error::Error>>, Manifest) {
+        let mut manifest = empty_manifest();
+        let result = fetch_file_limited(
+            &reqwest::blocking::Client::new(),
+            "example",
+            "http://requested.invalid/collection",
+            limit,
+            true,
+            output,
+            &mut manifest,
+            control,
+        );
+        (result, manifest)
+    }
+
+    #[test]
+    fn download_over_limit_fails_once_without_leftovers() {
+        // Declared by Content-Length: refused before the body is read.
+        // Not declared (the body ends with the connection): cut at the limit.
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n0123456789012345678901234567890123456789",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789012345678901234567890123456789",
+        ] {
+            let (url, server) = download_fixture(vec![Some(response)]);
+            let output = temporary_output("over-limit");
+            let mut control = DownloadControl {
+                schema_version: 1,
+                files: vec![],
+            };
+            let mut manifest = empty_manifest();
+            let error = fetch_file_limited(
+                &reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap(),
+                "example",
+                &url,
+                10,
+                false,
+                &output,
+                &mut manifest,
+                &mut control,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("excede o teto") && message.contains("example"),
+                "{message}"
+            );
+            assert!(error.is::<LimitExceeded>());
+            // The fixture serves one request and then stops listening: a retry
+            // would fail to connect and the error would not be the limit.
+            assert_eq!(server.join().unwrap(), 1, "limit errors are not retried");
+            assert_eq!(fs::read_dir(output.join("sources")).unwrap().count(), 0);
+            assert!(control.files.is_empty() && manifest.sources.is_empty());
+            assert!(!output.join("download-control.json").exists());
+            fs::remove_dir_all(output).unwrap();
+        }
+    }
+
+    #[test]
+    fn download_records_hashes_and_origin_url() {
+        let (url, server) = download_fixture(vec![Some(
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture",
+        )]);
+        let output = temporary_output("download-origin");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let mut manifest = empty_manifest();
+        fetch_file(
+            &reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            "example",
+            &url,
+            false,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap();
+        server.join().unwrap();
+        let entry = &control.files[0];
+        assert_eq!(entry.sha1, hex(b"fixture", false));
+        assert_eq!(
+            entry.sha256.as_deref(),
+            Some(hex(b"fixture", true).as_str())
+        );
+        assert_eq!(entry.url.as_deref(), Some(url.as_str()));
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("download-control.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["files"][0]["sha256"], hex(b"fixture", true));
+        assert_eq!(written["files"][0]["url"], url);
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn reuse_rejects_filename_outside_sources() {
+        let output = temporary_output("bad-filename");
+        fs::write(output.join("sources/a"), b"x").unwrap();
+        fs::write(output.join("x.csv"), b"x").unwrap();
+        for filename in [
+            "/etc/passwd",
+            "../x",
+            "sources/../x",
+            "sources/a/b",
+            "x.csv",
+            "sources/./a",
+            "sources//a",
+            "sources/a/",
+            "sources",
+            "sources/",
+            "",
+            "other/a",
+        ] {
+            let mut control = control_entry("example", filename, b"x", true, None);
+            let (result, manifest) = reuse(&mut control, &output, 1000);
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("caminho inválido para example"),
+                "{filename}: {error}"
+            );
+            assert!(manifest.sources.is_empty());
+            assert!(
+                has_preserved_source(&control, &output, "example").is_err(),
+                "{filename}"
+            );
+        }
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn invalid_filename_message_neutralizes_the_control_text() {
+        let output = temporary_output("bad-filename-log");
+        let mut control = control_entry("example", "../x\u{1b}[2J\u{202e}", b"x", true, None);
+        let (result, _) = reuse(&mut control, &output, 1000);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            !error.contains('\u{1b}') && !error.contains('\u{202e}'),
+            "{error}"
+        );
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_accepts_symlink_inside_sources() {
+        let output = temporary_output("symlink");
+        let elsewhere = temporary_output("symlink-target");
+        fs::write(elsewhere.join("sources/real.csv"), b"fixture").unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.join("sources/real.csv"),
+            output.join("sources/link.csv"),
+        )
+        .unwrap();
+        let mut control = control_entry("example", "sources/link.csv", b"fixture", true, None);
+        let (result, manifest) = reuse(&mut control, &output, 1000);
+        assert_eq!(result.unwrap(), output.join("sources/link.csv"));
+        assert!(manifest.sources["example"].reused_from_disk);
+        assert!(has_preserved_source(&control, &output, "example").unwrap());
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_dir_all(elsewhere).unwrap();
+    }
+
+    #[test]
+    fn reuse_rejects_preserved_file_over_limit() {
+        let output = temporary_output("reuse-limit");
+        fs::write(output.join("sources/a.csv"), b"0123456789ab").unwrap();
+        // The hashes are wrong on purpose: the size is checked first.
+        let mut control = control_entry("example", "sources/a.csv", b"other", true, None);
+        let (result, manifest) = reuse(&mut control, &output, 10);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("excede o teto") && error.contains("12 > 10"),
+            "{error}"
+        );
+        assert!(manifest.sources.is_empty());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn reuse_validates_sha256_when_recorded() {
+        let output = temporary_output("reuse-sha256");
+        fs::write(output.join("sources/a.csv"), b"fixture").unwrap();
+        // Right SHA-1, wrong SHA-256: the SHA-256 decides.
+        let mut control = control_entry("example", "sources/a.csv", b"fixture", true, None);
+        control.files[0].sha256 = Some(hex(b"other", true));
+        let (result, manifest) = reuse(&mut control, &output, 1000);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("SHA-256 diverge"), "{error}");
+        assert!(manifest.sources.is_empty());
+        // Wrong SHA-1, right SHA-256: the legacy hash is not consulted.
+        control.files[0].sha256 = Some(hex(b"fixture", true).to_uppercase());
+        control.files[0].sha1 = "incorrect".into();
+        let (result, manifest) = reuse(&mut control, &output, 1000);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(manifest.sources["example"].sha256, hex(b"fixture", true));
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn legacy_sha1_only_entry_is_still_reused() {
+        let output = temporary_output("reuse-legacy");
+        fs::write(output.join("sources/a.csv"), b"fixture").unwrap();
+        let mut control = control_entry("example", "sources/a.csv", b"fixture", false, None);
+        let (result, manifest) = reuse(&mut control, &output, 1000);
+        assert!(result.is_ok(), "{result:?}");
+        // No origin recorded: the manifest keeps the requested URL, as before.
+        assert_eq!(
+            manifest.sources["example"].url,
+            "http://requested.invalid/collection"
+        );
+        // Nothing is rewritten in the control.
+        assert!(control.files[0].sha256.is_none() && control.files[0].url.is_none());
+        assert!(!output.join("download-control.json").exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn reuse_records_saved_origin_url() {
+        let output = temporary_output("reuse-origin");
+        fs::write(output.join("sources/a.csv"), b"fixture").unwrap();
+        let origin =
+            "https://bibliotecadigital.anvisa.gov.br/jspui/bitstream/anvisa/22551/1/a.xlsx";
+        let mut control = control_entry("example", "sources/a.csv", b"fixture", true, Some(origin));
+        let (result, manifest) = reuse(&mut control, &output, 1000);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(manifest.sources["example"].url, origin);
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn control_roundtrip_is_backward_compatible() {
+        // A control written before ADR 0005 is read, and written back as it was.
+        let old = r#"{"schema_version":1,"files":[{"name":"dcb","filename":"sources/dcb-1.xlsx","downloaded_at":"t","sha1":"abc"}]}"#;
+        let control: DownloadControl = serde_json::from_str(old).unwrap();
+        assert!(control.files[0].sha256.is_none() && control.files[0].url.is_none());
+        assert_eq!(serde_json::to_string(&control).unwrap(), old);
+        // A new control has both hashes and the origin, and an older binary
+        // (which does not know the new fields) still reads it.
+        let new = control_entry("dcb", "sources/dcb-2.xlsx", b"x", true, Some("https://a/b"));
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""sha1":""#) && text.contains(r#""sha256":""#));
+        assert!(text.contains(r#""url":"https://a/b""#));
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldFile {
+            name: String,
+            filename: String,
+            downloaded_at: String,
+            sha1: String,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldControl {
+            schema_version: u8,
+            files: Vec<OldFile>,
+        }
+        assert_eq!(
+            serde_json::from_str::<OldControl>(&text)
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn links_outside_the_allowed_host_are_rejected() {
+        let check = |url: &str, host: &str| {
+            check_source_url(&reqwest::Url::parse(url).unwrap(), host, "link")
+        };
+        let bitstream =
+            "https://bibliotecadigital.anvisa.gov.br/jspui/bitstream/anvisa/22551/1/a.xlsx";
+        assert!(check(bitstream, DCB_HOST).is_ok());
+        assert!(
+            check(
+                "https://raw.githubusercontent.com/RenatoKR/SIGTAP/main/tabelas/a.zip",
+                SIGTAP_DOWNLOAD_HOST
+            )
+            .is_ok()
+        );
+        for url in [
+            "http://bibliotecadigital.anvisa.gov.br/a.xlsx",
+            "https://evil.example/a.xlsx",
+            "https://bibliotecadigital.anvisa.gov.br.evil.example/a.xlsx",
+            "https://sub.bibliotecadigital.anvisa.gov.br/a.xlsx",
+            "https://bibliotecadigital.anvisa.gov.br@evil.example/a.xlsx",
+            "https://user:pass@bibliotecadigital.anvisa.gov.br/a.xlsx",
+            "https://bibliotecadigital.anvisa.gov.br:8443/a.xlsx",
+            "ftp://bibliotecadigital.anvisa.gov.br/a.xlsx",
+        ] {
+            let error = check(url, DCB_HOST).unwrap_err().to_string();
+            assert!(error.contains("fora do permitido"), "{url}: {error}");
+        }
+        // The SIGTAP host does not allow the LFS host or another GitHub host.
+        for url in [
+            "https://media.githubusercontent.com/media/RenatoKR/SIGTAP/main/a.zip",
+            "https://github.com/RenatoKR/SIGTAP/raw/main/a.zip",
+            "http://raw.githubusercontent.com/RenatoKR/SIGTAP/main/a.zip",
+        ] {
+            assert!(check(url, SIGTAP_DOWNLOAD_HOST).is_err(), "{url}");
+        }
     }
 }

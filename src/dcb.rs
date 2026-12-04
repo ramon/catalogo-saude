@@ -124,7 +124,7 @@ pub fn collect(
 ) -> Result<(Vec<Value>, Vec<Value>), Box<dyn Error>> {
     // A preserved source needs no network: the collection page is only scraped
     // to find the newest file, and the manifest then records the collection URL.
-    let url = if reuse_sources && has_preserved_source(download_control, output, "dcb") {
+    let url = if reuse_sources && has_preserved_source(download_control, output, "dcb")? {
         DCB_COLLECTION.to_string()
     } else {
         latest_dcb_url(client)?
