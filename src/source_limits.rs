@@ -728,14 +728,31 @@ pub const COSMETICS_LINES: LineLimits = LineLimits {
 pub struct TableLimits {
     /// Columns in the layout of one table.
     pub max_layout_columns: usize,
+    /// Bytes of the layout file of one table.
+    pub max_layout_bytes: u64,
+    /// Last character (`Fim`) a column of a layout may end at.
+    pub max_line_chars: usize,
     /// Sum of lines times columns of all the tables.
     pub max_cells: u64,
+    /// Estimated bytes of the rows of all the tables.
+    pub max_materialized_bytes: u64,
 }
 
-/// SIGTAP: 16 columns in the widest layout and 1.454.861 cells in 41 tables.
+/// What one table row costs besides its columns, and what one column of a row
+/// costs besides its text: the map entry and the `String` (approximate).
+pub const TABLE_ROW_COST: u64 = 64;
+pub const TABLE_CELL_COST: u64 = 64;
+
+/// Measured in the SIGTAP of 2026-11-11: 16 columns in the widest layout, 551
+/// bytes in the largest layout, `Fim` up to 4.154, 1.454.861 cells in 41
+/// tables and 172 MB of estimated rows. Limits: 64 columns, 64 KiB, 32.768,
+/// 20 million cells and 1 GiB.
 pub const SIGTAP_TABLES: TableLimits = TableLimits {
     max_layout_columns: 64,
+    max_layout_bytes: 64 * KIB,
+    max_line_chars: 32_768,
     max_cells: 20_000_000,
+    max_materialized_bytes: GIB,
 };
 
 #[cfg(test)]
