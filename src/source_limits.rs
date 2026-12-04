@@ -36,6 +36,9 @@ pub struct LimitExceeded {
     pub what: &'static str,
     pub found: u64,
     pub limit: u64,
+    /// The reference size the limit was derived from, when it is a download
+    /// limit of a source that has one.
+    pub reference: Option<Reference>,
 }
 
 impl LimitExceeded {
@@ -45,7 +48,21 @@ impl LimitExceeded {
             what,
             found,
             limit,
+            reference: None,
         }
+    }
+
+    /// A limit of bytes of the source `name`.
+    ///
+    /// When `limit` is the one of the table and the source has a reference
+    /// size, the message says the limit is twice that size.
+    pub fn download(name: &str, what: &'static str, found: u64, limit: u64) -> Self {
+        let mut error = Self::new(name, what, found, limit);
+        error.reference = DOWNLOAD_LIMITS
+            .iter()
+            .find(|(known, table_limit, _)| *known == name && *table_limit == limit)
+            .and_then(|(_, _, reference)| *reference);
+        error
     }
 }
 
@@ -53,9 +70,17 @@ impl fmt::Display for LimitExceeded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Fonte {}: {} excede o teto ({} > {}); os tetos ficam em src/source_limits.rs",
+            "Fonte {}: {} excede o teto ({} > {}",
             self.source, self.what, self.found, self.limit
-        )
+        )?;
+        if let Some(reference) = &self.reference {
+            write!(
+                formatter,
+                "; o teto é 2× o tamanho de referência ({} bytes em {})",
+                reference.bytes, reference.date
+            )?;
+        }
+        write!(formatter, "); os tetos ficam em src/source_limits.rs")
     }
 }
 
@@ -74,26 +99,64 @@ pub const DISCOVERY_LIMIT: u64 = 8 * MIB;
 /// Limit of a source whose name is not in the table.
 pub const DEFAULT_DOWNLOAD_LIMIT: u64 = 64 * MIB;
 
+/// The size a download limit was derived from, and when it was measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub bytes: u64,
+    pub date: &'static str,
+}
+
+/// Twice `bytes`, rounded up to whole MiB.
+const fn twice_in_mib(bytes: u64) -> u64 {
+    (2 * bytes).div_ceil(MIB) * MIB
+}
+
+const REFERENCE_2026_12_04_CONSULTATION: Reference = Reference {
+    bytes: 115_190_840,
+    date: "2026-12-04",
+};
+const REFERENCE_2026_12_04_OPEN: Reference = Reference {
+    bytes: 46_158_347,
+    date: "2026-12-04",
+};
+const REFERENCE_2026_12_04_PRICES: Reference = Reference {
+    bytes: 10_671_353,
+    date: "2026-12-04",
+};
+
 /// Limits of bytes per source name, with the real size measured on
 /// 2026-11-11 (the DCB on 2026-11-30) in the comment.
-const DOWNLOAD_LIMITS: &[(&str, u64)] = &[
+const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     // 230,0 MB
-    ("cosmetics", GIB),
-    // 114,9 MB
-    ("medicines_consultation", GIB),
-    // 46,1 MB
-    ("medicines_open", 512 * MIB),
-    // 10,7 MB
-    ("medicines_prices", 256 * MIB),
+    ("cosmetics", GIB, None),
+    // The three medicine files are held to twice the size measured on
+    // 2026-12-04 (Content-Length), rounded up to whole MiB: if the Anvisa file
+    // grows past that, the source is refused and the message says so. The files
+    // of 2026-11-11 (114,9 MB, 46,1 MB and 10,7 MB) fit.
+    (
+        "medicines_consultation",
+        twice_in_mib(115_190_840),
+        Some(REFERENCE_2026_12_04_CONSULTATION),
+    ),
+    (
+        "medicines_open",
+        twice_in_mib(46_158_347),
+        Some(REFERENCE_2026_12_04_OPEN),
+    ),
+    (
+        "medicines_prices",
+        twice_in_mib(10_671_353),
+        Some(REFERENCE_2026_12_04_PRICES),
+    ),
     // 2,2 MB, 1,1 MB and 1,3 MB
-    ("sigtap", 64 * MIB),
-    ("ans_tuss_sigtap", 64 * MIB),
-    ("mapa_veterinary_pharmaceutical_products", 64 * MIB),
+    ("sigtap", 64 * MIB, None),
+    ("ans_tuss_sigtap", 64 * MIB, None),
+    ("mapa_veterinary_pharmaceutical_products", 64 * MIB, None),
     // 0,58 MB
-    ("dcb", 32 * MIB),
+    ("dcb", 32 * MIB, None),
     // 0,37 MB and 20 KB
-    ("portaria_344", 16 * MIB),
-    ("cannabis", 16 * MIB),
+    ("portaria_344", 16 * MIB, None),
+    ("cannabis", 16 * MIB, None),
 ];
 
 /// Limit of bytes for the source `name`: for the download, for the reuse of a
@@ -101,8 +164,8 @@ const DOWNLOAD_LIMITS: &[(&str, u64)] = &[
 pub fn download_limit(name: &str) -> u64 {
     DOWNLOAD_LIMITS
         .iter()
-        .find(|(known, _)| *known == name)
-        .map_or(DEFAULT_DOWNLOAD_LIMIT, |(_, limit)| *limit)
+        .find(|(known, _, _)| *known == name)
+        .map_or(DEFAULT_DOWNLOAD_LIMIT, |(_, limit, _)| *limit)
 }
 
 /// Reads at most `limit` bytes. A declared `content_length` over the limit
@@ -115,7 +178,7 @@ pub fn read_bounded(
     source: &str,
 ) -> Result<Vec<u8>, BoxError> {
     if let Some(declared) = content_length.filter(|declared| *declared > limit) {
-        return Err(LimitExceeded::new(
+        return Err(LimitExceeded::download(
             source,
             "bytes declarados (Content-Length)",
             declared,
@@ -126,7 +189,7 @@ pub fn read_bounded(
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(LimitExceeded::new(
+        return Err(LimitExceeded::download(
             source,
             "bytes recebidos (ao menos)",
             bytes.len() as u64,
@@ -561,12 +624,64 @@ mod tests {
         assert_eq!(names.len(), 10, "{names:?}");
         for name in &names {
             assert!(
-                DOWNLOAD_LIMITS.iter().any(|(known, _)| known == name),
+                DOWNLOAD_LIMITS.iter().any(|(known, _, _)| known == name),
                 "{name} has no explicit limit"
             );
         }
         assert_eq!(download_limit("cosmetics"), GIB);
         assert_eq!(download_limit("unknown"), DEFAULT_DOWNLOAD_LIMIT);
+    }
+
+    /// Size of each medicine file measured on 2026-12-04 (Content-Length).
+    const MEDICINE_REFERENCES: [(&str, u64); 3] = [
+        ("medicines_consultation", 115_190_840),
+        ("medicines_open", 46_158_347),
+        ("medicines_prices", 10_671_353),
+    ];
+
+    #[test]
+    fn medicine_download_limits_are_twice_the_reference_in_whole_mib() {
+        // Literals computed apart from the table: 220, 89 and 21 MiB.
+        assert_eq!(download_limit("medicines_consultation"), 230_686_720);
+        assert_eq!(download_limit("medicines_open"), 93_323_264);
+        assert_eq!(download_limit("medicines_prices"), 22_020_096);
+        for (name, reference) in MEDICINE_REFERENCES {
+            let limit = download_limit(name);
+            assert!(limit >= 2 * reference, "{name}");
+            assert!(limit - 2 * reference < MIB, "{name}: rounded up by < 1 MiB");
+        }
+        // The files preserved on 2026-11-11 still fit.
+        for (name, size) in [
+            ("medicines_consultation", 114_866_963),
+            ("medicines_open", 46_062_137),
+            ("medicines_prices", 10_670_502),
+        ] {
+            assert!(size <= download_limit(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn download_limit_message_states_the_reference_of_the_twice_rule() {
+        let error = LimitExceeded::download(
+            "medicines_prices",
+            "bytes declarados (Content-Length)",
+            22_020_097,
+            download_limit("medicines_prices"),
+        )
+        .to_string();
+        for part in [
+            "Fonte medicines_prices",
+            "22020097 > 22020096",
+            "o teto é 2× o tamanho de referência (10671353 bytes em 2026-12-04)",
+        ] {
+            assert!(error.contains(part), "{part} not in {error}");
+        }
+        // Sources without a reference keep the plain message, and so does a
+        // limit that is not the one of the table (tests use small limits).
+        let plain = LimitExceeded::download("dcb", "bytes", 33, 32).to_string();
+        assert!(!plain.contains("referência"), "{plain}");
+        let small = LimitExceeded::download("medicines_prices", "bytes", 11, 10).to_string();
+        assert!(!small.contains("referência"), "{small}");
     }
 
     #[test]

@@ -298,9 +298,13 @@ fn fetch_file_limited(
                 // `metadata` follows symbolic links, like `File::open`.
                 let size = fs::metadata(&path)?.len();
                 if size > limit {
-                    return Err(
-                        LimitExceeded::new(name, "bytes da fonte preservada", size, limit).into(),
-                    );
+                    return Err(LimitExceeded::download(
+                        name,
+                        "bytes da fonte preservada",
+                        size,
+                        limit,
+                    )
+                    .into());
                 }
                 let digest = hash_source(BufReader::new(File::open(&path)?), None, name, limit)?;
                 let validated = match &saved.sha256 {
@@ -373,7 +377,7 @@ fn fetch_file_limited(
         let result = (|| {
             let response = client.get(url).send()?.error_for_status()?;
             if let Some(declared) = response.content_length().filter(|length| *length > limit) {
-                return Err(LimitExceeded::new(
+                return Err(LimitExceeded::download(
                     name,
                     "bytes declarados (Content-Length)",
                     declared,
@@ -458,7 +462,9 @@ pub fn save_source_bytes(
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let limit = download_limit(name);
     if bytes.len() as u64 > limit {
-        return Err(LimitExceeded::new(name, "bytes da fonte", bytes.len() as u64, limit).into());
+        return Err(
+            LimitExceeded::download(name, "bytes da fonte", bytes.len() as u64, limit).into(),
+        );
     }
     let downloaded_at = Utc::now();
     let filename = format!(
@@ -554,7 +560,7 @@ fn hash_source(
         }
         bytes += count;
         if bytes as u64 > limit {
-            return Err(LimitExceeded::new(
+            return Err(LimitExceeded::download(
                 source,
                 "bytes recebidos (ao menos)",
                 bytes as u64,
@@ -1003,6 +1009,85 @@ mod tests {
             assert!(!output.join("download-control.json").exists());
             fs::remove_dir_all(output).unwrap();
         }
+    }
+
+    /// What a medicine-file error has to say: the value found, the limit and
+    /// the reference the limit is twice of.
+    fn assert_prices_limit_message(error: &dyn std::error::Error, found: &str) {
+        let message = error.to_string();
+        for part in [
+            "medicines_prices",
+            found,
+            "22020096",
+            "o teto é 2× o tamanho de referência (10671353 bytes em 2026-12-04)",
+        ] {
+            assert!(message.contains(part), "{part} not in {message}");
+        }
+    }
+
+    #[test]
+    fn declared_medicine_file_over_limit_states_found_limit_and_reference() {
+        let (url, server) = download_fixture(vec![Some(
+            "HTTP/1.1 200 OK\r\nContent-Length: 22020097\r\nConnection: close\r\n\r\n",
+        )]);
+        let output = temporary_output("medicine-declared");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let error = fetch_file(
+            &reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            "medicines_prices",
+            &url,
+            false,
+            &output,
+            &mut empty_manifest(),
+            &mut control,
+        )
+        .unwrap_err();
+        assert_prices_limit_message(error.as_ref(), "22020097");
+        assert!(error.is::<LimitExceeded>());
+        assert_eq!(server.join().unwrap(), 1, "limit errors are not retried");
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn streamed_medicine_file_over_limit_states_found_limit_and_reference() {
+        let limit = download_limit("medicines_prices");
+        let body = std::io::repeat(b'0').take(limit + 1);
+        let error = match hash_source(body, None, "medicines_prices", limit) {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        };
+        assert_prices_limit_message(error.as_ref(), "ao menos");
+        assert!(error.is::<LimitExceeded>());
+    }
+
+    #[test]
+    fn preserved_medicine_file_over_limit_states_found_limit_and_reference() {
+        let output = temporary_output("medicine-preserved");
+        let file = File::create(output.join("sources/a.csv")).unwrap();
+        file.set_len(22_020_097).unwrap();
+        drop(file);
+        let mut control = control_entry("medicines_prices", "sources/a.csv", b"x", true, None);
+        let mut manifest = empty_manifest();
+        let error = fetch_file(
+            &reqwest::blocking::Client::new(),
+            "medicines_prices",
+            "http://requested.invalid/prices",
+            true,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap_err();
+        assert_prices_limit_message(error.as_ref(), "22020097 > 22020096");
+        assert!(manifest.sources.is_empty());
+        fs::remove_dir_all(output).unwrap();
     }
 
     #[test]
