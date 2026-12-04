@@ -89,7 +89,8 @@ pub struct PmcList {
     pub ignored_registrations: usize,
     /// The first of those texts.
     pub ignored_examples: Vec<String>,
-    /// Price cells that are not empty and are not a number: read as no price.
+    /// Price cells that are not empty and are not a price (not in the format, more
+    /// than two decimals, negative, over the ceiling): read as no price.
     pub unparsed_prices: usize,
     /// The first of those, as `column: text`.
     pub unparsed_examples: Vec<String>,
@@ -277,7 +278,7 @@ fn read_pmc_with(
         .into());
     }
     eprintln!(
-        "Lista PMC: {} apresentações lidas (colunas do cabeçalho com ano: {}), {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} preços que não são número{}",
+        "Lista PMC: {} apresentações lidas (colunas do cabeçalho com ano: {}), {} linhas sem REGISTRO de 13 dígitos ignoradas{}, {} células de preço que não são preço{}",
         list.rows.len(),
         log_list(&list.variable_header, |cell| log_text(cell)),
         list.ignored_registrations,
