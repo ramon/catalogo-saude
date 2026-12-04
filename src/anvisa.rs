@@ -1,5 +1,6 @@
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
+use crate::source_limits::{CSV, CsvLimits, check_csv_shape};
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -13,9 +14,21 @@ use std::{
 fn decode(bytes: &[u8]) -> String {
     WINDOWS_1252.decode(bytes).0.into_owned()
 }
+/// Rows of a CSV source, each a map from the header to the trimmed field. The
+/// shape is checked against the limits of `source` before any row is built.
 fn csv_rows(
     bytes: &[u8],
     delimiter: u8,
+    source: &str,
+) -> Result<Vec<HashMap<String, String>>, Box<dyn std::error::Error>> {
+    csv_rows_with(bytes, delimiter, source, &CSV)
+}
+
+fn csv_rows_with(
+    bytes: &[u8],
+    delimiter: u8,
+    source: &str,
+    limits: &CsvLimits,
 ) -> Result<Vec<HashMap<String, String>>, Box<dyn std::error::Error>> {
     let decoded = decode(bytes).into_bytes();
     let mut reader = csv::ReaderBuilder::new()
@@ -27,6 +40,7 @@ fn csv_rows(
         .iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
+    check_csv_shape(&decoded, headers.len(), limits, source)?;
     reader
         .records()
         .map(|result| {
@@ -244,9 +258,9 @@ pub fn normalize_medicines(
     root: &Path,
     portaria_lists: &[Value],
 ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let open_rows = csv_rows(open, b';')?;
-    let consult_rows = csv_rows(consult, b';')?;
-    let price_rows = csv_rows(prices, b';')?;
+    let open_rows = csv_rows(open, b';', "medicines_open")?;
+    let consult_rows = csv_rows(consult, b';', "medicines_consultation")?;
+    let price_rows = csv_rows(prices, b';', "medicines_prices")?;
     eprintln!(
         "Medicamentos: {} registros abertos, {} de consulta, {} preços",
         open_rows.len(),
@@ -472,7 +486,7 @@ fn load_anvisa_mappings(
     Ok(all)
 }
 pub fn normalize_cannabis(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let rows = csv_rows(bytes, b';')?;
+    let rows = csv_rows(bytes, b';', "cannabis")?;
     eprintln!("Cannabis: {} linhas lidas", rows.len());
     let result = rows.iter().enumerate().map(|(i, r)| {
         let name = get(r, "NO_PRODUTO");
@@ -569,6 +583,74 @@ pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_rows_rejects_inflated_shape_before_parsing() {
+        let columns = (0..50)
+            .map(|n| format!("C{n}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        // 1.000 lines made of separators only: tiny lines, 50 cells each.
+        let line = ";".repeat(49);
+        let csv = format!("{columns}\n{}", format!("{line}\n").repeat(1000));
+        let limits = CsvLimits {
+            max_columns: 512,
+            max_cells: 10_000,
+        };
+        let error = csv_rows_with(csv.as_bytes(), b';', "medicines_consultation", &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Fonte medicines_consultation")
+                && error.contains("linhas x colunas")
+                && error.contains("50100 > 10000"),
+            "{error}"
+        );
+        let wide = CsvLimits {
+            max_columns: 49,
+            ..limits
+        };
+        let error = csv_rows_with(csv.as_bytes(), b';', "cannabis", &wide)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("colunas do cabeçalho") && error.contains("50 > 49"),
+            "{error}"
+        );
+        let roomy = CsvLimits {
+            max_cells: 60_000,
+            ..limits
+        };
+        assert_eq!(
+            csv_rows_with(csv.as_bytes(), b';', "cannabis", &roomy)
+                .unwrap()
+                .len(),
+            1000
+        );
+    }
+
+    #[test]
+    fn medicine_and_cannabis_sources_are_checked_by_name() {
+        let wide = (0..513)
+            .map(|n| format!("C{n}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let error = normalize_cannabis(wide.as_bytes()).unwrap_err().to_string();
+        assert!(
+            error.contains("Fonte cannabis") && error.contains("513 > 512"),
+            "{error}"
+        );
+        let error = normalize_medicines(
+            b"A;B\n1;2\n",
+            wide.as_bytes(),
+            b"A;B\n1;2\n",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Fonte medicines_consultation"), "{error}");
+    }
 
     fn split_synonyms(value: &str) -> Vec<&str> {
         split_multivalued("SINONIMOS", value)

@@ -1,11 +1,12 @@
 use crate::output::StatusBatchWriter;
+use crate::source_limits::{COSMETICS_LINES, LimitExceeded, LineLimits};
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter},
+    io::{BufRead, BufReader, BufWriter, Read},
     path::{Path, PathBuf},
 };
 
@@ -17,16 +18,57 @@ pub fn normalize_cosmetics(path: &Path, output: &Path, batch_size: usize) -> Res
 }
 
 fn normalize_cosmetics_reader(
-    mut source: impl BufRead,
+    source: impl BufRead,
     output: &Path,
     batch_size: usize,
 ) -> Result<usize, Error> {
+    normalize_cosmetics_reader_with(source, output, batch_size, &COSMETICS_LINES)
+}
+
+/// Reads one line, `\n` included, refusing a line longer than the limit
+/// before it is held whole in memory.
+fn read_limited_line(
+    source: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+    limits: &LineLimits,
+) -> Result<usize, Error> {
+    let read = source
+        .by_ref()
+        .take(limits.max_line_bytes as u64 + 1)
+        .read_until(b'\n', buffer)?;
+    if read > limits.max_line_bytes {
+        return Err(LimitExceeded::new(
+            "cosmetics",
+            "bytes em uma linha",
+            read as u64,
+            limits.max_line_bytes as u64,
+        )
+        .into());
+    }
+    Ok(read)
+}
+
+fn normalize_cosmetics_reader_with(
+    mut source: impl BufRead,
+    output: &Path,
+    batch_size: usize,
+    limits: &LineLimits,
+) -> Result<usize, Error> {
     let mut line_bytes = Vec::new();
-    if source.read_until(b'\n', &mut line_bytes)? == 0 {
+    if read_limited_line(&mut source, &mut line_bytes, limits)? == 0 {
         return Err("CSV de cosméticos sem cabeçalho".into());
     }
     let header_text = WINDOWS_1252.decode(&line_bytes).0;
     let headers = parse_delimited_record(header_text.lines().next().unwrap_or_default())?;
+    if headers.len() > limits.max_columns {
+        return Err(LimitExceeded::new(
+            "cosmetics",
+            "colunas do cabeçalho",
+            headers.len() as u64,
+            limits.max_columns as u64,
+        )
+        .into());
+    }
     let columns = CosmeticColumns::new(&headers)?;
     let temporary = TemporaryPartitions::new(output)?;
     let paths = (0..PARTITION_COUNT)
@@ -47,10 +89,19 @@ fn normalize_cosmetics_reader(
     let mut row_count = 0;
     loop {
         line_bytes.clear();
-        if source.read_until(b'\n', &mut line_bytes)? == 0 {
+        if read_limited_line(&mut source, &mut line_bytes, limits)? == 0 {
             break;
         }
         row_count += 1;
+        if row_count as u64 > limits.max_lines {
+            return Err(LimitExceeded::new(
+                "cosmetics",
+                "linhas",
+                row_count as u64,
+                limits.max_lines,
+            )
+            .into());
+        }
         let line_number = row_count + 1;
         let text = WINDOWS_1252.decode(&line_bytes).0;
         let line = text.lines().next().unwrap_or_default();
@@ -291,6 +342,96 @@ impl Drop for TemporaryPartitions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HEADER_LINE: &str =
+        "NU_PROCESSO;NO_PRODUTO;NO_RAZAO_SOCIAL_EMPRESA;ST_SITUACAO_PRODUTO;NU_REGISTRO\n";
+
+    fn limits_error(text: &str, limits: &LineLimits) -> String {
+        let output = std::env::temp_dir().join(format!(
+            "catalogo-limits-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let error = normalize_cosmetics_reader_with(
+            std::io::Cursor::new(text.as_bytes()),
+            &output,
+            1,
+            limits,
+        )
+        .unwrap_err()
+        .to_string();
+        let _ = fs::remove_dir_all(output);
+        error
+    }
+
+    #[test]
+    fn cosmetics_rejects_overlong_line() {
+        let limits = LineLimits {
+            max_line_bytes: 100,
+            max_lines: 10,
+            max_columns: 10,
+        };
+        let long = format!("1;{};Acme;S;123\n", "x".repeat(200));
+        let error = limits_error(&format!("{HEADER_LINE}{long}"), &limits);
+        assert!(
+            error.contains("Fonte cosmetics") && error.contains("bytes em uma linha"),
+            "{error}"
+        );
+        // A line without a line feed at the end of the file counts too.
+        let error = limits_error(&format!("{HEADER_LINE}{}", long.trim_end()), &limits);
+        assert!(error.contains("bytes em uma linha"), "{error}");
+    }
+
+    #[test]
+    fn cosmetics_rejects_too_many_lines_and_columns() {
+        let limits = LineLimits {
+            max_line_bytes: 1000,
+            max_lines: 3,
+            max_columns: 5,
+        };
+        let rows = (0..4)
+            .map(|i| format!("{i};P{i};Acme;S;{i}\n"))
+            .collect::<String>();
+        let error = limits_error(&format!("{HEADER_LINE}{rows}"), &limits);
+        assert!(
+            error.contains("linhas") && error.contains("4 > 3"),
+            "{error}"
+        );
+        let narrow = LineLimits {
+            max_columns: 4,
+            ..limits
+        };
+        let error = limits_error(&format!("{HEADER_LINE}1;P;Acme;S;1\n"), &narrow);
+        assert!(
+            error.contains("colunas do cabeçalho") && error.contains("5 > 4"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_line_exactly_at_the_limit_is_read() {
+        let line = "1;P;Acme;S;123\n";
+        let limits = LineLimits {
+            max_line_bytes: HEADER_LINE.len().max(line.len()),
+            max_lines: 1,
+            max_columns: 5,
+        };
+        let output = std::env::temp_dir().join(format!(
+            "catalogo-exact-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let text = format!("{HEADER_LINE}{line}");
+        let count = normalize_cosmetics_reader_with(
+            std::io::Cursor::new(text.as_bytes()),
+            &output,
+            1,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        fs::remove_dir_all(output).unwrap();
+    }
     #[test]
     fn partitions_merge_distant_duplicates_and_keep_batches_contiguous() {
         let output = std::env::temp_dir().join(format!(

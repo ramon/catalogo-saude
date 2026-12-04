@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn download_limit_covers_every_fetched_source() {
         let pattern = regex::Regex::new(
-            r#"(?:fetch(?:_file)?|save_source_bytes)\(\s*(?:&?client,\s*)?"([a-z_0-9]+)""#,
+            r#"(?:(?:fetch(?:_file)?|save_source_bytes)\(\s*(?:&?client,\s*)?|const SOURCE: &str = )"([a-z_0-9]+)""#,
         )
         .unwrap();
         let mut names = std::collections::BTreeSet::new();
