@@ -494,8 +494,6 @@ mod tests {
 
     #[test]
     fn a_numeric_price_cell_is_used_as_the_number_it_is() {
-        let mut row = baycuten();
-        row.truncate(0);
         let header = header();
         let column = header.iter().position(|name| name == "PMC 18 %").unwrap();
         let registration = header.iter().position(|name| name == "REGISTRO").unwrap();

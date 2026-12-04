@@ -15,8 +15,9 @@
 //! measured in the real sources (2026-11-11, the DCB on 2026-11-30, the medicine
 //! files also on 2026-12-04) and, apart from it, the limit. The margin over
 //! the real source is at least 4.5 times, except for the byte limits of the
-//! three medicine files, which are twice their size on 2026-12-04 (see
-//! `DOWNLOAD_LIMITS`). See the README; when a real source grows past its
+//! two medicine files, which are twice their size on 2026-12-04 (see
+//! `DOWNLOAD_LIMITS`), and for the workbook limits of the PMC list of the CMED,
+//! which are 2,1 to 2,8 times what it measures (see `CMED_PMC_WORKBOOK`). See the README; when a real source grows past its
 //! limit, raise it here in a new release.
 
 use crate::log_text::log_text;
@@ -127,14 +128,6 @@ const REFERENCE_2026_12_04_CONSULTATION: Reference = Reference {
     bytes: 115_190_840,
     date: "2026-12-04",
 };
-const REFERENCE_2026_12_04_OPEN: Reference = Reference {
-    bytes: 46_158_347,
-    date: "2026-12-04",
-};
-const REFERENCE_2026_12_04_PRICES: Reference = Reference {
-    bytes: 10_671_353,
-    date: "2026-12-04",
-};
 /// The PMC list of the CMED of 2026-11-09 (`Content-Length` on 2026-12-04).
 const REFERENCE_2026_12_04_PMC: Reference = Reference {
     bytes: 12_844_990,
@@ -146,26 +139,16 @@ const REFERENCE_2026_12_04_PMC: Reference = Reference {
 const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     // 230,0 MB
     ("cosmetics", GIB, None),
-    // The three medicine files are held to twice the size measured on
-    // 2026-12-04 (Content-Length), rounded up to whole MiB: if the Anvisa file
-    // grows past that, the source is refused and the message says so. The files
-    // of 2026-11-11 (114,9 MB, 46,1 MB and 10,7 MB) fit.
+    // The two medicine files (the consultation and the PMC list) are held to
+    // twice the size measured on 2026-12-04 (Content-Length), rounded up to
+    // whole MiB: if a file grows past that, the source is refused and the
+    // message says so. The consultation of 2026-11-11 (114,9 MB) fits.
     (
         "medicines_consultation",
         twice_in_mib(REFERENCE_2026_12_04_CONSULTATION.bytes),
         Some(REFERENCE_2026_12_04_CONSULTATION),
     ),
-    (
-        "medicines_open",
-        twice_in_mib(REFERENCE_2026_12_04_OPEN.bytes),
-        Some(REFERENCE_2026_12_04_OPEN),
-    ),
-    (
-        "medicines_prices",
-        twice_in_mib(REFERENCE_2026_12_04_PRICES.bytes),
-        Some(REFERENCE_2026_12_04_PRICES),
-    ),
-    // The PMC list of the CMED is held to twice its size too (12,8 MB).
+    // The PMC list of 2026-11-09, 12,8 MB.
     (
         "medicines_pmc",
         twice_in_mib(REFERENCE_2026_12_04_PMC.bytes),
@@ -729,14 +712,6 @@ pub const CSV_HEADER_SHA256: &[(&str, &str)] = &[
         "ecb0d572c397ee7ec1de2cfcf093a781c60b3fa2450ec7093d62b34b48da4c58",
     ),
     (
-        "medicines_open",
-        "5eb9ce9080c027d6021975b2172419d7f5564e0a605a06c7bf4b6f0a24d0c231",
-    ),
-    (
-        "medicines_prices",
-        "0bdc7846bb90d167c5136edbf71fc7beb9ac04d318c5bbae90373bb595937825",
-    ),
-    (
         "cannabis",
         "c537f3d3b02cb72d1050e2ebd8db5dd4a69b8126c56a8383b7b5aad9dd77430e",
     ),
@@ -1164,7 +1139,7 @@ mod tests {
                 names.insert(capture[1].to_string());
             }
         }
-        assert_eq!(names.len(), 10, "{names:?}");
+        assert_eq!(names.len(), 9, "{names:?}");
         for name in &names {
             assert!(
                 DOWNLOAD_LIMITS.iter().any(|(known, _, _)| known == name),
@@ -1176,28 +1151,25 @@ mod tests {
     }
 
     /// Size of each medicine file measured on 2026-12-04 (Content-Length).
-    const MEDICINE_REFERENCES: [(&str, u64); 3] = [
+    const MEDICINE_REFERENCES: [(&str, u64); 2] = [
         ("medicines_consultation", 115_190_840),
-        ("medicines_open", 46_158_347),
-        ("medicines_prices", 10_671_353),
+        ("medicines_pmc", 12_844_990),
     ];
 
     #[test]
     fn medicine_download_limits_are_twice_the_reference_in_whole_mib() {
-        // Literals computed apart from the table: 220, 89 and 21 MiB.
+        // Literals computed apart from the table: 220 and 25 MiB.
         assert_eq!(download_limit("medicines_consultation"), 230_686_720);
-        assert_eq!(download_limit("medicines_open"), 93_323_264);
-        assert_eq!(download_limit("medicines_prices"), 22_020_096);
+        assert_eq!(download_limit("medicines_pmc"), 26_214_400);
         for (name, reference) in MEDICINE_REFERENCES {
             let limit = download_limit(name);
             assert!(limit >= 2 * reference, "{name}");
             assert!(limit - 2 * reference < MIB, "{name}: rounded up by < 1 MiB");
         }
-        // The files preserved on 2026-11-11 still fit.
+        // The files preserved on 2026-11-11 (the list of 2026-11-09) still fit.
         for (name, size) in [
             ("medicines_consultation", 114_866_963),
-            ("medicines_open", 46_062_137),
-            ("medicines_prices", 10_670_502),
+            ("medicines_pmc", 12_844_990),
         ] {
             assert!(size <= download_limit(name), "{name}");
         }
@@ -1206,16 +1178,16 @@ mod tests {
     #[test]
     fn download_limit_message_states_the_reference_of_the_twice_rule() {
         let error = LimitExceeded::download(
-            "medicines_prices",
+            "medicines_consultation",
             "bytes declarados (Content-Length)",
-            22_020_097,
-            download_limit("medicines_prices"),
+            230_686_721,
+            download_limit("medicines_consultation"),
         )
         .to_string();
         for part in [
-            "Fonte medicines_prices",
-            "22020097 > 22020096",
-            "o teto é 2× o tamanho de referência (10671353 bytes em 2026-12-04)",
+            "Fonte medicines_consultation",
+            "230686721 > 230686720",
+            "o teto é 2× o tamanho de referência (115190840 bytes em 2026-12-04)",
         ] {
             assert!(error.contains(part), "{part} not in {error}");
         }
@@ -1223,7 +1195,7 @@ mod tests {
         // limit that is not the one of the table (tests use small limits).
         let plain = LimitExceeded::download("dcb", "bytes", 33, 32).to_string();
         assert!(!plain.contains("referência"), "{plain}");
-        let small = LimitExceeded::download("medicines_prices", "bytes", 11, 10).to_string();
+        let small = LimitExceeded::download("medicines_consultation", "bytes", 11, 10).to_string();
         assert!(!small.contains("referência"), "{small}");
     }
 
@@ -1702,14 +1674,14 @@ mod tests {
 
     #[test]
     fn byte_budget_charges_saturating_and_reports_used() {
-        let mut budget = ByteBudget::new("medicines_open", "bytes materializados", 10);
+        let mut budget = ByteBudget::new("medicines_consultation", "bytes materializados", 10);
         budget.charge(4).unwrap();
         assert_eq!(budget.used(), 4);
         budget.charge(6).unwrap();
         assert_eq!(budget.used(), 10);
         let error = message(budget.charge(1));
         assert!(
-            error.contains("Fonte medicines_open")
+            error.contains("Fonte medicines_consultation")
                 && error.contains("bytes materializados")
                 && error.contains("11 > 10"),
             "{error}"
@@ -1769,8 +1741,6 @@ mod tests {
     fn every_csv_source_has_a_header_hash() {
         let names = [
             "medicines_consultation",
-            "medicines_open",
-            "medicines_prices",
             "cannabis",
             "cosmetics",
             "sigtap_layout",

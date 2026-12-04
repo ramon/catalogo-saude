@@ -22,13 +22,15 @@ mod minimal_xlsx;
 use anvisa::{normalize_cannabis, normalize_medicines, normalize_portaria};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
+use cmed::PmcList;
 use cosmetics::normalize_cosmetics;
 use downloads::{
-    ANS, CANNABIS, COSMETICS, DownloadControl, MED_CONSULT, MED_OPEN, MED_PRICES, Manifest,
-    PORTARIA, fetch, fetch_file, latest_sigtap_url, record_phase,
+    ANS, CANNABIS, CMED_PRICE_LISTS_PAGE, COSMETICS, DownloadControl, MED_CONSULT, Manifest,
+    PORTARIA, fetch, fetch_file, has_preserved_source, latest_cmed_pmc_url, latest_sigtap_url,
+    record_phase,
 };
 use log_text::log_escape;
-use output::{write_atomic, write_batches, write_batches_by_status};
+use output::{remove_stale_batches, write_atomic, write_batches, write_batches_by_status};
 use portaria::PortariaClassifier;
 use serde_json::Value;
 use sigtap::normalize_sigtap;
@@ -105,6 +107,7 @@ fn reference_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
             "references/anvisa/formas_fisicas.json",
             "references/anvisa/restricao.json",
             "references/anvisa/tarja.json",
+            "references/anvisa/classe_terapeutica.json",
             "references/biomarkers.json",
         ]
         .iter()
@@ -199,10 +202,11 @@ fn load_portaria_rows(
     Ok(rows)
 }
 
-/// Raw bytes of the open data, consultation and price sources of the medicines.
-type MedicineSources = (Vec<u8>, Vec<u8>, Vec<u8>);
+/// The consultation (raw bytes) and the PMC list (read) of the medicines.
+type MedicineSources = (Vec<u8>, PmcList);
 
-/// The only place that obtains the three sources of the medicine registrations.
+/// The only place that obtains the two sources of the medicines: the
+/// consultation of the Anvisa and the PMC list of the CMED (ADR 0006).
 fn fetch_medicine_sources(
     client: &reqwest::blocking::Client,
     reuse_sources: bool,
@@ -210,15 +214,6 @@ fn fetch_medicine_sources(
     manifest: &mut Manifest,
     download_control: &mut DownloadControl,
 ) -> Result<MedicineSources, Box<dyn Error>> {
-    let open = fetch(
-        client,
-        "medicines_open",
-        MED_OPEN,
-        reuse_sources,
-        output,
-        manifest,
-        download_control,
-    )?;
     let consult = fetch(
         client,
         "medicines_consultation",
@@ -228,16 +223,24 @@ fn fetch_medicine_sources(
         manifest,
         download_control,
     )?;
-    let prices = fetch(
+    // A preserved list needs no network: the page of the CMED is only read to
+    // find the newest list, and the manifest then records the page URL.
+    let url = if reuse_sources && has_preserved_source(download_control, output, "medicines_pmc")? {
+        CMED_PRICE_LISTS_PAGE.to_string()
+    } else {
+        latest_cmed_pmc_url(client)?
+    };
+    let pmc = fetch(
         client,
-        "medicines_prices",
-        MED_PRICES,
+        "medicines_pmc",
+        &url,
         reuse_sources,
         output,
         manifest,
         download_control,
     )?;
-    Ok((open, consult, prices))
+    let pmc = cmed::read_pmc(&pmc)?;
+    Ok((consult, pmc))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -329,7 +332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/9] Medicamentos: obtenção e cruzamento das três fontes");
+            eprintln!("[2/9] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -344,7 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| {
                 format!("Listas da Portaria 344 indisponíveis para os medicamentos: {error}")
             })?;
-            let (med_open, med_consult, med_prices) = fetch_medicine_sources(
+            let (med_consult, med_pmc) = fetch_medicine_sources(
                 &client,
                 args.reuse_sources,
                 &args.output,
@@ -352,28 +355,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut download_control,
             )?;
             let phase_started = Instant::now();
-            let medicine_rows =
-                normalize_medicines(&med_open, &med_consult, &med_prices, &project_root, lists)?;
-            drop((med_open, med_consult, med_prices));
-            // Only a full collection feeds the clinical medicines stage, and the
-            // rows are projected while they are written, never copied whole.
+            let medicines = normalize_medicines(&med_consult, &med_pmc, &project_root, lists)?;
+            drop((med_consult, med_pmc));
+            // Only a full collection feeds the clinical medicines stage.
             let retain = args.catalog.is_none();
-            let mut projected = Vec::new();
+            let projected = if retain {
+                medicines
+                    .items
+                    .iter()
+                    .filter_map(clinical::project)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             manifest.counts.insert(
                 "medicines".into(),
-                write_batches_by_status(
+                write_batches(
                     &args.output,
-                    "medicines",
-                    medicine_rows.into_iter().inspect(|row| {
-                        if retain {
-                            projected.extend(clinical::project(row));
-                        }
-                    }),
+                    "medicines/ativo",
+                    medicines.items,
                     args.batch_size,
-                    "Ativo",
-                    "Inativo",
                 )?,
             );
+            // The index of the inactive products replaces their old batches.
+            write_atomic(
+                &args.output.join("medicines/inactive.json"),
+                &serde_json::to_vec_pretty(&medicines.inactive)?,
+            )?;
+            manifest
+                .counts
+                .insert("medicines_inactive".into(), medicines.inactive.len());
+            remove_stale_batches(&args.output.join("medicines/inativos"))?;
             record_phase(manifest, "normalize_and_write.medicines", phase_started);
             // Published last: the data is available only if the stage succeeded.
             if retain {
@@ -467,16 +479,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inputs = require_or_load(&mut clinical_inputs, Catalog::Medicines, || {
                 eprintln!("Medicamentos: obtenção para agrupamento dos medicamentos clínicos");
                 let phase_started = Instant::now();
-                let (open, consult, prices) = fetch_medicine_sources(
+                let (consult, pmc) = fetch_medicine_sources(
                     &client,
                     args.reuse_sources,
                     &args.output,
                     manifest,
                     &mut download_control,
                 )?;
-                let rows = normalize_medicines(&open, &consult, &prices, &project_root, lists)?;
-                drop((open, consult, prices));
-                let projected = rows
+                let medicines = normalize_medicines(&consult, &pmc, &project_root, lists)?;
+                drop((consult, pmc));
+                let projected = medicines
+                    .items
                     .iter()
                     .filter_map(clinical::project)
                     .collect::<Vec<_>>();

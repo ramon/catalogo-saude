@@ -1,3 +1,4 @@
+use crate::cmed::PmcList;
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
 use crate::source_limits::{
@@ -121,34 +122,6 @@ fn csv_rows_measured(
 pub(crate) fn get(row: &impl Fields, key: &str) -> String {
     row.field(key).unwrap_or("").to_owned()
 }
-fn medicine_source_identifier(row: &CsvRow) -> String {
-    let process = get(row, "NU_PROCESSO");
-    if !process.is_empty() {
-        return format!("process:{}", normalized_id(&process));
-    }
-    let registration = get(row, "NU_REGISTRO_PRODUTO");
-    if !registration.is_empty() {
-        return format!("registration:{}", normalized_id(&registration));
-    }
-    let sequence = get(row, "CO_SEQ_PRODUTO");
-    let normalize_text = |field: &str| {
-        get(row, field)
-            .to_uppercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    format!(
-        "sequence:{sequence}:{}:{}:{}",
-        normalize_text("NO_PRODUTO"),
-        normalize_text("NO_RAZAO_SOCIAL_EMPRESA"),
-        normalize_text("DS_TIPO_CATEGORIA_REGULATORIA")
-    )
-}
-fn normalized_id(s: &str) -> String {
-    let n = s.trim_start_matches('0');
-    if n.is_empty() { "0".into() } else { n.into() }
-}
 fn null_if_empty(value: String) -> Value {
     if value.is_empty() {
         Value::Null
@@ -162,14 +135,6 @@ fn first_nonempty(values: &[String]) -> String {
         .find(|value| !value.is_empty())
         .cloned()
         .unwrap_or_default()
-}
-fn decimal_price(value: &str) -> Value {
-    value
-        .replace(".", "")
-        .replace(",", ".")
-        .parse::<f64>()
-        .map(|n| json!(n))
-        .unwrap_or(Value::Null)
 }
 fn date_br(value: &str) -> Value {
     let date = value.get(0..10).unwrap_or(value);
@@ -302,103 +267,104 @@ fn split_multivalued<'a>(field: &str, value: &'a str) -> Vec<&'a str> {
     parts
 }
 
-fn manufacturer_parts(value: &str) -> (String, String) {
-    let Some((candidate, name)) = value.split_once(" - ") else {
-        return (String::new(), value.trim().to_string());
-    };
-    let digits = candidate
+/// The medicines of the consultation, from the product up: the active ones as
+/// items of the catalog and the others only as an index.
+#[derive(Debug)]
+pub struct Medicines {
+    /// One item per active product, ordered by `source_identifier`.
+    pub items: Vec<Value>,
+    /// The `source_identifier` of each inactive product (no active line), sorted
+    /// and without repetition.
+    pub inactive: Vec<String>,
+}
+
+/// The identifier of a product: its registration, else its notification number,
+/// else its process, as the source has them (no zero added or dropped). `None`
+/// when the line has none of the three.
+fn medicine_identifier(row: &CsvRow) -> Option<String> {
+    [
+        ("registration", "NU_REGISTRO_PRODUTO"),
+        ("notification", "CO_SEQ_NOTIFICACAO"),
+        ("process", "NU_PROCESSO"),
+    ]
+    .into_iter()
+    .find_map(|(kind, column)| {
+        let number = get(row, column);
+        (!number.is_empty()).then(|| format!("{kind}:{number}"))
+    })
+}
+
+/// `NU_CNPJ_EMPRESA` as 14 digits, or `""`.
+fn company_cnpj(value: &str) -> String {
+    let digits = value
         .chars()
         .filter(char::is_ascii_digit)
         .collect::<String>();
     if digits.len() == 14 {
-        (digits, name.trim().to_string())
+        digits
     } else {
-        (String::new(), value.trim().to_string())
+        String::new()
     }
 }
+
+/// The product of the consultation, the PMC list joined to it and the
+/// references; see the ADR 0006.
 pub fn normalize_medicines(
-    open: &[u8],
     consult: &[u8],
-    prices: &[u8],
+    pmc: &PmcList,
     root: &Path,
     portaria_lists: &[Value],
-) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    normalize_medicines_with(open, consult, prices, root, portaria_lists, &csv_limits)
+) -> Result<Medicines, Box<dyn std::error::Error>> {
+    normalize_medicines_with(consult, pmc, root, portaria_lists, &csv_limits)
 }
 
-/// `normalize_medicines` with the CSV limits of each source given by
+/// `normalize_medicines` with the CSV limits of the consultation given by
 /// `limits_of`, for the tests (which have headers of their own).
 fn normalize_medicines_with(
-    open: &[u8],
     consult: &[u8],
-    prices: &[u8],
+    pmc: &PmcList,
     root: &Path,
     portaria_lists: &[Value],
     limits_of: &dyn Fn(&str) -> CsvLimits,
-) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let rows_of =
-        |bytes: &[u8], source: &str| csv_rows_with(bytes, b';', source, &limits_of(source));
-    let open_rows = rows_of(open, "medicines_open")?;
-    let consult_rows = rows_of(consult, "medicines_consultation")?;
-    let price_rows = rows_of(prices, "medicines_prices")?;
+) -> Result<Medicines, Box<dyn std::error::Error>> {
+    let source = "medicines_consultation";
+    let consult_rows = csv_rows_with(consult, b';', source, &limits_of(source))?;
     eprintln!(
-        "Medicamentos: {} registros abertos, {} de consulta, {} preços",
-        open_rows.len(),
+        "Medicamentos: {} linhas de consulta, {} apresentações da lista PMC",
         consult_rows.len(),
-        price_rows.len()
+        pmc.rows.len()
     );
-    let mut open_by_id: HashMap<String, Vec<Rc<CsvRow>>> = HashMap::new();
-    for r in open_rows {
-        let r = Rc::new(r);
-        for k in ["NUMERO_PROCESSO", "NUMERO_REGISTRO_PRODUTO"] {
-            let id = get(&r, k);
-            if !id.is_empty() {
-                open_by_id
-                    .entry(normalized_id(&id))
-                    .or_default()
-                    .push(Rc::clone(&r));
-            }
-        }
-    }
     let mappings = load_anvisa_mappings(root)?;
     let portaria_classifier = PortariaClassifier::new(portaria_lists);
     let description_expander = PresentationDescriptionExpander::load(root)?;
     let mut by_product: BTreeMap<String, Vec<CsvRow>> = BTreeMap::new();
-    for r in consult_rows {
-        let id = medicine_source_identifier(&r);
-        by_product.entry(id).or_default().push(r);
-    }
-    eprintln!("Medicamentos: {} produtos agrupados", by_product.len());
-    let registration_prefixes = by_product
-        .values()
-        .flatten()
-        .map(|row| get(row, "NU_REGISTRO_PRODUTO"))
-        .filter(|prefix| !prefix.is_empty())
-        .collect::<BTreeSet<_>>();
-    let prefix_lengths = registration_prefixes
-        .iter()
-        .map(String::len)
-        .collect::<BTreeSet<_>>();
-    let mut prices_by_prefix: HashMap<String, Vec<usize>> = HashMap::new();
-    for (price_index, price) in price_rows.iter().enumerate() {
-        let registration = get(price, "NU_REGISTRO");
-        for prefix_length in &prefix_lengths {
-            if let Some(prefix) = registration.get(..*prefix_length) {
-                if registration_prefixes.contains(prefix) {
-                    prices_by_prefix
-                        .entry(prefix.to_string())
-                        .or_default()
-                        .push(price_index);
-                }
-            }
+    let mut unidentified = 0usize;
+    for row in consult_rows {
+        match medicine_identifier(&row) {
+            Some(id) => by_product.entry(id).or_default().push(row),
+            None => unidentified += 1,
         }
     }
     eprintln!(
-        "Medicamentos: índice de preços criado ({} prefixos) a partir de {} linhas",
-        prices_by_prefix.len(),
-        price_rows.len()
+        "Medicamentos: {} produtos agrupados, {unidentified} linhas sem registro, notificação nem processo descartadas",
+        by_product.len()
     );
-    let mut out = Vec::new();
+    // The presentations of the list by the 9 first digits of the registration
+    // (`REGISTRO` has exactly 13 digits). The join is by equality with the
+    // registration of the product: no prefix and no completion with zeros.
+    let mut presentations_by_registration: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, row) in pmc.rows.iter().enumerate() {
+        presentations_by_registration
+            .entry(&row.registration[..9])
+            .or_default()
+            .push(index);
+    }
+    let is_active = |row: &CsvRow| get(row, "VALIDADE_SITUACAO") == "Ativo";
+    let mut items = Vec::new();
+    let mut inactive = Vec::new();
+    let mut linked = 0usize;
+    let mut linked_products = 0usize;
+    let mut active_by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     let product_count = by_product.len();
     for (product_index, (source_id, rows)) in by_product.into_iter().enumerate() {
         if product_index == 0
@@ -411,31 +377,19 @@ fn normalize_medicines_with(
                 product_count
             );
         }
-        let first = &rows[0];
-        let process = get(first, "NU_PROCESSO");
-        let reg = get(first, "NU_REGISTRO_PRODUTO");
-        let matching = [process.as_str(), reg.as_str()]
-            .iter()
-            .filter(|id| !id.is_empty())
-            .find_map(|id| open_by_id.get(&normalized_id(id)).and_then(|v| v.first()))
-            .map(Rc::as_ref);
-        let mut therapeutic_classes = BTreeSet::new();
-        for row in &rows {
-            let matched_rows = [get(row, "NU_PROCESSO"), get(row, "NU_REGISTRO_PRODUTO")]
-                .iter()
-                .filter(|id| !id.is_empty())
-                .find_map(|id| open_by_id.get(&normalized_id(id)));
-            for matched in matched_rows.into_iter().flatten() {
-                let class = get(matched, "CLASSE_TERAPEUTICA");
-                if !class.is_empty() && class != "-" {
-                    therapeutic_classes.insert(class);
-                }
-            }
-        }
-        let name = matching
-            .map(|r| get(r, "NOME_PRODUTO"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(get(first, "NO_PRODUTO"));
+        // The scalar fields come from the first active line; the sets, from all.
+        let Some(first) = rows.iter().find(|row| is_active(row)) else {
+            inactive.push(source_id);
+            continue;
+        };
+        let kind = if source_id.starts_with("registration:") {
+            "registro"
+        } else if source_id.starts_with("notification:") {
+            "notificação"
+        } else {
+            "processo"
+        };
+        *active_by_kind.entry(kind).or_default() += 1;
         let mut forms = BTreeSet::new();
         let mut restrictions = BTreeSet::new();
         let mut restriction_types = BTreeSet::new();
@@ -443,6 +397,7 @@ fn normalize_medicines_with(
         let mut tarjas = BTreeSet::new();
         let mut ingredients = BTreeSet::new();
         let mut synonyms = BTreeSet::new();
+        let mut therapeutic_classes = BTreeSet::new();
         for r in &rows {
             for (field, target) in [
                 ("CO_FORMA_FISICA", &mut forms),
@@ -450,6 +405,7 @@ fn normalize_medicines_with(
                 ("CO_TARJA", &mut tarjas),
                 ("SINONIMOS", &mut synonyms),
                 ("SUBSTANCIAS_MEDICAMENTOS", &mut ingredients),
+                ("CO_CATEGORIA_PRODUTO", &mut therapeutic_classes),
             ] {
                 for code in split_multivalued(field, &get(r, field))
                     .into_iter()
@@ -481,33 +437,34 @@ fn normalize_medicines_with(
                 }
             }
         }
+        let registration = get(first, "NU_REGISTRO_PRODUTO");
         let mut presentations = Vec::new();
-        let reg_prefixes = rows
-            .iter()
-            .map(|r| get(r, "NU_REGISTRO_PRODUTO"))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>();
-        let matching_price_indices = reg_prefixes
-            .iter()
-            .filter_map(|prefix| prices_by_prefix.get(prefix))
-            .flatten()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        for price_index in matching_price_indices {
-            let p = &price_rows[price_index];
-            let p_reg = get(p, "NU_REGISTRO");
-            let description = get(p, "DS_APRESENTACAO");
-            let (concentration, physical_form) = description_expander.extract(&description);
-            presentations.push(json!({"concentration":concentration,"physical_form":physical_form,"ggrem":null_if_empty(get(p,"CO_GGREM")),"ean":null_if_empty(get(p,"CO_EAN")),"registration_number":p_reg,"description":description,"expanded_description":description_expander.expand(&description),"active_ingredient":get(p,"DS_SUBSTANCIA"),"hospital_restricted":get(p,"ST_REST_HOSP"),"maximum_price":decimal_price(&get(p,"NU_PF18_INTEIRO"))}));
-        }
-        if ingredients.is_empty() {
-            ingredients.extend(
-                get(matching.unwrap_or(first), "PRINCIPIO_ATIVO")
-                    .split([';', '|', '+'])
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty() && *value != "-")
-                    .map(str::to_string),
-            );
+        if let Some(indices) = presentations_by_registration.get(registration.as_str()) {
+            for &index in indices {
+                let row = &pmc.rows[index];
+                let (concentration, physical_form) = description_expander.extract(&row.description);
+                let prices = row
+                    .pmc
+                    .iter()
+                    .map(|(key, price)| ((*key).to_string(), json!(price)))
+                    .collect::<serde_json::Map<_, _>>();
+                presentations.push(json!({
+                    "registration_number": row.registration,
+                    "ggrem": row.ggrem,
+                    "ean": row.ean,
+                    "additional_eans": row.additional_eans,
+                    "description": row.description,
+                    "expanded_description": description_expander.expand(&row.description),
+                    "concentration": concentration,
+                    "physical_form": physical_form,
+                    "active_ingredient": row.substance,
+                    "hospital_restricted": row.hospital_restricted,
+                    "icms_exempt": row.icms_exempt,
+                    "pmc": prices,
+                }));
+            }
+            linked += presentations.len();
+            linked_products += 1;
         }
         let portaria_344_lists =
             portaria_classifier.classify(&prescription_restrictions, &ingredients);
@@ -518,19 +475,67 @@ fn normalize_medicines_with(
             &forms,
             &presentations,
         );
-        let raw_manufacturer = first_nonempty(&[
-            get(matching.unwrap_or(first), "EMPRESA_DETENTORA_REGISTRO"),
-            get(first, "NO_RAZAO_SOCIAL_EMPRESA"),
-        ]);
-        let (manufacturer_cnpj, manufacturer) = manufacturer_parts(&raw_manufacturer);
-        out.push(json!({"source_identifier":source_id,"regulatory_identifier":first_nonempty(&[get(matching.unwrap_or(first),"NUMERO_PROCESSO"),get(matching.unwrap_or(first),"NUMERO_REGISTRO_PRODUTO"),process,reg]),"name":name,"manufacturer":manufacturer,"manufacturer_cnpj":manufacturer_cnpj,"regulatory_status":first_nonempty(&[get(matching.unwrap_or(first),"SITUACAO_REGISTRO"),get(first,"VALIDADE_SITUACAO")]),"therapeutic_classes":therapeutic_classes,"regulatory_category":first_nonempty(&[get(matching.unwrap_or(first),"CATEGORIA_REGULATORIA"),get(first,"DS_TIPO_CATEGORIA_REGULATORIA")]),"reference":get(first,"DS_REFERENCIA"),"synonyms":synonyms,"indications":get(first,"INDICACOES"),"physical_forms":forms,"regulatory_restrictions":restrictions,"regulatory_restriction_types":restriction_types,"portaria_344_lists":portaria_344_lists,"sncr_prescription_types":sncr_prescription_types,"tarja":tarjas,"fractional_dispensing":get(first,"ST_DISPENSA_FRACIONADA").split([',',';','+']).map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>(),"active_ingredients":first_nonempty(&[get(first,"SUBSTANCIAS_MEDICAMENTOS"),get(matching.unwrap_or(first),"PRINCIPIO_ATIVO")]),"product_type":get(matching.unwrap_or(first),"TIPO_PRODUTO"),"presentations":presentations}));
+        let process = get(first, "NU_PROCESSO");
+        let product_type = match get(first, "CO_TIPO_PRODUTO").as_str() {
+            "1" => "MEDICAMENTO".to_string(),
+            other => other.to_string(),
+        };
+        let number = source_id.split_once(':').map_or("", |(_, number)| number);
+        items.push(json!({
+            "source_identifier": source_id,
+            "regulatory_identifier": number,
+            "process_number": null_if_empty(process),
+            "authorization_type": null_if_empty(get(first, "TIPO_AUTORIZACAO")),
+            "name": get(first, "NO_PRODUTO"),
+            "manufacturer": get(first, "NO_RAZAO_SOCIAL_EMPRESA"),
+            "manufacturer_cnpj": company_cnpj(&get(first, "NU_CNPJ_EMPRESA")),
+            "regulatory_status": "Ativo",
+            "therapeutic_classes": therapeutic_classes,
+            "regulatory_category": get(first, "DS_TIPO_CATEGORIA_REGULATORIA"),
+            "reference": get(first, "DS_REFERENCIA"),
+            "synonyms": synonyms,
+            "indications": get(first, "INDICACOES"),
+            "physical_forms": forms,
+            "regulatory_restrictions": restrictions,
+            "regulatory_restriction_types": restriction_types,
+            "portaria_344_lists": portaria_344_lists,
+            "sncr_prescription_types": sncr_prescription_types,
+            "tarja": tarjas,
+            "fractional_dispensing": get(first, "ST_DISPENSA_FRACIONADA")
+                .split([',', ';', '+'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>(),
+            "active_ingredients": get(first, "SUBSTANCIAS_MEDICAMENTOS"),
+            "product_type": product_type,
+            "presentations": presentations,
+        }));
     }
+    // A registration is the identifier of one product, so a row is linked once.
+    let outside = pmc.rows.len() - linked;
     eprintln!(
-        "Medicamentos: normalização concluída ({} produtos)",
-        out.len()
+        "Medicamentos: {} ativos ({}), {} inativos; {linked} apresentações ligadas a {linked_products} registros; {outside} linhas da lista PMC fora dos registros ativos",
+        items.len(),
+        active_by_kind
+            .iter()
+            .map(|(kind, count)| format!("{kind}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        inactive.len()
     );
-    Ok(out)
+    Ok(Medicines { items, inactive })
 }
+
+/// The `id` of a reference entry: a number or a text (the codes of the
+/// therapeutic classes are texts such as `0109045` or `V03AB27`).
+fn reference_id(entry: &Value) -> Option<String> {
+    match entry.get("id")? {
+        Value::String(text) => Some(text.trim().to_string()),
+        Value::Number(number) => number.as_i64().map(|id| id.to_string()),
+        _ => None,
+    }
+}
+
 fn load_anvisa_mappings(
     root: &Path,
 ) -> Result<HashMap<String, HashMap<String, String>>, Box<dyn std::error::Error>> {
@@ -539,25 +544,29 @@ fn load_anvisa_mappings(
         ("CO_FORMA_FISICA", "formas_fisicas.json"),
         ("CO_RESTRICAO", "restricao.json"),
         ("CO_TARJA", "tarja.json"),
+        ("CO_CATEGORIA_PRODUTO", "classe_terapeutica.json"),
     ] {
         let path = root.join("references/anvisa").join(file);
         let data: Vec<Value> = serde_json::from_slice(&fs::read(path)?)?;
-        let map = data
+        let map: HashMap<String, String> = data
             .iter()
             .filter_map(|v| {
                 Some((
-                    v.get("id")?.as_i64()?.to_string(),
+                    reference_id(v)?,
                     v.get("descricao")?.as_str()?.trim().to_string(),
                 ))
             })
             .collect();
+        if map.is_empty() {
+            return Err(format!("referência vazia ou ilegível: references/anvisa/{file}").into());
+        }
         all.insert(field.into(), map);
         if file == "restricao.json" {
             let types = data
                 .iter()
                 .filter_map(|v| {
                     Some((
-                        v.get("id")?.as_i64()?.to_string(),
+                        reference_id(v)?,
                         v.get("tipoClassificacao")?.as_str()?.trim().to_string(),
                     ))
                 })
@@ -772,6 +781,7 @@ fn normalize_portaria_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmed::{PMC_COLUMNS, PmcRow};
     use crate::source_limits::{expected_header_sha256, scan_csv};
 
     /// Limits with room everywhere but where a test squeezes them.
@@ -881,42 +891,29 @@ mod tests {
             error.contains("Fonte cannabis") && error.contains(&format!("esperado {hash}")),
             "{error}"
         );
-        // Each medicine file is checked against its own hash and named in its
-        // own error: here only `target` has a hash (of `A;B;C`), the others
-        // are read as they come.
+        // The consultation is checked against its own hash and named in its own
+        // error: here only it has a hash (of `A;B;C`).
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let toy = b"A;B;D\n1;2;3\n";
-        let ok = b"A;B;C\n1;2;3\n";
-        for target in [
-            "medicines_open",
-            "medicines_consultation",
-            "medicines_prices",
-        ] {
-            let limits_of = |source: &str| CsvLimits {
-                header_sha256: (source == target).then_some(ABC_SHA256),
-                ..csv_limits(source)
-            };
-            let given = |source: &str| if source == target { &toy[..] } else { &ok[..] };
-            let error = normalize_medicines_with(
-                given("medicines_open"),
-                given("medicines_consultation"),
-                given("medicines_prices"),
-                root,
-                &[],
-                &limits_of,
-            )
+        let limits_of = |source: &str| CsvLimits {
+            header_sha256: (source == "medicines_consultation").then_some(ABC_SHA256),
+            ..csv_limits(source)
+        };
+        let error = normalize_medicines_with(toy, &PmcList::default(), root, &[], &limits_of)
             .unwrap_err()
             .to_string();
-            assert!(
-                error.contains(&format!("Fonte {target}: cabeçalho do CSV diferente")),
-                "{target}: {error}"
-            );
-        }
-        // And through the public function the first one to be read is refused.
-        let error = normalize_medicines(toy, ok, ok, root, &[])
+        assert!(
+            error.contains("Fonte medicines_consultation: cabeçalho do CSV diferente"),
+            "{error}"
+        );
+        // And through the public function the real hash is the one that counts.
+        let error = normalize_medicines(toy, &PmcList::default(), root, &[])
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Fonte medicines_open: cabeçalho"), "{error}");
+        assert!(
+            error.contains("Fonte medicines_consultation: cabeçalho"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -975,7 +972,7 @@ mod tests {
             max_cells: 10_000,
             ..roomy_limits()
         };
-        let error = error_of(csv.as_bytes(), "medicines_open", &limits);
+        let error = error_of(csv.as_bytes(), "medicines_consultation", &limits);
         assert!(
             error.contains("registros x colunas") && error.contains("> 10000"),
             "{error}"
@@ -1109,12 +1106,7 @@ mod tests {
         let folder = std::env::var("CATALOGO_REAL_SOURCES")
             .expect("set CATALOGO_REAL_SOURCES to a folder with the preserved sources");
         let mut compared = 0;
-        for source in [
-            "cannabis",
-            "medicines_prices",
-            "medicines_open",
-            "medicines_consultation",
-        ] {
+        for source in ["cannabis", "medicines_consultation"] {
             let path = std::fs::read_dir(&folder)
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
@@ -1166,7 +1158,7 @@ mod tests {
             );
             compared += 1;
         }
-        assert_eq!(compared, 4);
+        assert_eq!(compared, 2);
     }
 
     /// Resident memory of this process, in bytes (Linux).
@@ -1252,9 +1244,8 @@ mod tests {
             "{error}"
         );
         let error = normalize_medicines_with(
-            b"A;B\n1;2\n",
             wide.as_bytes(),
-            b"A;B\n1;2\n",
+            &PmcList::default(),
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
             &[],
             &unchecked,
@@ -1539,33 +1530,424 @@ mod tests {
         assert_eq!(lists[1]["entries"].as_array().unwrap().len(), 1);
     }
 
+    const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+    fn unchecked(source: &str) -> CsvLimits {
+        CsvLimits {
+            header_sha256: None,
+            ..csv_limits(source)
+        }
+    }
+
+    /// A consultation CSV: the header is the columns of the rows in order of
+    /// first appearance, and a row leaves empty the columns it does not name.
+    fn consultation(rows: &[&[(&str, &str)]]) -> Vec<u8> {
+        let mut columns: Vec<&str> = Vec::new();
+        for row in rows {
+            for (column, _) in *row {
+                if !columns.contains(column) {
+                    columns.push(column);
+                }
+            }
+        }
+        let mut csv = format!("{}\n", columns.join(";"));
+        for row in rows {
+            let cells = columns
+                .iter()
+                .map(|column| {
+                    row.iter()
+                        .find(|(name, _)| name == column)
+                        .map_or("", |(_, value)| *value)
+                })
+                .collect::<Vec<_>>();
+            csv.push_str(&cells.join(";"));
+            csv.push('\n');
+        }
+        csv.into_bytes()
+    }
+
+    /// A presentation of the PMC list with the given 13-digit registration.
+    fn pmc_row(registration: &str, description: &str) -> PmcRow {
+        PmcRow {
+            registration: registration.to_string(),
+            ggrem: Some(format!("g{registration}")),
+            ean: Some(format!("e{registration}")),
+            additional_eans: Vec::new(),
+            description: description.to_string(),
+            substance: "substância".to_string(),
+            hospital_restricted: Some(false),
+            icms_exempt: Some(false),
+            pmc: PMC_COLUMNS.map(|(key, _)| (key, None)),
+        }
+    }
+
+    fn pmc_list(rows: Vec<PmcRow>) -> PmcList {
+        PmcList {
+            rows,
+            ..PmcList::default()
+        }
+    }
+
+    fn medicines(rows: &[&[(&str, &str)]], pmc: Vec<PmcRow>, lists: &[Value]) -> Medicines {
+        normalize_medicines_with(
+            &consultation(rows),
+            &pmc_list(pmc),
+            Path::new(ROOT),
+            lists,
+            &unchecked,
+        )
+        .unwrap()
+    }
+
+    fn ids(medicines: &Medicines) -> Vec<&str> {
+        medicines
+            .items
+            .iter()
+            .map(|item| item["source_identifier"].as_str().unwrap())
+            .collect()
+    }
+
+    fn item<'a>(medicines: &'a Medicines, id: &str) -> &'a Value {
+        medicines
+            .items
+            .iter()
+            .find(|item| item["source_identifier"] == id)
+            .unwrap_or_else(|| panic!("{id} not in {:?}", ids(medicines)))
+    }
+
+    /// An active registered product.
+    fn registered<'a>(registration: &'a str, process: &'a str) -> Vec<(&'a str, &'a str)> {
+        vec![
+            ("NU_REGISTRO_PRODUTO", registration),
+            ("NU_PROCESSO", process),
+            ("TIPO_AUTORIZACAO", "REGISTRADO"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+        ]
+    }
+
+    #[test]
+    fn a_product_is_identified_by_registration_then_notification_then_process() {
+        let registered = registered("012345678", "0001");
+        let both = [
+            ("NU_REGISTRO_PRODUTO", ""),
+            ("CO_SEQ_NOTIFICACAO", "77"),
+            ("NU_PROCESSO", "0002"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+        ];
+        let process_only = [
+            ("NU_REGISTRO_PRODUTO", ""),
+            ("CO_SEQ_NOTIFICACAO", ""),
+            ("NU_PROCESSO", "02554000123202030"),
+            ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+        ];
+        let none = [
+            ("NU_REGISTRO_PRODUTO", ""),
+            ("NU_PROCESSO", ""),
+            ("VALIDADE_SITUACAO", "Ativo"),
+        ];
+        let result = medicines(&[&registered, &both, &process_only, &none], vec![], &[]);
+        // The numbers are kept as the source has them: the zero is not dropped.
+        assert_eq!(
+            ids(&result),
+            [
+                "notification:77",
+                "process:02554000123202030",
+                "registration:012345678"
+            ]
+        );
+        let reg = item(&result, "registration:012345678");
+        assert_eq!(reg["regulatory_identifier"], "012345678");
+        assert_eq!(reg["process_number"], "0001");
+        assert_eq!(reg["authorization_type"], "REGISTRADO");
+        let notified = item(&result, "notification:77");
+        assert_eq!(notified["regulatory_identifier"], "77");
+        assert_eq!(notified["process_number"], "0002");
+        let process = item(&result, "process:02554000123202030");
+        assert_eq!(process["regulatory_identifier"], "02554000123202030");
+        assert_eq!(process["process_number"], "02554000123202030");
+        assert_eq!(process["authorization_type"], "NOTIFICADO");
+        // A product with none of the three is not published nor listed.
+        assert!(result.inactive.is_empty());
+    }
+
+    #[test]
+    fn only_a_product_with_an_active_line_is_published_and_the_others_are_only_indexed() {
+        let mixed_inactive = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+            ("NO_PRODUTO", "Old line"),
+        ];
+        let mixed_active = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("NO_PRODUTO", "Active line"),
+        ];
+        let off = [
+            ("NU_REGISTRO_PRODUTO", "222222222"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+            ("NO_PRODUTO", "Cancelled"),
+            ("NU_PROCESSO", "9"),
+        ];
+        let off_notified = [
+            ("CO_SEQ_NOTIFICACAO", "5"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+        ];
+        let off_process = [
+            ("NU_PROCESSO", "02554000123202030"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+        ];
+        let off_again = [
+            ("NU_REGISTRO_PRODUTO", "222222222"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+        ];
+        let notified = [("CO_SEQ_NOTIFICACAO", "6"), ("VALIDADE_SITUACAO", "Ativo")];
+        let result = medicines(
+            &[
+                &mixed_inactive,
+                &mixed_active,
+                &off,
+                &off_notified,
+                &off_process,
+                &off_again,
+                &notified,
+            ],
+            vec![],
+            &[],
+        );
+        assert_eq!(ids(&result), ["notification:6", "registration:111111111"]);
+        // The scalar fields come from the first active line, not the first line.
+        assert_eq!(
+            item(&result, "registration:111111111")["name"],
+            "Active line"
+        );
+        assert_eq!(
+            item(&result, "registration:111111111")["regulatory_status"],
+            "Ativo"
+        );
+        // The index has the identifiers only, sorted and without repetition.
+        assert_eq!(
+            result.inactive,
+            [
+                "notification:5",
+                "process:02554000123202030",
+                "registration:222222222"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_registration_gets_the_presentations_of_exactly_its_nine_digits() {
+        let pmc = vec![
+            pmc_row("1234567890001", "10 MG COM CT BL X 10"),
+            pmc_row("1234567890002", "20 MG COM CT BL X 10"),
+            pmc_row("1234567800015", "other"),
+            pmc_row("0123456780001", "zero on the left"),
+            pmc_row("1500000000001", "starts with 15"),
+            pmc_row("1234500000001", "starts with 12345"),
+        ];
+        let full = registered("123456789", "1");
+        let eight = registered("12345678", "2");
+        let short = registered("15", "3");
+        let five = registered("12345", "4");
+        let left_zero = registered("012345678", "5");
+        let result = medicines(&[&full, &eight, &short, &five, &left_zero], pmc, &[]);
+        let descriptions = |id: &str| -> Vec<String> {
+            item(&result, id)["presentations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["description"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // Both presentations, in the order of the list.
+        assert_eq!(
+            descriptions("registration:123456789"),
+            ["10 MG COM CT BL X 10", "20 MG COM CT BL X 10"]
+        );
+        // The 9 digits are compared whole: a short number is not completed with
+        // zeros (not on the left, not on the right) and is not a prefix.
+        for id in [
+            "registration:12345678",
+            "registration:15",
+            "registration:12345",
+        ] {
+            assert!(descriptions(id).is_empty(), "{id}");
+            // And it is published as it came.
+            assert_eq!(
+                item(&result, id)["regulatory_identifier"],
+                id.trim_start_matches("registration:")
+            );
+        }
+        assert_eq!(descriptions("registration:012345678"), ["zero on the left"]);
+    }
+
+    #[test]
+    fn a_presentation_has_the_codes_the_expanded_text_and_the_whole_pmc_object() {
+        let mut row = pmc_row("1234567890001", "10 MG COM CT BL X 10");
+        row.additional_eans = vec!["789".to_string()];
+        row.hospital_restricted = Some(true);
+        row.icms_exempt = None;
+        row.pmc[0].1 = Some(10.5);
+        row.pmc[8].1 = Some(12.25);
+        let product = registered("123456789", "1");
+        let result = medicines(&[&product], vec![row], &[]);
+        let presentation = &item(&result, "registration:123456789")["presentations"][0];
+        assert_eq!(presentation["registration_number"], "1234567890001");
+        assert_eq!(presentation["ggrem"], "g1234567890001");
+        assert_eq!(presentation["ean"], "e1234567890001");
+        assert_eq!(presentation["additional_eans"], json!(["789"]));
+        assert_eq!(presentation["description"], "10 MG COM CT BL X 10");
+        assert_ne!(
+            presentation["expanded_description"],
+            presentation["description"]
+        );
+        assert_eq!(presentation["concentration"], "10 MG");
+        assert_eq!(presentation["active_ingredient"], "substância");
+        assert_eq!(presentation["hospital_restricted"], true);
+        assert_eq!(presentation["icms_exempt"], Value::Null);
+        assert!(presentation.get("maximum_price").is_none());
+        let pmc = presentation["pmc"].as_object().unwrap();
+        assert_eq!(pmc.len(), 26);
+        assert_eq!(pmc["without_taxes"], 10.5);
+        assert_eq!(pmc["icms_18"], 12.25);
+        assert_eq!(pmc["icms_12"], Value::Null);
+        for (key, _) in PMC_COLUMNS {
+            assert!(pmc.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_therapeutic_classes_are_all_those_of_the_consultation_codes() {
+        let multi = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", "0109045, 0109037"),
+        ];
+        let another_line = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+            ("CO_CATEGORIA_PRODUTO", "0109045"),
+        ];
+        // A code the reference does not have is kept as it came, never guessed.
+        let unknown = [
+            ("NU_REGISTRO_PRODUTO", "222222222"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", "L01AA, 0109045"),
+        ];
+        let empty = [
+            ("CO_SEQ_NOTIFICACAO", "3"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("CO_CATEGORIA_PRODUTO", ""),
+        ];
+        let result = medicines(&[&multi, &another_line, &unknown, &empty], vec![], &[]);
+        assert_eq!(
+            item(&result, "registration:111111111")["therapeutic_classes"],
+            json!(["ANTIDIABETICOS", "ANTILIPEMICOS"])
+        );
+        assert_eq!(
+            item(&result, "registration:222222222")["therapeutic_classes"],
+            json!(["ANTILIPEMICOS", "L01AA"])
+        );
+        assert_eq!(
+            item(&result, "notification:3")["therapeutic_classes"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn the_product_fields_come_from_the_consultation() {
+        let product = [
+            ("NU_REGISTRO_PRODUTO", "111111111"),
+            ("NU_PROCESSO", "25351"),
+            ("TIPO_AUTORIZACAO", "REGISTRADO"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("NO_PRODUTO", "MOUNJARO"),
+            ("NO_RAZAO_SOCIAL_EMPRESA", "ELI LILLY DO BRASIL LTDA"),
+            ("NU_CNPJ_EMPRESA", "43940618000144"),
+            ("DS_TIPO_CATEGORIA_REGULATORIA", "Novo"),
+            ("CO_TIPO_PRODUTO", "1"),
+            ("SUBSTANCIAS_MEDICAMENTOS", "tirzepatida"),
+        ];
+        let odd = [
+            ("NU_REGISTRO_PRODUTO", "222222222"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("NU_CNPJ_EMPRESA", "123"),
+            ("CO_TIPO_PRODUTO", "7"),
+        ];
+        let blank = [
+            ("NU_REGISTRO_PRODUTO", "333333333"),
+            ("VALIDADE_SITUACAO", "Ativo"),
+            ("NU_CNPJ_EMPRESA", "43.940.618/0001-44"),
+            ("CO_TIPO_PRODUTO", ""),
+        ];
+        let result = medicines(&[&product, &odd, &blank], vec![], &[]);
+        let mounjaro = item(&result, "registration:111111111");
+        assert_eq!(mounjaro["name"], "MOUNJARO");
+        assert_eq!(mounjaro["manufacturer"], "ELI LILLY DO BRASIL LTDA");
+        assert_eq!(mounjaro["manufacturer_cnpj"], "43940618000144");
+        assert_eq!(mounjaro["regulatory_category"], "Novo");
+        assert_eq!(mounjaro["product_type"], "MEDICAMENTO");
+        assert_eq!(mounjaro["active_ingredients"], "tirzepatida");
+        assert_eq!(mounjaro["regulatory_status"], "Ativo");
+        let odd = item(&result, "registration:222222222");
+        assert_eq!(odd["manufacturer_cnpj"], "");
+        assert_eq!(odd["product_type"], "7");
+        assert_eq!(odd["process_number"], Value::Null);
+        let blank = item(&result, "registration:333333333");
+        assert_eq!(blank["product_type"], "");
+        assert_eq!(blank["manufacturer_cnpj"], "43940618000144");
+    }
+
+    #[test]
+    fn an_inactive_product_is_not_joined_to_anything() {
+        let off = [
+            ("NU_REGISTRO_PRODUTO", "123456789"),
+            ("VALIDADE_SITUACAO", "Inativo"),
+        ];
+        let result = medicines(&[&off], vec![pmc_row("1234567890001", "10 MG COM")], &[]);
+        assert!(result.items.is_empty());
+        assert_eq!(result.inactive, ["registration:123456789"]);
+    }
+
     #[test]
     fn medicines_classify_only_p_restrictions_and_use_all_product_substances() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let open = b"NUMERO_PROCESSO;PRINCIPIO_ATIVO;CLASSE_TERAPEUTICA\n2;tramadol;ANALGESICOS\n2;tramadol;OUTROS, ASSOCIACOES\n2;tramadol;ANALGESICOS\n";
-        let consult = b"NU_PROCESSO;NO_PRODUTO;CO_RESTRICAO;SUBSTANCIAS_MEDICAMENTOS\n1;Example;536;paracetamol\n1;Example;536;cloridrato de tramadol\n2;Fallback;536;\n3;No P;530;tramadol\n4;Prescription;538;\n";
-        let prices = b"NU_REGISTRO;DS_SUBSTANCIA\n";
+        let line = |reg: &'static str,
+                    name: &'static str,
+                    restriction: &'static str,
+                    substance: &'static str|
+         -> Vec<(&'static str, &'static str)> {
+            vec![
+                ("NU_PROCESSO", reg),
+                ("NU_REGISTRO_PRODUTO", reg),
+                ("VALIDADE_SITUACAO", "Ativo"),
+                ("NO_PRODUTO", name),
+                ("CO_RESTRICAO", restriction),
+                ("SUBSTANCIAS_MEDICAMENTOS", substance),
+            ]
+        };
+        let rows = [
+            line("111111111", "Example", "536", "paracetamol"),
+            line("111111111", "Example", "536", "cloridrato de tramadol"),
+            line("222222222", "Fallback", "536", ""),
+            line("333333333", "No P", "530", "tramadol"),
+            line("444444444", "Prescription", "538", ""),
+        ];
+        let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let lists = vec![
             json!({"code":"A2","prescription_notice":"Notificacao de Receita A", "entries":[{"name":"tramadol"}], "addenda":[{"text":"os sais das substancias enumeradas acima"}]}),
             json!({"code":"B1","prescription_notice":"Notificacao de Receita B", "entries":[{"name":"diazepam"}], "addenda":[]}),
         ];
-        let unchecked = |source: &str| CsvLimits {
-            header_sha256: None,
-            ..csv_limits(source)
-        };
-        let rows =
-            normalize_medicines_with(open, consult, prices, root, &lists, &unchecked).unwrap();
-        assert_eq!(rows[0]["portaria_344_lists"], json!(["A2"]));
-        assert_eq!(rows[0]["active_ingredients"], "paracetamol");
-        assert_eq!(rows[1]["portaria_344_lists"], json!(["A2"]));
-        assert_eq!(
-            rows[1]["therapeutic_classes"],
-            json!(["ANALGESICOS", "OUTROS, ASSOCIACOES"])
-        );
-        assert_eq!(rows[0]["therapeutic_classes"], json!([]));
-        assert_eq!(rows[2]["portaria_344_lists"], json!([]));
-        assert_eq!(rows[3]["portaria_344_lists"], json!(["B1"]));
-        assert_eq!(rows[3]["sncr_prescription_types"], json!(["NRB"]));
-        assert_eq!(rows[2]["sncr_prescription_types"], json!([]));
+        let result = medicines(&refs, vec![], &lists);
+        let by = |id: &str| item(&result, &format!("registration:{id}"));
+        assert_eq!(by("111111111")["portaria_344_lists"], json!(["A2"]));
+        assert_eq!(by("111111111")["active_ingredients"], "paracetamol");
+        // Without the open data (no longer read) there is no other source of the substance.
+        assert_eq!(by("222222222")["active_ingredients"], "");
+        assert_eq!(by("222222222")["portaria_344_lists"], json!([]));
+        assert_eq!(by("333333333")["portaria_344_lists"], json!([]));
+        assert_eq!(by("444444444")["portaria_344_lists"], json!(["B1"]));
+        assert_eq!(by("444444444")["sncr_prescription_types"], json!(["NRB"]));
+        assert_eq!(by("222222222")["sncr_prescription_types"], json!([]));
     }
 }

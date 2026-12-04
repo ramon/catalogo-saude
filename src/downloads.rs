@@ -15,10 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MED_OPEN: &str = "https://dados.anvisa.gov.br/dados/DADOS_ABERTOS_MEDICAMENTOS.csv";
 pub const MED_CONSULT: &str =
     "https://dados.anvisa.gov.br/dados/CONSULTAS/PRODUTOS/TA_CONSULTA_MEDICAMENTOS.CSV";
-pub const MED_PRICES: &str = "https://dados.anvisa.gov.br/dados/TA_PRECOS_MEDICAMENTOS.csv";
 pub const COSMETICS: &str =
     "https://dados.anvisa.gov.br/dados/CONSULTAS/PRODUTOS/TA_CONSULTA_COSMETICOS.CSV";
 pub const CANNABIS: &str =
@@ -31,7 +29,7 @@ pub const ANS: &str = "https://www.gov.br/ans/pt-br/arquivos/assuntos/prestadore
 
 /// The page of the CMED where the lists of prices are published; the PMC list
 /// is found there (ADR 0006).
-pub const CMED_PRICES_PAGE: &str =
+pub const CMED_PRICE_LISTS_PAGE: &str =
     "https://www.gov.br/anvisa/pt-br/assuntos/medicamentos/cmed/precos";
 /// The only host the page of the CMED and the PMC list may have.
 pub const GOV_BR_HOST: &str = "www.gov.br";
@@ -252,7 +250,7 @@ fn pmc_link(
 
 /// The URL of the newest PMC list on the HTML of the page of the CMED.
 fn cmed_pmc_url_in(html: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let page = reqwest::Url::parse(CMED_PRICES_PAGE)?;
+    let page = reqwest::Url::parse(CMED_PRICE_LISTS_PAGE)?;
     let document = parse_html(html, "medicines_pmc (página da CMED)", HTML_PARSE_LIMIT)?;
     let selector = scraper::Selector::parse("a[href]")?;
     let hrefs = document
@@ -268,7 +266,10 @@ fn cmed_pmc_url_in(html: &str) -> Result<String, Box<dyn std::error::Error>> {
 pub fn latest_cmed_pmc_url(
     client: &reqwest::blocking::Client,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let response = client.get(CMED_PRICES_PAGE).send()?.error_for_status()?;
+    let response = client
+        .get(CMED_PRICE_LISTS_PAGE)
+        .send()?
+        .error_for_status()?;
     let html = bounded_text(response, CMED_PAGE_LIMIT, "medicines_pmc (página da CMED)")?;
     let url = cmed_pmc_url_in(&html)?;
     eprintln!("Lista PMC vigente: {}", log_text(&url));
@@ -1141,13 +1142,13 @@ mod tests {
 
     /// What a medicine-file error has to say: the value found, the limit and
     /// the reference the limit is twice of.
-    fn assert_prices_limit_message(error: &dyn std::error::Error, found: &str) {
+    fn assert_pmc_limit_message(error: &dyn std::error::Error, found: &str) {
         let message = error.to_string();
         for part in [
-            "medicines_prices",
+            "medicines_pmc",
             found,
-            "22020096",
-            "o teto é 2× o tamanho de referência (10671353 bytes em 2026-12-04)",
+            "26214400",
+            "o teto é 2× o tamanho de referência (12844990 bytes em 2026-12-04)",
         ] {
             assert!(message.contains(part), "{part} not in {message}");
         }
@@ -1156,7 +1157,7 @@ mod tests {
     #[test]
     fn declared_medicine_file_over_limit_states_found_limit_and_reference() {
         let (url, server) = download_fixture(vec![Some(
-            "HTTP/1.1 200 OK\r\nContent-Length: 22020097\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 26214401\r\nConnection: close\r\n\r\n",
         )]);
         let output = temporary_output("medicine-declared");
         let mut control = DownloadControl {
@@ -1169,7 +1170,7 @@ mod tests {
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap(),
-            "medicines_prices",
+            "medicines_pmc",
             &url,
             false,
             &output,
@@ -1177,7 +1178,7 @@ mod tests {
             &mut control,
         )
         .unwrap_err();
-        assert_prices_limit_message(error.as_ref(), "22020097");
+        assert_pmc_limit_message(error.as_ref(), "26214401");
         assert!(error.is::<LimitExceeded>());
         assert_eq!(server.join().unwrap(), 1, "limit errors are not retried");
         fs::remove_dir_all(output).unwrap();
@@ -1185,35 +1186,35 @@ mod tests {
 
     #[test]
     fn streamed_medicine_file_over_limit_states_found_limit_and_reference() {
-        let limit = download_limit("medicines_prices");
+        let limit = download_limit("medicines_pmc");
         let body = std::io::repeat(b'0').take(limit + 1);
-        let error = match hash_source(body, None, "medicines_prices", limit) {
+        let error = match hash_source(body, None, "medicines_pmc", limit) {
             Ok(_) => panic!("expected an error"),
             Err(error) => error,
         };
-        assert_prices_limit_message(error.as_ref(), "ao menos");
+        assert_pmc_limit_message(error.as_ref(), "ao menos");
         assert!(error.is::<LimitExceeded>());
     }
 
     #[test]
     fn preserved_medicine_file_over_limit_states_found_limit_and_reference() {
         let output = temporary_output("medicine-preserved");
-        let file = File::create(output.join("sources/a.csv")).unwrap();
-        file.set_len(22_020_097).unwrap();
+        let file = File::create(output.join("sources/a.xlsx")).unwrap();
+        file.set_len(26_214_401).unwrap();
         drop(file);
-        let mut control = control_entry("medicines_prices", "sources/a.csv", b"x", true, None);
+        let mut control = control_entry("medicines_pmc", "sources/a.xlsx", b"x", true, None);
         let mut manifest = empty_manifest();
         let error = fetch_file(
             &reqwest::blocking::Client::new(),
-            "medicines_prices",
-            "http://requested.invalid/prices",
+            "medicines_pmc",
+            "http://requested.invalid/pmc",
             true,
             &output,
             &mut manifest,
             &mut control,
         )
         .unwrap_err();
-        assert_prices_limit_message(error.as_ref(), "22020097 > 22020096");
+        assert_pmc_limit_message(error.as_ref(), "26214401 > 26214400");
         assert!(manifest.sources.is_empty());
         fs::remove_dir_all(output).unwrap();
     }
@@ -1655,7 +1656,7 @@ mod tests {
     }
 
     fn cmed_page() -> reqwest::Url {
-        reqwest::Url::parse(CMED_PRICES_PAGE).unwrap()
+        reqwest::Url::parse(CMED_PRICE_LISTS_PAGE).unwrap()
     }
 
     fn pmc(hrefs: &[&str]) -> Result<Option<String>, Box<dyn std::error::Error>> {
