@@ -1,6 +1,9 @@
 use crate::log_text::log_text;
 use crate::output::write_atomic;
-use crate::source_limits::{DISCOVERY_LIMIT, LimitExceeded, bounded_text, download_limit};
+use crate::source_limits::{
+    DISCOVERY_LIMIT, HTML_PAGE_LIMIT, HTML_PARSE_LIMIT, LimitExceeded, bounded_text,
+    download_limit, parse_html,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -120,10 +123,14 @@ pub fn latest_dcb_url(
             .get(collection_url.clone())
             .send()?
             .error_for_status()?,
-        DISCOVERY_LIMIT,
+        HTML_PAGE_LIMIT,
         "dcb (página da coleção)",
     )?;
-    let document = scraper::Html::parse_document(&collection_html);
+    let document = parse_html(
+        &collection_html,
+        "dcb (página da coleção)",
+        HTML_PARSE_LIMIT,
+    )?;
     let item_selector = scraper::Selector::parse("a[href*='/handle/anvisa/']")?;
     let item_url = document
         .select(&item_selector)
@@ -140,10 +147,10 @@ pub fn latest_dcb_url(
     check_source_url(&item_url, DCB_HOST, "item vigente da coleção DCB")?;
     let item_html = bounded_text(
         client.get(item_url.clone()).send()?.error_for_status()?,
-        DISCOVERY_LIMIT,
+        HTML_PAGE_LIMIT,
         "dcb (página do item)",
     )?;
-    let document = scraper::Html::parse_document(&item_html);
+    let document = parse_html(&item_html, "dcb (página do item)", HTML_PARSE_LIMIT)?;
     let file_selector = scraper::Selector::parse("a[href*='/bitstream/anvisa/']")?;
     let file_url = document
         .select(&file_selector)

@@ -13,10 +13,12 @@
 
 use crate::log_text::log_text;
 use calamine::{Cell, Data, Range, Reader, Xlsx, XlsxError};
+use scraper::Html;
 use std::{
     error::Error,
     fmt,
     io::{Cursor, Read},
+    time::{Duration, Instant},
 };
 use zip::ZipArchive;
 
@@ -154,8 +156,9 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     ("mapa_veterinary_pharmaceutical_products", 64 * MIB, None),
     // 0,58 MB
     ("dcb", 32 * MIB, None),
-    // 0,37 MB and 20 KB
-    ("portaria_344", 16 * MIB, None),
+    // 0,37 MB (the page of the Portaria is parsed as HTML, so it is held to a
+    // small size) and 20 KB
+    ("portaria_344", 2 * MIB, None),
     ("cannabis", 16 * MIB, None),
 ];
 
@@ -243,6 +246,58 @@ fn charset_of(content_type: &str) -> Option<&str> {
             .eq_ignore_ascii_case("charset")
             .then(|| value.trim().trim_matches('"'))
     })
+}
+
+/// Bytes allowed for each page of the DCB. Measured: 120 to 128 KB.
+pub const HTML_PAGE_LIMIT: u64 = MIB;
+
+/// Time allowed to parse one HTML page. The parser of the HTML is not linear
+/// in the nesting of the elements (200 KB of `<div>` inside each other take
+/// seconds, 800 KB take minutes), so the bytes limit is not enough.
+pub const HTML_PARSE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Parses an HTML document, in pieces, and fails with `LimitExceeded` when it
+/// takes longer than `deadline`.
+pub fn parse_html(text: &str, source: &str, deadline: Duration) -> Result<Html, BoxError> {
+    parse_html_chunked(text, source, deadline, 16 * 1024)
+}
+
+fn parse_html_chunked(
+    text: &str,
+    source: &str,
+    deadline: Duration,
+    chunk: usize,
+) -> Result<Html, BoxError> {
+    use html5ever::{driver, tendril::StrTendril, tendril::TendrilSink};
+    // Exactly what `Html::parse_document` does, with the text fed in pieces:
+    // the tokenizer of the html5ever is incremental, and the time can be
+    // checked between one piece and the next (a thread could not be stopped).
+    let mut parser = driver::parse_document(
+        scraper::HtmlTreeSink::new(Html::new_document()),
+        Default::default(),
+    );
+    let started = Instant::now();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = chunk.max(1).min(rest.len());
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let (piece, tail) = rest.split_at(cut);
+        parser.process(StrTendril::from_slice(piece));
+        rest = tail;
+        let elapsed = started.elapsed();
+        if elapsed > deadline {
+            return Err(LimitExceeded::new(
+                source,
+                "tempo de parse de HTML (ms)",
+                elapsed.as_millis() as u64,
+                deadline.as_millis() as u64,
+            )
+            .into());
+        }
+    }
+    Ok(parser.finish())
 }
 
 /// Limits for the entries of a ZIP archive, measured by decompressing them.
@@ -866,6 +921,106 @@ mod tests {
         assert!(!plain.contains("referência"), "{plain}");
         let small = LimitExceeded::download("medicines_prices", "bytes", 11, 10).to_string();
         assert!(!small.contains("referência"), "{small}");
+    }
+
+    #[test]
+    fn portaria_and_dcb_pages_have_small_limits_of_their_own() {
+        assert_eq!(download_limit("portaria_344"), 2 * MIB);
+        assert_eq!(download_limit("cannabis"), 16 * MIB);
+        assert_eq!(HTML_PAGE_LIMIT, MIB);
+        // A page of the DCB over the limit is refused as it is read.
+        let page = vec![b'x'; HTML_PAGE_LIMIT as usize + 1];
+        let error = message(read_bounded(
+            &page[..],
+            None,
+            HTML_PAGE_LIMIT,
+            "dcb (página do item)",
+        ));
+        assert!(error.contains("1048577 > 1048576"), "{error}");
+    }
+
+    /// Pages with what the tokenizer splits badly: comments, scripts, entities
+    /// and characters of more than one byte.
+    const HTML_FIXTURES: [&str; 5] = [
+        "<html><head><title>T &amp; t</title></head><body><!-- c --><p>Ação &eacute; &#233; \u{1F600}</p></body></html>",
+        "<script>if (a < b && c > d) { x = \"</p>\"; }</script><p>after</p>",
+        "<table><tr><td>1<td>2<tr><td>3</table><div><p>one<p>two</div>",
+        "<p a=\"&lt;x&gt;\" b='y'>text &notanentity; &copy",
+        "plain text with no tags \u{e7}\u{e3}o",
+    ];
+
+    #[test]
+    fn parse_html_chunked_matches_parse_document() {
+        for fixture in HTML_FIXTURES {
+            let whole = Html::parse_document(fixture).html();
+            // Pieces of 1 to 9 bytes cut inside comments, entities and
+            // characters; the cut moves to the next character boundary.
+            for chunk in 1..10 {
+                let parsed =
+                    parse_html_chunked(fixture, "portaria_344", Duration::from_secs(60), chunk)
+                        .unwrap();
+                assert_eq!(parsed.html(), whole, "{fixture:?} in pieces of {chunk}");
+            }
+        }
+        let parsed = parse_html(HTML_FIXTURES[0], "dcb", HTML_PARSE_LIMIT).unwrap();
+        assert_eq!(parsed.html(), Html::parse_document(HTML_FIXTURES[0]).html());
+    }
+
+    #[test]
+    #[ignore = "reads the real pages in CATALOGO_REAL_SOURCES"]
+    fn parse_html_chunked_matches_parse_document_on_real_pages() {
+        let folder = std::env::var("CATALOGO_REAL_SOURCES")
+            .expect("set CATALOGO_REAL_SOURCES to a folder with .html pages");
+        let mut compared = 0;
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "html") {
+                continue;
+            }
+            // The Portaria is Windows-1252; the pages of the DCB are UTF-8.
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8(bytes.clone())
+                .unwrap_or_else(|_| encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned());
+            let started = Instant::now();
+            let whole = Html::parse_document(&text).html();
+            let whole_time = started.elapsed();
+            let started = Instant::now();
+            let parsed = parse_html(&text, "page", HTML_PARSE_LIMIT).unwrap();
+            let chunked_time = started.elapsed();
+            assert!(parsed.html() == whole, "{path:?}");
+            eprintln!(
+                "{}: {} bytes, whole {:?}, in pieces {:?}, deadline {:?} ({:.0}x the slowest)",
+                path.file_name().unwrap().to_string_lossy(),
+                bytes.len(),
+                whole_time,
+                chunked_time,
+                HTML_PARSE_LIMIT,
+                HTML_PARSE_LIMIT.as_secs_f64()
+                    / chunked_time.as_secs_f64().max(whole_time.as_secs_f64())
+            );
+            compared += 1;
+        }
+        assert!(compared >= 1, "no .html page in {folder}");
+    }
+
+    #[test]
+    fn parse_html_deadline_stops_deep_nesting() {
+        // Divs inside divs: the time of the parse grows faster than the size.
+        let nested = "<div>".repeat(40_000);
+        let started = Instant::now();
+        let error = message(parse_html_chunked(
+            &nested,
+            "portaria_344",
+            Duration::from_millis(50),
+            2 * 1024,
+        ));
+        assert!(
+            error.contains("Fonte portaria_344")
+                && error.contains("tempo de parse de HTML")
+                && error.contains("> 50"),
+            "{error}"
+        );
+        assert!(started.elapsed().as_secs_f64() < 5.0);
     }
 
     #[test]

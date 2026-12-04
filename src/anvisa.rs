@@ -1,11 +1,12 @@
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
 use crate::source_limits::{
-    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, csv_limits, scan_csv,
+    ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT, csv_limits, parse_html,
+    scan_csv,
 };
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
-use scraper::{Html, Selector};
+use scraper::Selector;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -576,7 +577,7 @@ pub fn normalize_cannabis(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error
     Ok(result)
 }
 pub fn normalize_portaria(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let html = Html::parse_document(&decode(bytes));
+    let html = parse_html(&decode(bytes), "portaria_344", HTML_PARSE_LIMIT)?;
     let selector = Selector::parse("p, tr")?;
     let blocks = html
         .select(&selector)
