@@ -230,6 +230,7 @@ fn fetch_medicine_sources(
     } else {
         latest_cmed_pmc_url(client)?
     };
+    let kept = download_control.files.len();
     let pmc = fetch(
         client,
         "medicines_pmc",
@@ -239,8 +240,45 @@ fn fetch_medicine_sources(
         manifest,
         download_control,
     )?;
-    let pmc = cmed::read_pmc(&pmc)?;
+    let pmc = read_pmc_or_forget(&pmc, kept, output, manifest, download_control)?;
     Ok((consult, pmc))
+}
+
+/// Reads the PMC list. A list that was downloaded in this run (the control has
+/// more than the `kept` entries it had before) and is refused is taken out of
+/// the control and of the manifest: otherwise `--reuse-sources` would find it
+/// first, as the newest, in every later run and would hide an older list that
+/// was accepted. The file stays in `sources/` for the operator to inspect, but
+/// outside the control. A list that was reused keeps its entry: it is what the
+/// operator preserved.
+fn read_pmc_or_forget(
+    bytes: &[u8],
+    kept: usize,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+) -> Result<PmcList, Box<dyn Error>> {
+    match cmed::read_pmc(bytes) {
+        Ok(list) => Ok(list),
+        Err(error) if download_control.files.len() > kept => {
+            let refused = download_control.files.split_off(kept);
+            manifest.sources.remove("medicines_pmc");
+            write_atomic(
+                &output.join("download-control.json"),
+                &serde_json::to_vec_pretty(download_control)?,
+            )?;
+            let names = refused
+                .iter()
+                .map(|file| log_escape(&file.filename))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "{error}; a lista baixada ({names}) ficou em sources/, fora do download-control.json, e não será reutilizada por --reuse-sources"
+            )
+            .into())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -878,5 +916,114 @@ mod tests {
             manifest.catalog_errors["dcb"],
             "XML inválido: <a\\u{202e}\\n b>"
         );
+    }
+
+    fn pmc_entry(filename: &str) -> downloads::DownloadedFile {
+        downloads::DownloadedFile {
+            name: "medicines_pmc".into(),
+            filename: filename.into(),
+            downloaded_at: "2026-12-04T00:00:00+00:00".into(),
+            sha1: "0".repeat(40),
+            sha256: Some("0".repeat(64)),
+            url: None,
+        }
+    }
+
+    fn empty_manifest_with_pmc() -> Manifest {
+        let mut manifest = Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: Default::default(),
+            counts: Default::default(),
+            timings_ms: Default::default(),
+            total_elapsed_ms: 0,
+            catalog_errors: Default::default(),
+        };
+        manifest.sources.insert(
+            "medicines_pmc".into(),
+            downloads::SourceInfo {
+                url: "https://www.gov.br/x".into(),
+                sha256: "0".repeat(64),
+                bytes: 1,
+                download_elapsed_ms: 0,
+                reused_from_disk: false,
+            },
+        );
+        manifest
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "catalogo-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(dir.join("sources")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_downloaded_list_that_is_refused_leaves_the_control_as_it_was() {
+        let output = scratch("refused-list");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![
+                pmc_entry("sources/medicines_pmc-old.xlsx"),
+                pmc_entry("sources/medicines_pmc-new.xlsx"),
+            ],
+        };
+        fs::write(
+            output.join("sources/medicines_pmc-new.xlsx"),
+            b"not a workbook",
+        )
+        .unwrap();
+        let mut manifest = empty_manifest_with_pmc();
+        // One entry was there before the download: the second is the refused one.
+        let error = read_pmc_or_forget(b"not a workbook", 1, &output, &mut manifest, &mut control)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("formato não suportado")
+                && error.contains("sources/medicines_pmc-new.xlsx")
+                && error.contains("fora do download-control.json"),
+            "{error}"
+        );
+        // The refused list is no longer what `--reuse-sources` finds, in memory and on disk.
+        let names: Vec<_> = control
+            .files
+            .iter()
+            .map(|file| file.filename.as_str())
+            .collect();
+        assert_eq!(names, ["sources/medicines_pmc-old.xlsx"]);
+        let written: DownloadControl =
+            serde_json::from_slice(&fs::read(output.join("download-control.json")).unwrap())
+                .unwrap();
+        assert_eq!(written.files.len(), 1);
+        assert_eq!(written.files[0].filename, "sources/medicines_pmc-old.xlsx");
+        assert!(!manifest.sources.contains_key("medicines_pmc"));
+        // The file stays for the operator to look at.
+        assert!(output.join("sources/medicines_pmc-new.xlsx").exists());
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn a_reused_list_that_is_refused_keeps_its_entry() {
+        let output = scratch("reused-list");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![pmc_entry("sources/medicines_pmc-old.xlsx")],
+        };
+        let mut manifest = empty_manifest_with_pmc();
+        // Nothing was downloaded after the first entry: the list was reused,
+        // and the control says what the operator preserved.
+        let error = read_pmc_or_forget(b"not a workbook", 1, &output, &mut manifest, &mut control)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("formato não suportado"), "{error}");
+        assert!(!error.contains("fora do download-control.json"), "{error}");
+        assert_eq!(control.files.len(), 1);
+        assert!(!output.join("download-control.json").exists());
+        assert!(manifest.sources.contains_key("medicines_pmc"));
+        fs::remove_dir_all(&output).unwrap();
     }
 }
