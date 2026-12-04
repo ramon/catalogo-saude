@@ -923,6 +923,40 @@ mod tests {
         assert_eq!(compared, 4);
     }
 
+    /// Resident memory of this process, in bytes (Linux).
+    fn resident_bytes() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            * 1024
+    }
+
+    #[test]
+    #[ignore = "measures the resident memory of this process (Linux)"]
+    fn csv_rows_estimate_tracks_the_memory_of_a_hostile_shape() {
+        // One column, one record of 512 fields (cut to the column) and
+        // 200.000 records of one byte: the shape the units limits let through.
+        let wide = vec!["x"; 512].join(";");
+        let csv = format!("A\n{wide}\n{}", "1\n".repeat(200_000));
+        let before = resident_bytes();
+        let (rows, estimate) =
+            csv_rows_measured(csv.as_bytes(), b';', "cannabis", &roomy_limits()).unwrap();
+        let after = resident_bytes();
+        // The input and its decoded copy are part of what was charged.
+        let held = after.saturating_sub(before);
+        eprintln!(
+            "{} rows, estimate {estimate} bytes, resident memory grew {held} bytes ({:.2}x the estimate)",
+            rows.len(),
+            held as f64 / estimate as f64
+        );
+        assert!(held < 3 * estimate, "{held} bytes against {estimate}");
+        drop(rows);
+    }
+
     #[test]
     fn scan_csv_counts_like_the_csv_reader_of_csv_rows() {
         // A field bigger than the scanner buffer is one field, not many.
