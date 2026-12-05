@@ -1,25 +1,36 @@
 mod anvisa;
 mod biomarkers;
 mod clinical;
+mod cmed;
 mod cosmetics;
 mod dcb;
 mod downloads;
+mod log_text;
 mod mapa;
 mod output;
 mod portaria;
 mod prescription;
 mod sigtap;
+mod source_limits;
 mod substance_match;
+
+/// XLSX fixtures shared by the unit tests of the readers.
+#[cfg(test)]
+#[path = "../tests/support/minimal_xlsx.rs"]
+mod minimal_xlsx;
 
 use anvisa::{normalize_cannabis, normalize_medicines, normalize_portaria};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
+use cmed::PmcList;
 use cosmetics::normalize_cosmetics;
 use downloads::{
-    ANS, CANNABIS, COSMETICS, DownloadControl, MED_CONSULT, MED_OPEN, MED_PRICES, Manifest,
-    PORTARIA, fetch, fetch_file, latest_sigtap_url, record_phase,
+    ANS, CANNABIS, CMED_PRICE_LISTS_PAGE, COSMETICS, DownloadControl, MED_CONSULT, Manifest,
+    PORTARIA, fetch, fetch_file, has_preserved_source, latest_cmed_pmc_url, latest_sigtap_url,
+    record_phase,
 };
-use output::{write_atomic, write_batches, write_batches_by_status};
+use log_text::log_escape;
+use output::{remove_stale_batches, write_atomic, write_batches, write_batches_by_status};
 use portaria::PortariaClassifier;
 use serde_json::Value;
 use sigtap::normalize_sigtap;
@@ -96,6 +107,7 @@ fn reference_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
             "references/anvisa/formas_fisicas.json",
             "references/anvisa/restricao.json",
             "references/anvisa/tarja.json",
+            "references/anvisa/classe_terapeutica.json",
             "references/biomarkers.json",
         ]
         .iter()
@@ -121,7 +133,8 @@ fn run_catalog(
     let started = Instant::now();
     if let Err(error) = job(manifest) {
         manifest.counts = previous_counts;
-        let message = error.to_string();
+        // Library errors may quote text of a source (an XML name, a CSV field).
+        let message = log_escape(&error.to_string());
         eprintln!("Falha no catálogo {name}: {message}. Continuando com os demais catálogos");
         manifest.catalog_errors.insert(name.into(), message);
         record_phase(manifest, &format!("failed.{name}"), started);
@@ -189,10 +202,11 @@ fn load_portaria_rows(
     Ok(rows)
 }
 
-/// Raw bytes of the open data, consultation and price sources of the medicines.
-type MedicineSources = (Vec<u8>, Vec<u8>, Vec<u8>);
+/// The consultation (raw bytes) and the PMC list (read) of the medicines.
+type MedicineSources = (Vec<u8>, PmcList);
 
-/// The only place that obtains the three sources of the medicine registrations.
+/// The only place that obtains the two sources of the medicines: the
+/// consultation of the Anvisa and the PMC list of the CMED (ADR 0006).
 fn fetch_medicine_sources(
     client: &reqwest::blocking::Client,
     reuse_sources: bool,
@@ -200,15 +214,6 @@ fn fetch_medicine_sources(
     manifest: &mut Manifest,
     download_control: &mut DownloadControl,
 ) -> Result<MedicineSources, Box<dyn Error>> {
-    let open = fetch(
-        client,
-        "medicines_open",
-        MED_OPEN,
-        reuse_sources,
-        output,
-        manifest,
-        download_control,
-    )?;
     let consult = fetch(
         client,
         "medicines_consultation",
@@ -218,16 +223,62 @@ fn fetch_medicine_sources(
         manifest,
         download_control,
     )?;
-    let prices = fetch(
+    // A preserved list needs no network: the page of the CMED is only read to
+    // find the newest list, and the manifest then records the page URL.
+    let url = if reuse_sources && has_preserved_source(download_control, output, "medicines_pmc")? {
+        CMED_PRICE_LISTS_PAGE.to_string()
+    } else {
+        latest_cmed_pmc_url(client)?
+    };
+    let kept = download_control.files.len();
+    let pmc = fetch(
         client,
-        "medicines_prices",
-        MED_PRICES,
+        "medicines_pmc",
+        &url,
         reuse_sources,
         output,
         manifest,
         download_control,
     )?;
-    Ok((open, consult, prices))
+    let pmc = read_pmc_or_forget(&pmc, kept, output, manifest, download_control)?;
+    Ok((consult, pmc))
+}
+
+/// Reads the PMC list. A list that was downloaded in this run (the control has
+/// more than the `kept` entries it had before) and is refused is taken out of
+/// the control and of the manifest: otherwise `--reuse-sources` would find it
+/// first, as the newest, in every later run and would hide an older list that
+/// was accepted. The file stays in `sources/` for the operator to inspect, but
+/// outside the control. A list that was reused keeps its entry: it is what the
+/// operator preserved.
+fn read_pmc_or_forget(
+    bytes: &[u8],
+    kept: usize,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+) -> Result<PmcList, Box<dyn Error>> {
+    match cmed::read_pmc(bytes) {
+        Ok(list) => Ok(list),
+        Err(error) if download_control.files.len() > kept => {
+            let refused = download_control.files.split_off(kept);
+            manifest.sources.remove("medicines_pmc");
+            write_atomic(
+                &output.join("download-control.json"),
+                &serde_json::to_vec_pretty(download_control)?,
+            )?;
+            let names = refused
+                .iter()
+                .map(|file| log_escape(&file.filename))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "{error}; a lista baixada ({names}) ficou em sources/, fora do download-control.json, e não será reutilizada por --reuse-sources"
+            )
+            .into())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -260,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(30))
+        .redirect(downloads::redirect_policy())
         .cookie_provider(cookie_jar.clone())
         .user_agent(concat!("catalogo-saude/", env!("CARGO_PKG_VERSION")))
         .build()?;
@@ -318,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/9] Medicamentos: obtenção e cruzamento das três fontes");
+            eprintln!("[2/9] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -333,7 +385,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| {
                 format!("Listas da Portaria 344 indisponíveis para os medicamentos: {error}")
             })?;
-            let (med_open, med_consult, med_prices) = fetch_medicine_sources(
+            let (med_consult, med_pmc) = fetch_medicine_sources(
                 &client,
                 args.reuse_sources,
                 &args.output,
@@ -341,28 +393,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut download_control,
             )?;
             let phase_started = Instant::now();
-            let medicine_rows =
-                normalize_medicines(&med_open, &med_consult, &med_prices, &project_root, lists)?;
-            drop((med_open, med_consult, med_prices));
-            // Only a full collection feeds the clinical medicines stage, and the
-            // rows are projected while they are written, never copied whole.
+            let medicines = normalize_medicines(&med_consult, &med_pmc, &project_root, lists)?;
+            drop((med_consult, med_pmc));
+            // Only a full collection feeds the clinical medicines stage.
             let retain = args.catalog.is_none();
-            let mut projected = Vec::new();
+            let projected = if retain {
+                medicines
+                    .items
+                    .iter()
+                    .filter_map(clinical::project)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             manifest.counts.insert(
                 "medicines".into(),
-                write_batches_by_status(
+                write_batches(
                     &args.output,
-                    "medicines",
-                    medicine_rows.into_iter().inspect(|row| {
-                        if retain {
-                            projected.extend(clinical::project(row));
-                        }
-                    }),
+                    "medicines/ativo",
+                    medicines.items,
                     args.batch_size,
-                    "Ativo",
-                    "Inativo",
                 )?,
             );
+            // The index of the inactive products replaces their old batches.
+            write_atomic(
+                &args.output.join("medicines/inactive.json"),
+                &serde_json::to_vec_pretty(&medicines.inactive)?,
+            )?;
+            manifest
+                .counts
+                .insert("medicines_inactive".into(), medicines.inactive.len());
+            remove_stale_batches(&args.output.join("medicines/inativos"))?;
+            // The layout before `ativo/` and `inativos/` had the batches here.
+            remove_stale_batches(&args.output.join("medicines"))?;
             record_phase(manifest, "normalize_and_write.medicines", phase_started);
             // Published last: the data is available only if the stage succeeded.
             if retain {
@@ -456,16 +519,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inputs = require_or_load(&mut clinical_inputs, Catalog::Medicines, || {
                 eprintln!("Medicamentos: obtenção para agrupamento dos medicamentos clínicos");
                 let phase_started = Instant::now();
-                let (open, consult, prices) = fetch_medicine_sources(
+                let (consult, pmc) = fetch_medicine_sources(
                     &client,
                     args.reuse_sources,
                     &args.output,
                     manifest,
                     &mut download_control,
                 )?;
-                let rows = normalize_medicines(&open, &consult, &prices, &project_root, lists)?;
-                drop((open, consult, prices));
-                let projected = rows
+                let medicines = normalize_medicines(&consult, &pmc, &project_root, lists)?;
+                drop((consult, pmc));
+                let projected = medicines
+                    .items
                     .iter()
                     .filter_map(clinical::project)
                     .collect::<Vec<_>>();
@@ -832,5 +896,134 @@ mod tests {
             error.contains("etapa portaria_344 falhou: sem rede"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn catalog_failure_message_is_neutralized_in_the_log_and_the_manifest() {
+        let mut manifest = Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: Default::default(),
+            counts: Default::default(),
+            timings_ms: Default::default(),
+            total_elapsed_ms: 0,
+            catalog_errors: Default::default(),
+        };
+        run_catalog(Catalog::Dcb, None, &mut manifest, |_| {
+            Err("XML inválido: <a\u{202e}\n b>".into())
+        });
+        assert_eq!(
+            manifest.catalog_errors["dcb"],
+            "XML inválido: <a\\u{202e}\\n b>"
+        );
+    }
+
+    fn pmc_entry(filename: &str) -> downloads::DownloadedFile {
+        downloads::DownloadedFile {
+            name: "medicines_pmc".into(),
+            filename: filename.into(),
+            downloaded_at: "2026-12-04T00:00:00+00:00".into(),
+            sha1: "0".repeat(40),
+            sha256: Some("0".repeat(64)),
+            url: None,
+        }
+    }
+
+    fn empty_manifest_with_pmc() -> Manifest {
+        let mut manifest = Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: Default::default(),
+            counts: Default::default(),
+            timings_ms: Default::default(),
+            total_elapsed_ms: 0,
+            catalog_errors: Default::default(),
+        };
+        manifest.sources.insert(
+            "medicines_pmc".into(),
+            downloads::SourceInfo {
+                url: "https://www.gov.br/x".into(),
+                sha256: "0".repeat(64),
+                bytes: 1,
+                download_elapsed_ms: 0,
+                reused_from_disk: false,
+            },
+        );
+        manifest
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "catalogo-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(dir.join("sources")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_downloaded_list_that_is_refused_leaves_the_control_as_it_was() {
+        let output = scratch("refused-list");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![
+                pmc_entry("sources/medicines_pmc-old.xlsx"),
+                pmc_entry("sources/medicines_pmc-new.xlsx"),
+            ],
+        };
+        fs::write(
+            output.join("sources/medicines_pmc-new.xlsx"),
+            b"not a workbook",
+        )
+        .unwrap();
+        let mut manifest = empty_manifest_with_pmc();
+        // One entry was there before the download: the second is the refused one.
+        let error = read_pmc_or_forget(b"not a workbook", 1, &output, &mut manifest, &mut control)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("formato não suportado")
+                && error.contains("sources/medicines_pmc-new.xlsx")
+                && error.contains("fora do download-control.json"),
+            "{error}"
+        );
+        // The refused list is no longer what `--reuse-sources` finds, in memory and on disk.
+        let names: Vec<_> = control
+            .files
+            .iter()
+            .map(|file| file.filename.as_str())
+            .collect();
+        assert_eq!(names, ["sources/medicines_pmc-old.xlsx"]);
+        let written: DownloadControl =
+            serde_json::from_slice(&fs::read(output.join("download-control.json")).unwrap())
+                .unwrap();
+        assert_eq!(written.files.len(), 1);
+        assert_eq!(written.files[0].filename, "sources/medicines_pmc-old.xlsx");
+        assert!(!manifest.sources.contains_key("medicines_pmc"));
+        // The file stays for the operator to look at.
+        assert!(output.join("sources/medicines_pmc-new.xlsx").exists());
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn a_reused_list_that_is_refused_keeps_its_entry() {
+        let output = scratch("reused-list");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![pmc_entry("sources/medicines_pmc-old.xlsx")],
+        };
+        let mut manifest = empty_manifest_with_pmc();
+        // Nothing was downloaded after the first entry: the list was reused,
+        // and the control says what the operator preserved.
+        let error = read_pmc_or_forget(b"not a workbook", 1, &output, &mut manifest, &mut control)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("formato não suportado"), "{error}");
+        assert!(!error.contains("fora do download-control.json"), "{error}");
+        assert_eq!(control.files.len(), 1);
+        assert!(!output.join("download-control.json").exists());
+        assert!(manifest.sources.contains_key("medicines_pmc"));
+        fs::remove_dir_all(&output).unwrap();
     }
 }

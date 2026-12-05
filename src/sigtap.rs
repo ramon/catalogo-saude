@@ -1,5 +1,10 @@
 use crate::anvisa::get;
-use calamine::{Reader, Xlsx};
+use crate::log_text::log_text;
+use crate::source_limits::{
+    ARCHIVE, ByteBudget, LimitExceeded, SIGTAP_TABLES, SheetBudget, TABLE_CELL_COST,
+    TABLE_ROW_COST, TableLimits, WORKBOOK_LIMITS, ZipLimits, check_header, open_xlsx, open_zip,
+    read_sheet,
+};
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
 use std::{
@@ -9,12 +14,23 @@ use std::{
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use zip::ZipArchive;
 
+type Normalized = (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>);
+
 pub fn normalize_sigtap(
     bytes: &[u8],
     ans_bytes: &[u8],
-) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), Box<dyn std::error::Error>>
-{
-    let mut z = ZipArchive::new(Cursor::new(bytes))?;
+) -> Result<Normalized, Box<dyn std::error::Error>> {
+    normalize_sigtap_with(bytes, ans_bytes, &ARCHIVE, &SIGTAP_TABLES)
+}
+
+/// `normalize_sigtap` with explicit limits, for the tests.
+fn normalize_sigtap_with(
+    bytes: &[u8],
+    ans_bytes: &[u8],
+    archive_limits: &ZipLimits,
+    table_limits: &TableLimits,
+) -> Result<Normalized, Box<dyn std::error::Error>> {
+    let mut z = open_zip(bytes, archive_limits, "sigtap")?;
     let names = (0..z.len())
         .map(|i| z.by_index(i).map(|f| f.name().to_string()))
         .collect::<Result<BTreeSet<_>, _>>()?;
@@ -49,44 +65,66 @@ pub fn normalize_sigtap(
         table_names.len()
     );
     let table_count = table_names.len();
+    let mut table_cells = 0u64;
+    let mut budget = ByteBudget::new(
+        "sigtap",
+        "bytes materializados das tabelas (estimativa)",
+        table_limits.max_materialized_bytes,
+    );
     for (table_index, t) in table_names.into_iter().enumerate() {
         eprintln!(
-            "SIGTAP: lendo tabela {} de {} ({t})",
+            "SIGTAP: lendo tabela {} de {} ({})",
             table_index + 1,
-            table_count
+            table_count,
+            log_text(&t)
         );
-        let layout = read_zip(&mut z, &format!("{t}_layout.txt"))?;
+        let layout = read_zip_limited(
+            &mut z,
+            &format!("{t}_layout.txt"),
+            table_limits.max_layout_bytes,
+            "bytes do layout de uma tabela",
+        )?;
         let layout_text = String::from_utf8_lossy(&layout);
-        let mut rdr = csv::Reader::from_reader(layout_text.as_bytes());
-        let mut cols = Vec::new();
-        for row in rdr.deserialize::<HashMap<String, String>>() {
-            let r = row?;
-            if let (Some(c), Some(a), Some(b)) = (r.get("Coluna"), r.get("Inicio"), r.get("Fim")) {
-                cols.push((c.clone(), a.parse::<usize>()?, b.parse::<usize>()?));
-            }
-        }
+        check_header(
+            &format!("sigtap ({t}_layout.txt)"),
+            &layout_text,
+            table_limits.layout_header_sha256,
+            table_limits.max_layout_bytes as usize,
+        )?;
+        let cols = parse_layout(&t, &layout_text, table_limits)?;
         if cols.is_empty() {
             continue;
         }
         let data = read_zip(&mut z, &format!("{t}.txt"))?;
         let (decoded, _, _) = WINDOWS_1252.decode(&data);
-        let mut rows = Vec::new();
-        for line in decoded.lines().filter(|x| !x.is_empty()) {
-            let mut row = HashMap::new();
-            for (field, start, end) in &cols {
-                row.insert(
-                    field.clone(),
-                    line.chars()
-                        .skip(start - 1)
-                        .take(end - start + 1)
-                        .collect::<String>()
-                        .trim()
-                        .to_string(),
-                );
-            }
-            rows.push(row)
+        // Counted before the rows are built: each line becomes a map of columns.
+        let lines = decoded.lines().filter(|x| !x.is_empty()).count() as u64;
+        table_cells += lines * cols.len() as u64;
+        if table_cells > table_limits.max_cells {
+            return Err(LimitExceeded::new(
+                "sigtap",
+                "linhas x colunas das tabelas",
+                table_cells,
+                table_limits.max_cells,
+            )
+            .into());
         }
-        eprintln!("SIGTAP: tabela {t} contém {} linhas", rows.len());
+        // The text of the table, and per line the names that every row holds
+        // as keys, the columns and the row itself.
+        let names = cols
+            .iter()
+            .map(|(name, _, _)| name.len() as u64)
+            .sum::<u64>();
+        budget.charge(
+            decoded.len() as u64
+                + lines * (names + cols.len() as u64 * TABLE_CELL_COST + TABLE_ROW_COST),
+        )?;
+        let rows = table_rows(&decoded, &cols);
+        eprintln!(
+            "SIGTAP: tabela {} contém {} linhas",
+            log_text(&t),
+            rows.len()
+        );
         tables.insert(t, rows);
     }
     let groups = index(&tables, "tb_grupo", "CO_GRUPO");
@@ -115,9 +153,13 @@ pub fn normalize_sigtap(
         }
         let (subgroup, org) = procedure_hierarchy(p)?;
         let group_code = &code[..2];
-        let group_row = groups
-            .get(group_code)
-            .ok_or_else(|| format!("Grupo SIGTAP {group_code} ausente para {code}"))?;
+        let group_row = groups.get(group_code).ok_or_else(|| {
+            format!(
+                "Grupo SIGTAP {} ausente para {}",
+                log_text(group_code),
+                log_text(&code)
+            )
+        })?;
         let subgroup_row = subgroups.get(&subgroup);
         let organization_row = organizations.get(&org);
         all_codes.insert(code.clone());
@@ -241,7 +283,7 @@ fn procedure_hierarchy(
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let code = get(row, "CO_PROCEDIMENTO");
     if code.len() != 10 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("Código SIGTAP inválido: {code}").into());
+        return Err(format!("Código SIGTAP inválido: {}", log_text(&code)).into());
     }
     Ok((code[..4].to_string(), code[..6].to_string()))
 }
@@ -251,7 +293,7 @@ fn parse_ans_crosswalk(
     diagnostic: &BTreeSet<String>,
     tuss: &HashMap<String, HashMap<String, String>>,
 ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let mut z = ZipArchive::new(Cursor::new(bytes))?;
+    let mut z = open_zip(bytes, &ARCHIVE, "ans_tuss_sigtap")?;
     let names = (0..z.len())
         .map(|i| z.by_index(i).map(|f| f.name().to_string()))
         .collect::<Result<Vec<_>, _>>()?;
@@ -261,8 +303,9 @@ fn parse_ans_crosswalk(
         .ok_or("ZIP ANS sem XLSX")?
         .clone();
     let workbook = read_zip(&mut z, &xlsx_name)?;
-    let mut book: Xlsx<_> = Xlsx::new(Cursor::new(workbook))?;
-    let range = book.worksheet_range("Mapeamento ativos")?;
+    let mut book = open_xlsx(&workbook, "ans_tuss_sigtap", &WORKBOOK_LIMITS)?;
+    let mut budget = SheetBudget::new("ans_tuss_sigtap", &WORKBOOK_LIMITS.sheets);
+    let range = read_sheet(&mut book, "Mapeamento ativos", &mut budget)?;
     let mut headers = HashMap::new();
     for (i, v) in range.rows().next().unwrap_or(&[]).iter().enumerate() {
         headers.insert(v.to_string().trim().to_string(), i);
@@ -320,6 +363,119 @@ fn digits_padded(raw: &str, width: usize) -> String {
     }
     format!("{s:0>width$}")
 }
+/// The columns of a table layout: name, first and last character (1-based).
+type Columns = Vec<(String, usize, usize)>;
+
+/// Reads the layout of the table `table`. The layout file is already held to
+/// a size; this holds its columns to the limits while it reads them, and
+/// checks what the rows will be cut by: `1 <= Inicio <= Fim <= max_line_chars`
+/// and no two columns sharing a character, so that the text of a row never
+/// takes more than the line it comes from.
+fn parse_layout(
+    table: &str,
+    layout: &str,
+    limits: &TableLimits,
+) -> Result<Columns, Box<dyn std::error::Error>> {
+    let mut reader = csv::Reader::from_reader(layout.as_bytes());
+    let mut cols = Columns::new();
+    for row in reader.deserialize::<HashMap<String, String>>() {
+        let r = row?;
+        if let (Some(c), Some(a), Some(b)) = (r.get("Coluna"), r.get("Inicio"), r.get("Fim")) {
+            cols.push((c.clone(), a.parse::<usize>()?, b.parse::<usize>()?));
+            if cols.len() > limits.max_layout_columns {
+                return Err(LimitExceeded::new(
+                    "sigtap",
+                    "colunas no layout de uma tabela",
+                    cols.len() as u64,
+                    limits.max_layout_columns as u64,
+                )
+                .into());
+            }
+        }
+    }
+    let invalid = |column: &str, reason: String| {
+        format!(
+            "Fonte sigtap: layout de {}, coluna {}: {reason}",
+            log_text(table),
+            log_text(column)
+        )
+    };
+    for (column, start, end) in &cols {
+        if *start < 1 {
+            return Err(invalid(column, format!("Inicio {start} (esperado 1 ou mais)")).into());
+        }
+        if end < start {
+            return Err(invalid(column, format!("Fim {end} antes do Inicio {start}")).into());
+        }
+        if *end > limits.max_line_chars {
+            return Err(invalid(
+                column,
+                format!(
+                    "Fim {end} passa de {} caracteres por linha",
+                    limits.max_line_chars
+                ),
+            )
+            .into());
+        }
+    }
+    let mut ordered = cols.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(_, start, _)| *start);
+    for pair in ordered.windows(2) {
+        let ((first, _, first_end), (second, second_start, _)) = (pair[0], pair[1]);
+        if second_start <= first_end {
+            return Err(invalid(
+                second,
+                format!("sobrepõe a coluna {} (começa em {second_start}, a anterior vai até {first_end})", log_text(first)),
+            )
+            .into());
+        }
+    }
+    Ok(cols)
+}
+
+/// The rows of a fixed-width table: each non-empty line cut by the columns.
+/// `cols` must come from `parse_layout`, so a line is read only up to the last
+/// character any column reaches.
+fn table_rows(decoded: &str, cols: &[(String, usize, usize)]) -> Vec<HashMap<String, String>> {
+    let reach = cols.iter().map(|(_, _, end)| *end).max().unwrap_or(0);
+    let mut characters: Vec<char> = Vec::new();
+    let mut rows = Vec::new();
+    for line in decoded.lines().filter(|x| !x.is_empty()) {
+        characters.clear();
+        characters.extend(line.chars().take(reach));
+        let mut row = HashMap::new();
+        for (field, start, end) in cols {
+            let from = (start - 1).min(characters.len());
+            let to = (*end).min(characters.len());
+            row.insert(
+                field.clone(),
+                characters[from..to]
+                    .iter()
+                    .collect::<String>()
+                    .trim()
+                    .to_string(),
+            );
+        }
+        rows.push(row)
+    }
+    rows
+}
+/// Reads one entry of an archive, at most `limit` bytes of it.
+fn read_zip_limited(
+    z: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    limit: u64,
+    what: &'static str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut f = z.by_name(name)?;
+    let mut b = Vec::new();
+    (&mut f).take(limit + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > limit {
+        return Err(LimitExceeded::new("sigtap", what, b.len() as u64, limit).into());
+    }
+    Ok(b)
+}
+/// Reads one entry of an archive already checked by `open_zip`.
 fn read_zip(
     z: &mut ZipArchive<Cursor<&[u8]>>,
     name: &str,
@@ -367,4 +523,339 @@ fn normalize_name(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::minimal_xlsx::{Cell, workbook};
+    use std::io::Write;
+
+    fn zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, contents) in entries {
+            archive
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(contents).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    /// A SIGTAP ZIP with every required entry; `tb_procedimento` has two
+    /// columns and `lines` lines, the other tables have no layout.
+    fn sigtap_zip(lines: usize) -> Vec<u8> {
+        let mut entries = vec![];
+        for name in ["versao", "config.inf"] {
+            entries.push((name.to_string(), b"x".to_vec()));
+        }
+        for table in [
+            "tb_procedimento",
+            "tb_grupo",
+            "tb_sub_grupo",
+            "tb_forma_organizacao",
+            "tb_cid",
+            "rl_procedimento_cid",
+        ] {
+            let layout = if table == "tb_procedimento" {
+                "Coluna,Tamanho,Inicio,Fim,Tipo\nCO_PROCEDIMENTO,10,1,10,VARCHAR2\nNO_PROCEDIMENTO,5,11,15,VARCHAR2\n"
+            } else {
+                "Coluna,Tamanho,Inicio,Fim,Tipo\n"
+            };
+            entries.push((format!("{table}_layout.txt"), layout.as_bytes().to_vec()));
+            let data = if table == "tb_procedimento" {
+                "0201010010Nome \n".repeat(lines)
+            } else {
+                String::new()
+            };
+            entries.push((format!("{table}.txt"), data.into_bytes()));
+        }
+        let borrowed = entries
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.clone()))
+            .collect::<Vec<_>>();
+        zip(&borrowed)
+    }
+
+    fn error_of(result: Result<Normalized, Box<dyn std::error::Error>>) -> String {
+        result.expect_err("expected an error").to_string()
+    }
+
+    #[test]
+    fn sigtap_table_cells_over_limit_fail() {
+        let bytes = sigtap_zip(10);
+        let generous = SIGTAP_TABLES;
+        // Within the limits the first failure is the content, not a limit.
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &generous));
+        assert!(!error.contains("excede o teto"), "{error}");
+        let tight = TableLimits {
+            max_cells: 19,
+            ..generous
+        };
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &tight));
+        assert!(
+            error.contains("Fonte sigtap")
+                && error.contains("linhas x colunas das tabelas")
+                && error.contains("20 > 19"),
+            "{error}"
+        );
+        let narrow = TableLimits {
+            max_layout_columns: 1,
+            ..generous
+        };
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &narrow));
+        assert!(
+            error.contains("colunas no layout") && error.contains("2 > 1"),
+            "{error}"
+        );
+    }
+
+    /// `tb_procedimento` with the given layout (header line included) and data.
+    fn zip_with_procedure_table(layout: &str, data: &str) -> Vec<u8> {
+        zip_with_layouts(layout, data, "Coluna,Tamanho,Inicio,Fim,Tipo\n")
+    }
+
+    /// `zip_with_procedure_table`, and `others` as the layout of the other tables.
+    fn zip_with_layouts(layout: &str, data: &str, others: &str) -> Vec<u8> {
+        let mut entries = vec![];
+        for name in ["versao", "config.inf"] {
+            entries.push((name.to_string(), b"x".to_vec()));
+        }
+        for table in [
+            "tb_procedimento",
+            "tb_grupo",
+            "tb_sub_grupo",
+            "tb_forma_organizacao",
+            "tb_cid",
+            "rl_procedimento_cid",
+        ] {
+            let (layout, data) = if table == "tb_procedimento" {
+                (layout, data)
+            } else {
+                (others, "")
+            };
+            entries.push((format!("{table}_layout.txt"), layout.as_bytes().to_vec()));
+            entries.push((format!("{table}.txt"), data.as_bytes().to_vec()));
+        }
+        let borrowed = entries
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.clone()))
+            .collect::<Vec<_>>();
+        zip(&borrowed)
+    }
+
+    const LAYOUT_HEADER: &str = "Coluna,Tamanho,Inicio,Fim,Tipo\n";
+
+    #[test]
+    fn sigtap_layouts_keep_the_recorded_header() {
+        let content = "A,1,1,5,CHAR\n";
+        // The header is read as it is, whatever the terminator or a BOM.
+        for header in [
+            "Coluna,Tamanho,Inicio,Fim,Tipo\n",
+            "Coluna,Tamanho,Inicio,Fim,Tipo\r\n",
+            "\u{feff}Coluna,Tamanho,Inicio,Fim,Tipo\r\n",
+        ] {
+            let bytes = zip_with_procedure_table(&format!("{header}{content}"), "Nome \n");
+            let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+            assert!(!error.contains("cabeçalho"), "{header:?}: {error}");
+        }
+        // A renamed, removed, reordered or extra column, or no header at all.
+        for header in [
+            "Coluna,Tamanho,Inicio,Fim,Type\n",
+            "Coluna,Tamanho,Inicio,Fim\n",
+            "Coluna,Tamanho,Fim,Inicio,Tipo\n",
+            "Coluna,Tamanho,Inicio,Fim,Tipo,Extra\n",
+            "",
+        ] {
+            let bytes = zip_with_procedure_table(&format!("{header}{content}"), "Nome \n");
+            let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+            assert!(
+                error.contains(
+                    "Fonte sigtap (tb_procedimento_layout.txt): cabeçalho do CSV diferente"
+                ) && error.contains("a fonte foi recusada"),
+                "{header:?}: {error}"
+            );
+        }
+        // Every layout is checked, not only the first.
+        let bytes = zip_with_layouts(
+            "Coluna,Tamanho,Inicio,Fim,Tipo\n",
+            "",
+            "Coluna,Tamanho,Inicio,Fim,Type\n",
+        );
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(
+            error.contains("_layout.txt): cabeçalho do CSV diferente"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sigtap_rejects_layout_bounds() {
+        let cases = [
+            ("A,1,0,5,CHAR\n", "Inicio"),
+            ("A,1,6,5,CHAR\n", "Fim"),
+            ("A,1,1,4294967295,CHAR\n", "Fim"),
+            ("A,1,1,32769,CHAR\n", "Fim"),
+            // The second column starts inside the first.
+            ("A,1,1,10,CHAR\nB,1,10,12,CHAR\n", "sobrepõe"),
+            // The same, listed out of order.
+            ("B,1,10,12,CHAR\nA,1,1,10,CHAR\n", "sobrepõe"),
+        ];
+        for (columns, what) in cases {
+            let bytes = zip_with_procedure_table(&format!("{LAYOUT_HEADER}{columns}"), "");
+            let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+            assert!(
+                error.contains("tb_procedimento")
+                    && error.contains(what)
+                    && error.contains("coluna"),
+                "{columns:?}: {error}"
+            );
+        }
+        // Touching columns and a gap are fine: the first error is the content.
+        let ok = format!("{LAYOUT_HEADER}A,1,1,10,CHAR\nB,1,11,12,CHAR\nC,1,20,32768,CHAR\n");
+        let bytes = zip_with_procedure_table(&ok, "");
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(!error.contains("tb_procedimento"), "{error}");
+    }
+
+    #[test]
+    fn sigtap_overlapping_columns_fail_before_any_row_is_built() {
+        // 64 columns over the same 32.768 characters and lines of 100 KB: each
+        // column used to copy the whole line.
+        let layout = std::iter::once(LAYOUT_HEADER.to_string())
+            .chain((0..64).map(|n| format!("C{n},1,1,32768,CHAR\n")))
+            .collect::<String>();
+        let data = format!("{}\n", "x".repeat(100_000)).repeat(20);
+        let bytes = zip_with_procedure_table(&layout, &data);
+        let started = std::time::Instant::now();
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+        assert!(
+            error.contains("tb_procedimento") && error.contains("sobrepõe"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sigtap_layout_limits_hold_while_the_layout_is_read() {
+        // The 65th column fails the layout even when what follows is not a
+        // layout row at all.
+        let mut layout = LAYOUT_HEADER.to_string();
+        for n in 0..65 {
+            layout.push_str(&format!("C{n},1,{0},{0},CHAR\n", n + 1));
+        }
+        layout.push_str("not,a,number,x,CHAR\n");
+        let bytes = zip_with_procedure_table(&layout, "");
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(
+            error.contains("colunas no layout") && error.contains("65 > 64"),
+            "{error}"
+        );
+        // A layout file over 64 KiB.
+        let long = format!("{LAYOUT_HEADER}{}", "A,1,1,1,CHAR\n".repeat(6000));
+        assert!(long.len() > 64 * 1024);
+        let bytes = zip_with_procedure_table(&long, "");
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &SIGTAP_TABLES));
+        assert!(
+            error.contains("bytes do layout") && error.contains(&format!("{} > 65536", 65537)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sigtap_materialized_budget_counts_widths_and_keys() {
+        // Ten lines of 16 bytes and two columns named by 15 bytes each: the
+        // text, plus per line the names, two columns and the row.
+        // 160 + 10 * (15 + 15 + 2 * 64 + 64) = 2380.
+        let layout = format!(
+            "{LAYOUT_HEADER}CO_PROCEDIMENTO,10,1,10,VARCHAR2\nNO_PROCEDIMENTO,5,11,15,VARCHAR2\n"
+        );
+        let data = "0201010010Nome \n".repeat(10);
+        let bytes = zip_with_procedure_table(&layout, &data);
+        let limits = |max_materialized_bytes| TableLimits {
+            max_materialized_bytes,
+            ..SIGTAP_TABLES
+        };
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &limits(2379)));
+        assert!(
+            error.contains("bytes materializados das tabelas") && error.contains("2380 > 2379"),
+            "{error}"
+        );
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &ARCHIVE, &limits(2380)));
+        assert!(!error.contains("excede o teto"), "{error}");
+    }
+
+    #[test]
+    fn table_rows_slice_characters_like_skip_and_take() {
+        let columns = vec![
+            ("A".to_string(), 1, 4),
+            ("B".to_string(), 5, 9),
+            ("C".to_string(), 12, 30),
+        ];
+        let lines = ["Ação ñ    x  yz", "ab", "", "áéíóúçãõ0123456789 ,"];
+        let rows = table_rows(&lines.join("\n"), &columns);
+        // The lines that are empty are not rows.
+        assert_eq!(rows.len(), 3);
+        for (row, line) in rows
+            .iter()
+            .zip(lines.iter().filter(|line| !line.is_empty()))
+        {
+            for (name, start, end) in &columns {
+                let expected = line
+                    .chars()
+                    .skip(start - 1)
+                    .take(end - start + 1)
+                    .collect::<String>();
+                assert_eq!(get(row, name), expected.trim(), "{line:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn sigtap_archive_over_limit_fails_before_reading_tables() {
+        let bytes = sigtap_zip(1);
+        let entries = ZipLimits {
+            max_entries: 5,
+            ..ARCHIVE
+        };
+        let error = error_of(normalize_sigtap_with(&bytes, &[], &entries, &SIGTAP_TABLES));
+        assert!(error.contains("entradas do ZIP"), "{error}");
+    }
+
+    #[test]
+    fn ans_crosswalk_reads_the_mapped_rows_through_the_guarded_reader() {
+        let book = workbook(&[(
+            "Mapeamento ativos",
+            &[
+                &[
+                    Cell::Text("Código TUSS"),
+                    Cell::Text("Termo TUSS"),
+                    Cell::Text("Código Sigtap Final"),
+                    Cell::Text("Status Final"),
+                    Cell::Text("Grau de equivalencia"),
+                    Cell::Text("Situação do Mapeamento"),
+                ],
+                &[
+                    Cell::Number(10101012.0),
+                    Cell::Text("Consulta"),
+                    Cell::Number(301010072.0),
+                    Cell::Text("Mapeado"),
+                    Cell::Number(1.0),
+                    Cell::Text("Ativo"),
+                ],
+            ],
+        )]);
+        let bytes = zip(&[("mapeamento.xlsx", book)]);
+        let diagnostic = BTreeSet::from(["0301010072".to_string()]);
+        let tuss = HashMap::from([("10101012".to_string(), HashMap::new())]);
+        let rows = parse_ans_crosswalk(&bytes, &diagnostic, &tuss).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sigtap_code"], "0301010072");
+        assert_eq!(rows[0]["tuss_code"], "10101012");
+        assert_eq!(rows[0]["equivalence_grade"], "1");
+        assert_eq!(rows[0]["mapping_situation"], "Ativo");
+        // Another workbook in the ZIP is read the same way and fails on the sheet.
+        let other = zip(&[("outra.xlsx", workbook(&[("Outra", &[&[Cell::Text("x")]])]))]);
+        assert!(parse_ans_crosswalk(&other, &diagnostic, &tuss).is_err());
+    }
 }

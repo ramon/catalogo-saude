@@ -1,5 +1,10 @@
 use crate::downloads::{DownloadControl, Manifest, save_source_bytes};
-use calamine::{Data, Reader, open_workbook_auto};
+use crate::log_text::{log_excerpt, log_text};
+use crate::source_limits::{
+    DISCOVERY_LIMIT, SheetBudget, WORKBOOK, WORKBOOK_LIMITS, WorkbookLimits, bounded_bytes,
+    bounded_text, download_limit, open_xlsx, open_zip, read_sheet,
+};
+use calamine::{Data, Reader};
 use chrono::{Duration as ChronoDuration, NaiveDate};
 use rand::{Rng, distr::Alphanumeric};
 use reqwest::cookie::CookieStore;
@@ -13,6 +18,15 @@ use std::{
 use tungstenite::{
     Message, client::IntoClientRequest, handshake::client::Request, stream::MaybeTlsStream,
 };
+
+/// Name of the MAPA source in the limits, the control and the manifest.
+const SOURCE: &str = "mapa_veterinary_pharmaceutical_products";
+
+/// Start of an HTTP error body, safe to put in an error message.
+fn error_preview(response: reqwest::blocking::Response) -> String {
+    let body = bounded_text(response, DISCOVERY_LIMIT, "mapa (corpo de erro)").unwrap_or_default();
+    log_excerpt(&body, 240)
+}
 
 pub const PAGE: &str = "https://mapa-indicadores.agricultura.gov.br/publico/extensions/Produtos_Farmaceuticos/Produtos_Farmaceuticos.html";
 const APP_ID: &str = "ab6f1c23-f41e-4977-8457-8d2a1d87054a";
@@ -32,8 +46,7 @@ pub fn collect(
     let response = client.get(page_url.clone()).send()?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let preview = body.chars().take(240).collect::<String>();
+        let preview = error_preview(response);
         return Err(format!("Página MAPA respondeu HTTP {status}: {preview}").into());
     }
     let header_csrf = response
@@ -42,7 +55,7 @@ pub fn collect(
         .or_else(|| response.headers().get("x-qlik-csrf-token"))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let html = response.text()?;
+    let html = bounded_text(response, DISCOVERY_LIMIT, "mapa (página)")?;
     if html.trim().is_empty() {
         return Err("Página pública do MAPA retornou HTML vazio".into());
     }
@@ -128,15 +141,14 @@ pub fn collect(
     let response = client.get(download_url.clone()).timeout(TIMEOUT).send()?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let preview = body.chars().take(240).collect::<String>();
+        let preview = error_preview(response);
         return Err(format!("Download do MAPA respondeu HTTP {status}: {preview}").into());
     }
-    let bytes = response.bytes()?;
+    let bytes = bounded_bytes(response, download_limit(SOURCE), SOURCE)?;
     let download_elapsed_ms = download_started.elapsed().as_millis();
     validate_xlsx(&bytes)?;
-    let path = save_source_bytes(
-        "mapa_veterinary_pharmaceutical_products",
+    save_source_bytes(
+        SOURCE,
         "xlsx",
         PAGE,
         &bytes,
@@ -145,7 +157,7 @@ pub fn collect(
         manifest,
         download_control,
     )?;
-    let raw_rows = read_xlsx(&path)?;
+    let raw_rows = read_xlsx(&bytes)?;
     if raw_rows.is_empty() {
         return Err(
             "O XLSX de produtos farmacêuticos veterinários do MAPA não contém registros".into(),
@@ -167,7 +179,9 @@ fn normalize_products(rows: Vec<Value>) -> Result<Vec<Value>, Box<dyn std::error
             let product_name = field(&row, "Nome do Produto");
             if registration.is_empty() || product_name.is_empty() {
                 return Err(format!(
-                    "Produto MAPA sem nome ou registro: nome={product_name:?}, registro={registration:?}"
+                    "Produto MAPA sem nome ou registro: nome=\"{}\", registro=\"{}\"",
+                    log_text(product_name),
+                    log_text(registration)
                 )
                 .into());
             }
@@ -416,8 +430,13 @@ fn connect_websocket(
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    tungstenite::client_tls_with_config(request, stream, None, None)
-        .map_err(|error| format!("Handshake WebSocket do MAPA falhou: {error:?}").into())
+    tungstenite::client_tls_with_config(request, stream, None, None).map_err(|error| {
+        format!(
+            "Handshake WebSocket do MAPA falhou: {}",
+            log_excerpt(&format!("{error:?}"), 240)
+        )
+        .into()
+    })
 }
 
 fn csrf_cookie(header: &str) -> Option<&str> {
@@ -449,8 +468,7 @@ fn request_csrf_token(
         .send()?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let preview = body.chars().take(240).collect::<String>();
+        let preview = error_preview(response);
         return Err(format!("Endpoint CSRF do MAPA respondeu HTTP {status}: {preview}").into());
     }
     response
@@ -499,7 +517,11 @@ impl QlikRpc {
                         return Err(format!("Resposta JSON-RPC inválida para {method}").into());
                     }
                     if let Some(error) = response.get("error") {
-                        return Err(format!("Erro JSON-RPC em {method}: {error}").into());
+                        return Err(format!(
+                            "Erro JSON-RPC em {method}: {}",
+                            log_excerpt(&error.to_string(), 240)
+                        )
+                        .into());
                     }
                     let result = response
                         .get("result")
@@ -509,9 +531,11 @@ impl QlikRpc {
                 }
                 Message::Ping(data) => socket.send(Message::Pong(data))?,
                 Message::Close(frame) => {
-                    return Err(
-                        format!("WebSocket do Qlik fechou durante {method}: {frame:?}").into(),
-                    );
+                    return Err(format!(
+                        "WebSocket do Qlik fechou durante {method}: {}",
+                        log_excerpt(&format!("{frame:?}"), 240)
+                    )
+                    .into());
                 }
                 Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
@@ -526,7 +550,11 @@ fn check_warnings(value: &Value, method: &str) -> Result<(), Box<dyn std::error:
                 let has_warning = warnings.as_array().is_some_and(|items| !items.is_empty())
                     || (!warnings.is_null() && !warnings.as_array().is_some());
                 if has_warning {
-                    return Err(format!("Qlik retornou qWarnings em {method}: {warnings}").into());
+                    return Err(format!(
+                        "Qlik retornou qWarnings em {method}: {}",
+                        log_excerpt(&warnings.to_string(), 240)
+                    )
+                    .into());
                 }
             }
             for child in object.values() {
@@ -603,24 +631,37 @@ fn validate_xlsx(bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
         bytes.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
     ) {
-        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(160)]);
+        let preview = log_excerpt(
+            &String::from_utf8_lossy(&bytes[..bytes.len().min(160)]),
+            160,
+        );
         return Err(format!("ExportData não retornou XLSX válido (início: {preview:?})").into());
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut archive = open_zip(bytes, &WORKBOOK, SOURCE)?;
     if archive.by_name("xl/workbook.xml").is_err() {
         return Err("Arquivo ZIP recebido não contém xl/workbook.xml".into());
     }
     Ok(())
 }
 
-fn read_xlsx(path: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let mut workbook = open_workbook_auto(path)?;
+/// Rows of the first sheet of the export, read within the limits of ADR 0005.
+fn read_xlsx(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    read_xlsx_with(bytes, &WORKBOOK_LIMITS)
+}
+
+/// `read_xlsx` with explicit limits, for the tests.
+fn read_xlsx_with(
+    bytes: &[u8],
+    limits: &WorkbookLimits,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut workbook = open_xlsx(bytes, SOURCE, limits)?;
     let sheet_name = workbook
         .sheet_names()
         .first()
         .cloned()
         .ok_or("XLSX do MAPA não contém planilhas")?;
-    let range = workbook.worksheet_range(&sheet_name)?;
+    let mut budget = SheetBudget::new(SOURCE, &limits.sheets);
+    let range = read_sheet(&mut workbook, &sheet_name, &mut budget)?;
     let mut rows = range.rows();
     let header_row = rows.next().ok_or("Planilha do MAPA está vazia")?;
     let mut used = BTreeSet::new();
@@ -648,6 +689,15 @@ fn read_xlsx(path: &Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
             return Err(format!("XLSX do MAPA sem a coluna de controle {required}").into());
         }
     }
+    // The keys of an object are `String`s, so every row of the output holds a
+    // copy of every header: the copies are charged before they are made.
+    let keys: u64 = headers.iter().map(|header| header.len() as u64).sum();
+    budget.charge_text(
+        (range.height() as u64)
+            .saturating_sub(1)
+            .saturating_mul(keys),
+        "chaves das linhas do MAPA",
+    )?;
     let output = rows
         .filter(|row| row.iter().any(|cell| !matches!(cell, Data::Empty)))
         .map(|row| {
@@ -683,6 +733,112 @@ fn data_value(value: &Data) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::minimal_xlsx::{Cell, workbook, workbook_cells};
+    use crate::source_limits::SheetLimits;
+
+    const CONTROL_HEADER: [Cell<'static>; 4] = [
+        Cell::Text("Registro do Produto"),
+        Cell::Text("Nome do Produto"),
+        Cell::Text("CS_GRUPO_CONTROLE"),
+        Cell::Text("ST_INSUMO_CONTROLADO_PRODUTO"),
+    ];
+
+    #[test]
+    fn read_xlsx_from_bytes_keeps_rows() {
+        let bytes = workbook(&[(
+            "Planilha1",
+            &[
+                &CONTROL_HEADER,
+                &[
+                    Cell::Text("A-1"),
+                    Cell::Text("Produto"),
+                    Cell::Text("C1,B"),
+                    Cell::Text("S"),
+                ],
+                // A fully empty row is dropped; a short row gets nulls.
+                &[Cell::Empty],
+                &[Cell::Number(7.0), Cell::Text("Curto")],
+            ],
+        )]);
+        let rows = read_xlsx(&bytes).unwrap();
+        assert_eq!(
+            rows,
+            [
+                json!({
+                    "Registro do Produto": "A-1",
+                    "Nome do Produto": "Produto",
+                    "CS_GRUPO_CONTROLE": "C1,B",
+                    "ST_INSUMO_CONTROLADO_PRODUTO": "S",
+                }),
+                json!({
+                    "Registro do Produto": 7.0,
+                    "Nome do Produto": "Curto",
+                    "CS_GRUPO_CONTROLE": null,
+                    "ST_INSUMO_CONTROLADO_PRODUTO": null,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_xlsx_requires_control_columns_and_respects_limits() {
+        let bytes = workbook(&[("P", &[&[Cell::Text("Registro do Produto")]])]);
+        let error = read_xlsx(&bytes).unwrap_err().to_string();
+        assert!(error.contains("CS_GRUPO_CONTROLE"), "{error}");
+        let inflated = workbook_cells(&[(
+            "P",
+            &[
+                (0, 0, Cell::Text("a")),
+                (1_048_575, 16_383, Cell::Text("b")),
+            ],
+        )]);
+        let error = read_xlsx(&inflated).unwrap_err().to_string();
+        assert!(
+            error.contains("excede o teto") && error.contains(SOURCE),
+            "{error}"
+        );
+        let error = validate_xlsx(b"<html>\x1b[31m").unwrap_err().to_string();
+        assert!(
+            error.contains("XLSX válido") && !error.contains('\u{1b}'),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn read_xlsx_charges_the_header_keys_of_every_row() {
+        // 64 headers of 1.000 characters and 200 rows: the keys are copied for
+        // every row of the output, 12,8 MB of keys from a few KB of file.
+        let headers = (0..64)
+            .map(|n| match n {
+                0 => "CS_GRUPO_CONTROLE".to_string(),
+                1 => "ST_INSUMO_CONTROLADO_PRODUTO".to_string(),
+                n => format!("{n:0>1000}"),
+            })
+            .collect::<Vec<_>>();
+        let mut cells = headers
+            .iter()
+            .enumerate()
+            .map(|(column, header)| (0, column as u32, Cell::Text(header)))
+            .collect::<Vec<_>>();
+        for row in 1..=200 {
+            cells.push((row, 0, Cell::Text("C1")));
+        }
+        let bytes = workbook_cells(&[("P", &cells)]);
+        let small = WorkbookLimits {
+            sheets: SheetLimits {
+                max_text_bytes: 1_000_000,
+                ..WORKBOOK_LIMITS.sheets
+            },
+            ..WORKBOOK_LIMITS
+        };
+        let error = read_xlsx_with(&bytes, &small).unwrap_err().to_string();
+        assert!(
+            error.contains("chaves das linhas do MAPA") && error.contains("> 1000000"),
+            "{error}"
+        );
+        // With the production budget the same sheet is read.
+        assert_eq!(read_xlsx(&bytes).unwrap().len(), 200);
+    }
 
     #[test]
     fn preserves_qlik_groups_without_inferring_regulatory_lists() {
@@ -700,6 +856,21 @@ mod tests {
         assert_eq!(details["control_groups"], json!(["B", "C1"]));
         assert_eq!(details["controlled_ingredient_flags"], json!(["N", "S"]));
         assert_eq!(details["is_controlled"], true);
+    }
+
+    #[test]
+    fn product_without_name_reports_neutralized_source_text() {
+        let error = normalize_products(vec![json!({
+            "Registro do Produto": "R\u{202e}1\u{1b}",
+            "Nome do Produto": "",
+        })])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(r#"registro="R\u{202e}1\u{1b}""#), "{error}");
+        assert!(
+            !error.contains('\u{202e}') && !error.contains('\u{1b}'),
+            "{error}"
+        );
     }
 
     #[test]

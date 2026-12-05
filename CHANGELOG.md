@@ -8,6 +8,34 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Leitura da lista PMC da CMED (`src/cmed.rs`): o link da lista mais recente é
+  descoberto na página da CMED (só `https://www.gov.br`, na pasta
+  `/anvisa/pt-br/assuntos/medicamentos/cmed/precos/`, com data de calendário
+  que não seja futura; um link fora disso é ignorado e contado no log, sem
+  derrubar a descoberta); o arquivo é limitado a 2× o tamanho de 2026-12-04
+  (25 MiB); a planilha tem tetos próprios de forma (60.000 linhas, 160
+  colunas, 4.000.000 de células, 20 MiB de `sharedStrings.xml`, 4 abas
+  declaradas no máximo), e a lista é recusada com menos de 10.000 apresentações
+  (tem 26.693) ou com mais de 256 em um registro (o máximo real é 57); o
+  cabeçalho da aba `Lista PMC` é conferido por hash (`SHEET_HEADER_SHA256`), e
+  a coluna `COMERCIALIZAÇÃO <ano>` é uma célula variável declarada: o ano não
+  entra no hash (a virada do ano não derruba `medicines`) e vai para o log. O
+  preço é lido no formato brasileiro, com o ponto só como separador de milhar,
+  direto do texto para um inteiro em centavos (`1.927,21` é `192721`), e vale
+  se estiver entre R$ 0 e R$ 50 milhões (5.000.000.000 centavos); os outros
+  valores não vazios (inclusive com mais de duas casas decimais) viram `null` e
+  são contados no aviso do log. Uma lista baixada e
+  recusada sai do `download-control.json`, para o `--reuse-sources` seguinte
+  não a reutilizar como a mais nova.
+- Todo XLSX (DCB, MAPA, ANS e a lista PMC) tem as entradas do ZIP classificadas
+  pelo nome que o calamine procura (barra invertida como `/`, minúsculas):
+  `sharedStrings.xml` em qualquer pasta e caixa tem teto próprio (32 MiB nas
+  planilhas comuns e 20 MiB na lista PMC, que mede 8.891.810 B); qualquer parte
+  que não seja aba (`workbook.xml`, `styles.xml`, relações) tem 32 MiB nas
+  planilhas comuns e 4 MiB na lista PMC (a maior real tem 10.525 B); nomes
+  que só diferem por caixa ou barra recusam a planilha; os elementos `sheet`
+  declarados no `workbook.xml` são contados antes da abertura (64 nas planilhas
+  comuns, 4 na lista PMC).
 - Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
   `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
@@ -16,7 +44,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   tipo de receita SNCR sugerido e divergências. A sugestão segue primeiro o
   tipo explícito do cadastro de cada registro, com a Portaria 344 como
   desempate e reserva, e registra a base, os votos e o aviso quando o cadastro
-  difere da Portaria. O catálogo `medicines` não muda. As regras de grafia e de
+  difere da Portaria. As regras de grafia e de
   forma ficam em `references/clinical_medicines.json`, que deve acompanhar o
   executável; sem ele, só `clinical_medicines` falha. O `id` de um grupo muda
   quando muda a sua `key` (por exemplo, com uma nova versão das regras). O
@@ -24,8 +52,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   opção "sem receita especial" (`[]`) quando a regra não atribui tipo SNCR. Só
   números DCB formados por dígitos entram no casamento, e um número repetido
   com nomes diferentes é conflito e não casa nenhuma substância. Em `presentations[].items[]`, o
-  campo `hospital_restricted` é booleano ("S" vira `true`, "N" vira `false`,
-  vazio ou outro valor vira `null`); em `medicines` segue o texto da fonte.
+  campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê como
+  `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o preço é
+  o objeto `pmc`.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -45,7 +74,73 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - `dcb/classifications/`: legenda publicada com a contagem de registros por
   sigla.
 
-### Alterado
+### Alterado (incompatível)
+
+- **`medicines` (e, por consequência, `clinical_medicines`) muda de formato**
+  (ADR 0006). Próxima versão sugerida: 0.8.0 (SemVer 0.x: a quebra vai no
+  minor); a versão é definida na preparação da release.
+  - Fontes: só a consulta da Anvisa (`TA_CONSULTA_MEDICAMENTOS.CSV`) e a lista
+    PMC da CMED (`lista_pmc_<data>.xlsx`, aba `Lista PMC`, link descoberto na
+    página da CMED em `www.gov.br`, sob os tetos do ADR 0005). Os dados abertos
+    e a tabela de preços da Anvisa deixam de ser obtidos e lidos.
+  - `source_identifier` passa a ser `registration:<NU_REGISTRO_PRODUTO>`,
+    `notification:<CO_SEQ_NOTIFICACAO>` (notificados sem registro) ou
+    `process:<NU_PROCESSO>` (os 107 notificados sem registro e sem número de
+    notificação, como oxigênio medicinal e radiofármacos: 104 ativos). Os
+    números ficam como na fonte, sem zeros acrescentados ou retirados.
+    **`regulatory_identifier` mudou de significado:** era o número do processo
+    da fonte aberta (ou, sem ele, o do registro) e passa a ser o número do
+    identificador novo; quem o usava como processo deve usar `process_number`.
+  - **Migração dos identificadores** (base de 2026-11-11, 43.665 itens):
+    `process:<P>` de um registrado (32.880 itens) vira
+    `registration:<NU_REGISTRO_PRODUTO>`, e o item novo traz `P` em
+    `process_number` (o antigo não tinha `process_number`; o antigo tirava os
+    zeros à esquerda de `P`); `process:<P>` de um notificado sem número de
+    notificação (107) continua `process:<NU_PROCESSO>`;
+    `sequence:<S>:<nome>:<empresa>:<categoria>` (10.678) vira
+    `notification:<S>` (`S` é o `CO_SEQ_NOTIFICACAO`, igual ao `CO_SEQ_PRODUTO` nas 21.404 linhas sem processo nem registro; o sufixo some; são 10.675 `notification:` novos, porque 3 deles, 29115, 46412 e 53701, recebem 2 `sequence:` antigos cada, o mesmo produto com duas categorias); um
+    `process:<P>` de notificado que passe a ter número de notificação viraria
+    `notification:<N>` (nenhum hoje); `registration:<N>` antigo (só de produto
+    sem processo) continua o mesmo (nenhum hoje). Os zeros à esquerda agora
+    ficam (nenhum `NU_PROCESSO` os tem; 2 registros inativos têm). A
+    reconciliação por `process_number` vale só para os ativos: o
+    `inactive.json` traz só o identificador novo.
+  - O catálogo publica só os produtos ativos (alguma linha da consulta com
+    `VALIDADE_SITUACAO` `Ativo`), cerca de 17,3 mil itens contra 43,7 mil. Os
+    inativos saem de `medicines/inativos/` (a pasta é removida) e ficam só como
+    índice em `medicines/inactive.json`: um array ordenado com o
+    `source_identifier` de cada inativo, sem outros dados. O manifesto ganha
+    `counts.medicines_inactive`.
+  - Apresentações e preço vêm da lista PMC, ligados por igualdade exata dos 9
+    primeiros dígitos do `REGISTRO` com o `NU_REGISTRO_PRODUTO`; sem junção por
+    prefixo e sem completar zeros (um registro de tamanho diferente de 9 fica
+    como publicado e sem apresentações). `maximum_price` (PF 18%) sai sem
+    equivalente: o `pmc` é outro preço (o preço máximo ao consumidor), não o
+    PF, e o PF não é publicado. **O preço é um inteiro em centavos**
+    (`"1927,21"` na lista é `192721` no JSON; o antigo `maximum_price` era um
+    decimal em reais, e quem lê o `pmc` divide por 100 para ter reais). Entra o
+    objeto `pmc` com as 26 alíquotas (`without_taxes`, `icms_0` a `icms_23`
+    com as variantes `_alc`), `null` quando vazio (apresentações hospitalares:
+    todas `null`). Entram `additional_eans` e `icms_exempt`;
+    `hospital_restricted` era o texto cru `ST_REST_HOSP` (`"S"`, `"N"`,
+    `""`) e passa a ser `true`/`false`/`null` (`Sim`/`Não`/outro da CMED); no
+    catálogo clínico já era booleano.
+  - `therapeutic_classes` vem da consulta: `CO_CATEGORIA_PRODUTO` decodificado
+    por `references/anvisa/classe_terapeutica.json` (agora exigido na pasta
+    `references/`), com todas as classes de um código multivalorado; um código
+    fora da referência sai como veio e é contado no log. Formas, restrições,
+    tarjas, sinônimos, substâncias e classes do produto ativo vêm só das suas
+    linhas ativas (em 2026-11-11 nenhum item muda por isso).
+  - Campos novos do produto: `process_number` e `authorization_type`. Nome,
+    empresa, CNPJ, categoria e tipo de produto passam a vir da consulta (nomes
+    deixam de ser maiúsculos e cortados em 70 caracteres).
+  - O catálogo clínico copia `pmc` (campo novo de preço) e
+    `hospital_restricted`; o `maximum_price` (PF 18%) saiu sem equivalente. Os
+    registros e itens usam os identificadores novos.
+    Como as apresentações mudam, a sugestão SNCR e as regras de dose de alguns
+    grupos mudam com elas, e o conjunto de grupos troca: dos 3.957 da base, 374
+    `key` deixam de existir e 736 são novas (3.583 nos dois, com o mesmo `id`);
+    reconcilie pela `key`.
 
 - Casamento por denominação com as listas da Portaria 344 (regra compartilhada
   por `medicines`, `dcb` e `clinical_medicines`, ADR 0004). Uma equivalência
@@ -111,6 +206,23 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   seguem.
 - A lista DCB é localizada pelo título e pelo cabeçalho da planilha, e não pelo
   nome da aba, porque a Anvisa renomeou as abas para "Planilha1" e "Planilha2".
+- A planilha DCB só é lida como XLSX (formato que a Anvisa publica). Um arquivo
+  `.xls`, `.ods` ou uma página HTML no lugar da planilha falha com
+  "formato não suportado (esperado XLSX)".
+- A lista DCB é lida aba por aba e a leitura para na primeira aba com o título
+  `LISTA DCB - CONSOLIDADA`; no máximo duas abas ficam em memória. Sem título,
+  vale a primeira aba com a lista, como antes.
+- Com `--reuse-sources`, `sources.<fonte>.url` do `manifest.json` passa a ser a
+  URL gravada no `download-control.json` quando existe (na DCB, o endereço da
+  planilha baixada, e não o da coleção). Entradas antigas, sem `url`, seguem
+  registrando a URL pedida.
+
+### Removido
+
+- As fontes `medicines_open` (`DADOS_ABERTOS_MEDICAMENTOS.csv`) e
+  `medicines_prices` (`TA_PRECOS_MEDICAMENTOS.csv`), com seus tetos de bytes e
+  hashes de cabeçalho. Entradas antigas delas no `download-control.json` são
+  ignoradas.
 
 ### Corrigido
 
@@ -126,6 +238,71 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Testes de isolamento de catálogos deixam de depender de uma contagem fixa de
   etapas (`[5/6]`): agora verificam que a execução chegou à última etapa
   informada no log e que a etapa SIGTAP ocorre após a de cosméticos.
+
+### Segurança
+
+- Tetos de tamanho e de forma para toda fonte externa (ADR 0005), com um
+  orçamento de bytes materializados em cada leitor, porque tetos de unidades
+  não bastam (arquivos de 10 KB a 1 MB chegavam a gigabytes quando o texto era
+  copiado por unidade): bytes por fonte no download, na reutilização e nas
+  páginas de descoberta; ZIP medido pela descompactação real (entradas, bytes
+  por entrada e total), não pelo tamanho declarado; planilhas lidas célula a
+  célula, com teto de linhas, colunas, linhas × colunas (1 milhão), células,
+  caracteres por célula e bytes de texto por pasta de trabalho (cada
+  referência a uma shared string e as chaves do MAPA contam); CSV de
+  medicamentos e cannabis medido por uma pré-passada com o mesmo analisador do
+  leitor (conta `\r`, `\n` e `\r\n`; 512 campos por registro, 16 KiB de
+  cabeçalho, 100 milhões de registros × colunas) e um orçamento de 4× o teto de
+  bytes da fonte; cosméticos com teto de bytes por linha, linhas e colunas;
+  SIGTAP com layout de até 64 KiB e 64 colunas, `1 ≤ Inicio ≤ Fim ≤ 32.768`
+  sem sobreposição e um orçamento de 1 GiB para as tabelas; HTML da DCB (1 MiB)
+  e da Portaria (2 MiB) com prazo de 10 s de parse. Uma fonte acima do teto
+  falha só no catálogo dela (e nos que dependem dela: Portaria 344 alimenta
+  Medicamentos e DCB, e estes alimentam os medicamentos clínicos), sem nova
+  tentativa, com a mensagem `Fonte <fonte>: <o quê> excede o teto
+  (<encontrado> > <teto>)`. Os tetos valem também para as fontes de
+  medicamentos e para a DCB obtidas pelo catálogo `clinical_medicines`. Uma
+  planilha com células esparsas nos cantos opostos (cerca de 17 bilhões de
+  posições na alocação densa) falha em menos de um segundo.
+- Cabeçalho dos CSVs conferido por SHA-256: o código guarda só o hash da linha
+  de cabeçalho (sem BOM e sem terminador, texto já decodificado) de
+  `medicines_consultation`, `cannabis`, `cosmetics` e dos layouts do SIGTAP. Se diferir, a fonte é recusada e o
+  catálogo falha com a fonte, o hash esperado, o encontrado e o que fazer
+  (revisar o código e atualizar o hash em `src/source_limits.rs`). A regra não
+  pega linhas duplicadas.
+- Portaria 344: aninhamento de `p`/`tr` limitado a 16 elementos e orçamento de
+  16 MiB para o texto dos blocos, cobrado texto a texto (tabelas aninhadas
+  copiavam o texto por nível: 200 KB levavam 167 MB e 3,9 s). A saída com a
+  Portaria real é idêntica.
+- O orçamento de bytes materializados cobre a leitura das fontes, não a
+  normalização. A dos medicamentos tem casos medidos (junção linear, teto de
+  256 apresentações por registro: de 884 MiB a 1.218 MiB de pico contra 680 MiB
+  da lista real, em listas sintéticas no limite de linhas; ADR 0006); as cópias do SIGTAP seguem sem pior caso garantido e ficam para a
+  tarefa 2026-12-04-limites-normalizacao. O orçamento da consulta (4× o teto)
+  deixa só 1,32 vez de folga sobre um arquivo de 2× o tamanho de referência.
+- Teto de bytes dos arquivos de medicamentos em 2× o tamanho de 2026-12-04
+  (`TA_CONSULTA_MEDICAMENTOS` 115.190.840 B e a lista PMC da CMED 12.844.990
+  B): 220 e 25 MiB. Acima disso a fonte é recusada, e a mensagem diz o tamanho
+  encontrado, o teto e que ele é 2× o tamanho de referência.
+- Redirecionamentos só são seguidos para `https`, no mesmo host e porta (até
+  10); qualquer outro é erro da fonte. O controle e o manifesto registram o URL
+  final da resposta. A planilha da DCB só é escolhida entre links `.xlsx`.
+- O pico de memória da etapa de medicamentos caiu de 2,23 GiB para 0,77 GiB
+  com as fontes de 2026-11-11 (cabeçalho do CSV compartilhado entre as linhas).
+- `--reuse-sources` só aceita fontes preservadas em `sources/<arquivo>`
+  (caminho absoluto, `..` ou subpasta no `download-control.json` são erro, não
+  "fonte ausente"). A integridade passa a ser o SHA-256, gravado com a `url`
+  de origem no `download-control.json`; as entradas antigas, só com SHA-1,
+  continuam válidas, sem regravar o controle. A pasta de saída é uma premissa
+  de confiança: o hash detecta corrupção, não adulteração por quem escreve
+  nela.
+- Os links da DCB (coleção, item e planilha) só são seguidos em
+  `https://bibliotecadigital.anvisa.gov.br`, e o `download_url` do SIGTAP só em
+  `https://raw.githubusercontent.com`.
+- O texto de fontes copiado para logs e erros escapa também os caracteres de
+  formato (bidirecionais, largura zero, BOM, hífen condicional) e os separadores
+  de linha e de parágrafo (U+2028, U+2029), além dos de controle. Listas de
+  aviso mostram no máximo 10 itens (`N valores, primeiros 10: …`). A mensagem de falha de cada catálogo (log e `catalog_errors` do manifesto) passa pelo mesmo escape, sem truncar, e o `download_url` do SIGTAP é usado na forma interpretada pela `Url`.
 
 ## [0.5.1] - 2026-10-31
 

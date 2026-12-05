@@ -4,6 +4,7 @@ mod minimal_xlsx;
 use minimal_xlsx::{Cell, workbook};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,6 +19,96 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// The header line of each CSV source, as the Anvisa publishes it: the program
+/// refuses a header whose SHA-256 is not the one recorded in
+/// `src/source_limits.rs`, so the end-to-end fixtures need the real one. Taken
+/// from the files of 2026-11-11 (the same in 2026-09-30).
+const MEDICINES_CONSULTATION_HEADER: &str =
+    include_str!("fixtures/csv_headers/medicines_consultation.txt");
+const CANNABIS_HEADER: &str = include_str!("fixtures/csv_headers/cannabis.txt");
+
+/// A CSV source (Windows-1252, like the public ones) with `header` and one
+/// record per entry of `rows`, each cell placed by its column name; the columns
+/// a row does not name are empty.
+fn csv_source(header: &str, rows: &[&[(&str, &str)]]) -> Vec<u8> {
+    let columns = header.split(';').collect::<Vec<_>>();
+    let mut csv = format!("{header}\n");
+    for row in rows {
+        let cells = columns
+            .iter()
+            .map(|column| {
+                row.iter()
+                    .find(|(name, _)| name == column)
+                    .map_or("", |(_, value)| value)
+            })
+            .collect::<Vec<_>>();
+        csv.push_str(&cells.join(";"));
+        csv.push('\n');
+    }
+    encoding_rs::WINDOWS_1252.encode(&csv).0.into_owned()
+}
+
+/// The header row of the PMC list of the CMED (tab separated, ending in a
+/// no-break space), which the program refuses to read in any other form.
+const MEDICINES_PMC_HEADER: &str = include_str!("fixtures/sheet_headers/medicines_pmc.txt");
+
+/// The fewest presentations the program accepts in a PMC list (`CMED_PMC_MIN_ROWS`).
+const PMC_MIN_ROWS: usize = 10_000;
+
+/// A PMC list with one presentation of the registration `123456789`, followed by
+/// the other presentations that bring it to the floor of the program: each of a
+/// registration of its own that no product of the fixtures has.
+fn pmc_source() -> Vec<u8> {
+    let header: Vec<&str> = MEDICINES_PMC_HEADER
+        .trim_end_matches(['\r', '\n'])
+        .split('\t')
+        .collect();
+    let values = [
+        ("SUBSTÂNCIA", "morfina"),
+        ("CÓDIGO GGREM", "538912020009303"),
+        ("REGISTRO", "1234567890001"),
+        ("EAN 1", "7891106000956"),
+        ("APRESENTAÇÃO", "10 MG COM CT BL X 10"),
+        ("PMC 18 %", "12,34"),
+        ("RESTRIÇÃO HOSPITALAR", "Não"),
+        ("ICMS 0%", "Não"),
+    ];
+    let head: Vec<Cell> = header.iter().map(|name| Cell::Text(name)).collect();
+    let row: Vec<Cell> = header
+        .iter()
+        .map(|name| {
+            values
+                .iter()
+                .find(|(column, _)| column == name)
+                .map_or(Cell::Empty, |(_, value)| Cell::Text(value))
+        })
+        .collect();
+    let registration = header.iter().position(|name| *name == "REGISTRO").unwrap();
+    let registrations: Vec<String> = (1..PMC_MIN_ROWS)
+        .map(|index| format!("{:09}0001", 500_000_000 + index))
+        .collect();
+    let filler: Vec<Vec<Cell>> = registrations
+        .iter()
+        .map(|number| {
+            (0..=registration)
+                .map(|column| {
+                    if column == registration {
+                        Cell::Text(number)
+                    } else {
+                        Cell::Empty
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut rows: Vec<&[Cell]> = vec![&head, &row];
+    rows.extend(filler.iter().map(Vec::as_slice));
+    workbook(&[
+        ("Cabeçalho", &[&[Cell::Text("Secretaria Executiva - CMED")]]),
+        ("Lista PMC", &rows),
+    ])
 }
 
 /// Builds the offline sources. `corrupt` names the source whose SHA-1 in
@@ -67,21 +158,40 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
     ]);
     let sources: Vec<(&str, Vec<u8>)> = vec![
         (
-            "medicines_open",
-            text(
-                "NUMERO_PROCESSO;NOME_PRODUTO;SITUACAO_REGISTRO;PRINCIPIO_ATIVO\n1;Example;Ativo;Morfina\n",
+            "medicines_consultation",
+            csv_source(
+                MEDICINES_CONSULTATION_HEADER,
+                &[
+                    &[
+                        ("NU_PROCESSO", "1"),
+                        ("NU_REGISTRO_PRODUTO", "123456789"),
+                        ("TIPO_AUTORIZACAO", "REGISTRADO"),
+                        ("NO_PRODUTO", "Example"),
+                        ("VALIDADE_SITUACAO", "Ativo"),
+                        ("SUBSTANCIAS_MEDICAMENTOS", "morfina"),
+                    ],
+                    &[
+                        ("NU_PROCESSO", "3"),
+                        ("NU_REGISTRO_PRODUTO", "987654321"),
+                        ("TIPO_AUTORIZACAO", "REGISTRADO"),
+                        ("NO_PRODUTO", "Cancelled"),
+                        ("VALIDADE_SITUACAO", "Inativo"),
+                    ],
+                ],
             ),
         ),
-        (
-            "medicines_consultation",
-            text("NU_PROCESSO;NO_PRODUTO;VALIDADE_SITUACAO\n1;Example;Ativo\n"),
-        ),
-        ("medicines_prices", text("NU_REGISTRO;DS_APRESENTACAO\n")),
+        ("medicines_pmc", pmc_source()),
         ("cosmetics", text("INVALID_HEADER\nfixture\n")),
         (
             "cannabis",
-            text(
-                "NU_PROCESSO;NO_PRODUTO;NU_REGISTRO_PRODUTO;SITUACAO_VALIDADE\n2;Example cannabis;123;Válido\n",
+            csv_source(
+                CANNABIS_HEADER,
+                &[&[
+                    ("NU_PROCESSO", "2"),
+                    ("NO_PRODUTO", "Example cannabis"),
+                    ("NU_REGISTRO_PRODUTO", "123"),
+                    ("SITUACAO_VALIDADE", "Válido"),
+                ]],
             ),
         ),
         (
@@ -152,10 +262,10 @@ fn assert_isolation(corrupt: Option<&str>) {
     let manifest = manifest_of(&fixture, &logs);
     assert!(manifest["catalog_errors"]["cosmetics"].is_string());
     assert!(manifest["catalog_errors"]["sigtap"].is_string());
-    assert_eq!(manifest["counts"]["cannabis"], 1);
+    assert_eq!(manifest["counts"]["cannabis"], 1, "{logs}");
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("cosmetics").is_none());
-    if corrupt == Some("medicines_open") {
+    if corrupt == Some("medicines_pmc") {
         assert!(manifest["catalog_errors"]["medicines"].is_string());
         assert!(manifest["counts"].get("medicines").is_none());
         // The clinical medicines see the failed stage; the DCB does not depend on it.
@@ -167,6 +277,25 @@ fn assert_isolation(corrupt: Option<&str>) {
         assert!(!fixture.0.join("clinical-medicines").exists());
     } else {
         assert_eq!(manifest["counts"]["medicines"], 1);
+        assert_eq!(manifest["counts"]["medicines_inactive"], 1);
+        // The medicines read the consultation and the PMC list, and nothing else.
+        for source in manifest["sources"].as_object().unwrap().keys() {
+            if source.starts_with("medicines_") {
+                assert!(
+                    ["medicines_consultation", "medicines_pmc"].contains(&source.as_str()),
+                    "{source}"
+                );
+            }
+        }
+        let medicines = read_json(&fixture.0.join("medicines/ativo/batch-000001.json"));
+        assert_eq!(medicines[0]["source_identifier"], "registration:123456789");
+        assert_eq!(medicines[0]["presentations"][0]["pmc"]["icms_18"], 1234);
+        // The inactive product is only an index entry.
+        assert_eq!(
+            read_json(&fixture.0.join("medicines/inactive.json")),
+            json!(["registration:987654321"])
+        );
+        assert!(!fixture.0.join("medicines/inativos").exists());
         assert!(
             manifest["catalog_errors"]
                 .get("clinical_medicines")
@@ -177,6 +306,11 @@ fn assert_isolation(corrupt: Option<&str>) {
         let groups = read_json(&fixture.0.join("clinical-medicines/batch-000001.json"));
         let group = &groups[0];
         assert_eq!(groups.as_array().unwrap().len(), 1);
+        // The presentation of the PMC list reaches the clinical group with its prices.
+        let item = &group["presentations"][0]["items"][0];
+        assert_eq!(item["registration"], "registration:123456789");
+        assert_eq!(item["pmc"]["icms_18"], 1234);
+        assert_eq!(item["hospital_restricted"], false);
         // The medicine of the fixture names morfina, which the fixture DCB lists.
         assert_eq!(group["substances"][0]["dcb_number"], "1");
         assert_eq!(group["substances"][0]["match"], "exact");
@@ -250,8 +384,8 @@ fn assert_isolation(corrupt: Option<&str>) {
     );
     // Each source is obtained once and shared in memory by its consumers.
     let mut shared = vec!["portaria_344", "dcb"];
-    if corrupt != Some("medicines_open") {
-        shared.push("medicines_open");
+    if corrupt != Some("medicines_pmc") {
+        shared.push("medicines_pmc");
     }
     for source in shared {
         assert_eq!(
@@ -274,7 +408,7 @@ fn assert_isolation(corrupt: Option<&str>) {
                 .extension()
                 .is_some_and(|extension| extension == "raw"))
             .count(),
-        9
+        8
     );
 }
 
@@ -285,7 +419,7 @@ fn failed_cosmetics_does_not_stop_later_catalogs() {
 
 #[test]
 fn medicine_source_failure_does_not_prevent_independent_portaria_processing() {
-    assert_isolation(Some("medicines_open"));
+    assert_isolation(Some("medicines_pmc"));
 }
 
 #[test]
@@ -317,14 +451,76 @@ fn portaria_failure_fails_dependents_without_retry() {
             .exists()
     );
     // Medicines checks the dependency before downloading its own sources.
-    assert!(manifest["sources"].get("medicines_open").is_none());
+    assert!(manifest["sources"].get("medicines_pmc").is_none());
     assert_eq!(manifest["counts"]["cannabis"], 1);
+}
+
+/// Rewrites the entry of `name` in `download-control.json`.
+fn edit_control_entry(fixture: &Fixture, name: &str, edit: impl FnOnce(&mut Value)) {
+    let path = fixture.0.join("download-control.json");
+    let mut control = read_json(&path);
+    let entry = control["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    edit(entry);
+    fs::write(path, serde_json::to_vec(&control).unwrap()).unwrap();
+}
+
+#[test]
+fn reuse_records_the_origin_saved_in_the_control_and_validates_sha256() {
+    let fixture = fixture(None);
+    let bitstream =
+        "https://bibliotecadigital.anvisa.gov.br/jspui/bitstream/anvisa/22551/1/dcb.xlsx";
+    let bytes = fs::read(fixture.0.join("sources/dcb.raw")).unwrap();
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    edit_control_entry(&fixture, "dcb", |entry| {
+        entry["sha256"] = json!(sha256);
+        entry["url"] = json!(bitstream);
+        // The legacy hash is not consulted when the SHA-256 is recorded.
+        entry["sha1"] = json!("ignored");
+    });
+    let entries_before = read_json(&fixture.0.join("download-control.json"))["files"]
+        .as_array()
+        .unwrap()
+        .len();
+    let output = run(&fixture, &["--catalog", "dcb"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{logs}");
+    assert!(logs.contains("SHA-256 validado"), "{logs}");
+    let manifest = manifest_of(&fixture, &logs);
+    assert_eq!(manifest["sources"]["dcb"]["url"], bitstream);
+    assert_eq!(manifest["sources"]["dcb"]["sha256"], sha256);
+    // The control is not rewritten by a reuse.
+    let control = read_json(&fixture.0.join("download-control.json"));
+    assert_eq!(control["files"].as_array().unwrap().len(), entries_before);
+}
+
+#[test]
+fn control_filename_outside_sources_fails_only_that_catalog() {
+    for filename in ["/etc/passwd", "../outside.raw", "sources/../outside.raw"] {
+        let fixture = fixture(None);
+        fs::write(fixture.0.join("outside.raw"), b"x").unwrap();
+        edit_control_entry(&fixture, "dcb", |entry| entry["filename"] = json!(filename));
+        let output = run(&fixture, &["--catalog", "dcb"]);
+        let logs = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{filename}: {logs}");
+        let manifest = manifest_of(&fixture, &logs);
+        let error = manifest["catalog_errors"]["dcb"].as_str().unwrap();
+        assert!(error.contains("caminho inválido"), "{filename}: {error}");
+        assert!(manifest["sources"].get("dcb").is_none());
+    }
 }
 
 #[test]
 fn isolated_consumers_load_portaria_without_writing_lists() {
     for (catalog, counted) in [
-        ("medicines", &["medicines"][..]),
+        ("medicines", &["medicines", "medicines_inactive"][..]),
         ("dcb", &["dcb", "dcb_classifications"][..]),
         ("clinical_medicines", &["clinical_medicines"][..]),
     ] {
@@ -351,7 +547,7 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         assert!(logs.contains("Portaria 344: obtenção das listas para"));
         if catalog == "clinical_medicines" {
             // Its producers load their sources once, without writing their batches.
-            for source in ["medicines_open", "medicines_consultation", "dcb"] {
+            for source in ["medicines_pmc", "medicines_consultation", "dcb"] {
                 assert!(manifest["sources"].get(source).is_some(), "{source}");
             }
             assert!(
@@ -361,7 +557,7 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
             );
             assert!(!fixture.0.join("medicines").exists());
             assert!(!fixture.0.join("dcb").exists());
-            for source in ["portaria_344", "dcb", "medicines_open"] {
+            for source in ["portaria_344", "dcb", "medicines_pmc"] {
                 assert_eq!(
                     logs.lines()
                         .filter(|line| line.starts_with(&format!("Reutilizando {source}")))
@@ -384,11 +580,7 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         (
             "medicines",
             "medicines",
-            &[
-                "medicines_open",
-                "medicines_consultation",
-                "medicines_prices",
-            ][..],
+            &["medicines_consultation", "medicines_pmc"][..],
             "Listas da Portaria 344 indisponíveis para os medicamentos",
         ),
         (
@@ -400,12 +592,7 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         (
             "clinical_medicines",
             "clinical-medicines",
-            &[
-                "medicines_open",
-                "medicines_consultation",
-                "medicines_prices",
-                "dcb",
-            ][..],
+            &["medicines_consultation", "medicines_pmc", "dcb"][..],
             "Listas da Portaria 344 indisponíveis para os medicamentos clínicos",
         ),
     ] {
@@ -510,4 +697,25 @@ fn a_missing_clinical_rules_file_fails_only_the_clinical_medicines() {
     assert!(manifest["counts"].get("clinical_medicines").is_none());
     assert!(!fixture.0.join("clinical-medicines").exists());
     assert!(fixture.0.join("dcb/batch-000001.json").exists());
+}
+
+#[test]
+fn old_inactive_batches_are_removed_and_the_index_replaces_them() {
+    let fixture = fixture(None);
+    let old = fixture.0.join("medicines/inativos");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("batch-000001.json"), b"[]").unwrap();
+    // And the batches of the layout before `ativo/` and `inativos/`.
+    fs::write(fixture.0.join("medicines/batch-000009.json"), b"[]").unwrap();
+    let output = run(&fixture, &["--catalog", "medicines"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{logs}");
+    assert!(!old.exists(), "{logs}");
+    assert!(!fixture.0.join("medicines/batch-000009.json").exists());
+    assert!(fixture.0.join("medicines/inactive.json").is_file());
+    // The isolated clinical medicines do not write the index.
+    let isolated = self::fixture(None);
+    let output = run(&isolated, &["--catalog", "clinical_medicines"]);
+    assert!(output.status.success());
+    assert!(!isolated.0.join("medicines").exists());
 }

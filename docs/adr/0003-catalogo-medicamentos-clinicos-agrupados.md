@@ -1,9 +1,9 @@
 # 0003 — Catálogo de medicamentos clínicos agrupados por substância DCB e forma
 
-- Status: Aceito (plano 2026-11-30-medicamentos-clinicos aprovado em 2026-12-01)
+- Status: Aceito (plano 2026-11-30-medicamentos-clinicos aprovado em 2026-12-01); substituído em parte por [0006](0006-medicamentos-da-consulta-e-da-lista-pmc-cmed.md) (decisão 1: o catálogo `medicines` passou a mudar; o resto segue valendo)
 - Data: 2026-11-30 (seção Orquestração revisada em 2026-12-01, com o ADR 0001; regra de sugestão, decisões 4 e 5, revisada em 2026-12-01 por decisão do humano: cadastro primeiro, Portaria como desempate e reserva; no mesmo dia, o humano definiu que só o tipo explícito do texto de restrição conta como tipo do cadastro, que os registros sem tipo declarado votam com a reserva da Portaria, que "retenção de receita" vale RET só sem lista 344, e confirmou o eleitorado das apresentações; em 2026-12-02, o humano estendeu o voto pela reserva à regra resolvida sem tipo SNCR; em 2026-12-02, o [0004](0004-casamento-portaria-por-denominacao.md) precisou a leitura de "substância única" na regra de dose, sem substituir este ADR)
 - Tarefa: 2026-11-30-medicamentos-clinicos
-- Relacionados: [0001](0001-dependencias-entre-catalogos-em-memoria.md) (dependências entre catálogos em memória), [0002](0002-legendas-regulatorias-versionadas-com-fonte.md) (legendas regulatórias versionadas), [0004](0004-casamento-portaria-por-denominacao.md) (casamento com a Portaria 344; a decisão 6 precisa a "substância única" da regra de dose)
+- Relacionados: [0001](0001-dependencias-entre-catalogos-em-memoria.md) (dependências entre catálogos em memória), [0002](0002-legendas-regulatorias-versionadas-com-fonte.md) (legendas regulatórias versionadas), [0004](0004-casamento-portaria-por-denominacao.md) (casamento com a Portaria 344; a decisão 6 precisa a "substância única" da regra de dose), [0006](0006-medicamentos-da-consulta-e-da-lista-pmc-cmed.md) (substitui a decisão 1 (`medicines` não muda) e muda os campos copiados: ids `registration:`/`notification:`/`process:`, `pmc` no lugar de `maximum_price`, `hospital_restricted` booleano; a decisão 3 segue)
 
 ## Contexto
 

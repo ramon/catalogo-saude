@@ -1,3 +1,4 @@
+use crate::log_text::{LOG_LIST_LIMIT, log_list, log_text};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,12 +284,8 @@ impl PortariaClassifier {
             return;
         }
         LOGGED.call_once(|| {
-            for (alias, list, base, others) in found {
-                eprintln!(
-                    "Portaria 344: N-óxido {alias} ({list}) e base {base} ({}) em listas \
-                     diferentes; os derivados somam as listas (par não curado)",
-                    others.join(", ")
-                );
+            for line in n_oxide_warnings(&found) {
+                eprintln!("{line}");
             }
         });
     }
@@ -451,6 +448,33 @@ fn accepts_derivative(list: &ControlledList, plain: &str, key: &str) -> bool {
             || plain
                 .split_whitespace()
                 .any(|word| matches!(word, "DEXTRO" | "LEVO" | "R" | "S"))))
+}
+
+/// Log lines for the uncurated N-oxide pairs. The names come from the
+/// Portaria, so they pass through `log_text`, and at most `LOG_LIST_LIMIT`
+/// pairs are printed.
+fn n_oxide_warnings(found: &[(String, String, String, Vec<String>)]) -> Vec<String> {
+    let mut lines = found
+        .iter()
+        .take(LOG_LIST_LIMIT)
+        .map(|(alias, list, base, others)| {
+            format!(
+                "Portaria 344: N-óxido {} ({}) e base {} ({}) em listas \
+                 diferentes; os derivados somam as listas (par não curado)",
+                log_text(alias),
+                log_text(list),
+                log_text(base),
+                log_list(others, |other| log_text(other))
+            )
+        })
+        .collect::<Vec<_>>();
+    if found.len() > LOG_LIST_LIMIT {
+        lines.push(format!(
+            "Portaria 344: \u{2026} e mais {} pares de N-óxido não curados",
+            found.len() - LOG_LIST_LIMIT
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -1187,5 +1211,25 @@ mod tests {
         let classifier = PortariaClassifier::new(&[entries("A2", &["di-hidrocodeína"], SALTS)]);
         assert_eq!(lists_of(&classifier, "diidrocodeína"), set(&["A2"]));
         assert_eq!(lists_of(&classifier, "di-hidrocodeína"), set(&["A2"]));
+    }
+
+    #[test]
+    fn n_oxide_warnings_sanitize_names_and_cap_the_number_of_lines() {
+        let pair = |index: usize| {
+            (
+                format!("alias{index}\n"),
+                "A1".to_string(),
+                format!("base{index}"),
+                vec!["B1".to_string()],
+            )
+        };
+        let few = (0..2).map(pair).collect::<Vec<_>>();
+        let lines = n_oxide_warnings(&few);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("N-óxido alias0\\n (A1) e base base0 (B1)"));
+        let many = (0..13).map(pair).collect::<Vec<_>>();
+        let lines = n_oxide_warnings(&many);
+        assert_eq!(lines.len(), LOG_LIST_LIMIT + 1);
+        assert!(lines[LOG_LIST_LIMIT].ends_with("e mais 3 pares de N-óxido não curados"));
     }
 }

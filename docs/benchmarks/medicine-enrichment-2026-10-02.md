@@ -1,5 +1,8 @@
 # Enriquecimento de medicamentos — 02/10/2026
 
+> Nota: as fontes de medicamentos descritas neste registro (dados abertos e `TA_PRECOS_MEDICAMENTOS`) são anteriores ao [ADR 0006](../adr/0006-medicamentos-da-consulta-e-da-lista-pmc-cmed.md): hoje o catálogo lê só a consulta e a lista PMC da CMED. O texto abaixo é histórico e não foi alterado.
+
+
 Execução final reutilizando as oito fontes preservadas, sem downloads novos. Lotes em `runs/sncr-2026-10-02/work/`, mantendo separação `ativo/` e `inativos/`.
 
 ## Cobertura

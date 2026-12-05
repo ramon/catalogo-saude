@@ -170,22 +170,17 @@ fn string_set(value: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Reads the CMED hospital-restriction flag (`ST_REST_HOSP`, kept as text in
-/// `medicines`): "S" is `true`, "N" is `false`. Case and surrounding spaces are
-/// ignored; an empty text, any other value or a non-text value is `None`
-/// (unknown), never a guess. Only the clinical catalog converts it; the
-/// published `medicines` rows keep the original text.
+/// The hospital-restriction flag of a presentation of `medicines`, where it is
+/// already a boolean (the CMED `Sim` is `true`, `Não` is `false`, ADR 0006): a
+/// boolean is copied; anything else, a missing flag included, is `None`
+/// (unknown), never a guess.
 fn hospital_restricted(value: &Value) -> Option<bool> {
-    match value.as_str()?.trim().to_ascii_uppercase().as_str() {
-        "S" => Some(true),
-        "N" => Some(false),
-        _ => None,
-    }
+    value.as_bool()
 }
 
 /// Compact copy of an active `medicines` row with a principal ingredient: only
 /// what the grouping needs, plus the reading of the restriction text. The
-/// published `medicines` rows do not change.
+/// published `medicines` rows are not touched.
 pub(crate) fn project(row: &Value) -> Option<Value> {
     if row["regulatory_status"] != "Ativo" {
         return None;
@@ -661,7 +656,11 @@ pub(crate) fn build(
     for (key, builder) in &builders {
         let id = group_id(key);
         if !ids.insert(id.clone()) {
-            return Err(format!("Identificador de grupo duplicado: {id} ({key})").into());
+            return Err(format!(
+                "Identificador de grupo duplicado: {id} ({})",
+                crate::log_text::log_text(key)
+            )
+            .into());
         }
         let group = finalize_group(
             classifier,
@@ -1054,7 +1053,7 @@ fn finalize_group(
                         "expanded_description": item["expanded_description"],
                         "physical_form": item["physical_form"],
                         "hospital_restricted": hospital_restricted(&item["hospital_restricted"]),
-                        "maximum_price": item["maximum_price"],
+                        "pmc": item["pmc"],
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1129,20 +1128,17 @@ mod tests {
     }
 
     #[test]
-    fn hospital_restriction_flag_reads_only_s_and_n() {
+    fn hospital_restriction_flag_is_copied_when_it_is_a_boolean() {
         use serde_json::json;
-        assert_eq!(hospital_restricted(&json!("S")), Some(true));
-        assert_eq!(hospital_restricted(&json!("N")), Some(false));
-        // Case and surrounding whitespace do not change the reading.
-        assert_eq!(hospital_restricted(&json!(" s ")), Some(true));
-        assert_eq!(hospital_restricted(&json!("n\t")), Some(false));
-        // Anything else is unknown, never guessed.
-        assert_eq!(hospital_restricted(&json!("")), None);
-        assert_eq!(hospital_restricted(&json!("  ")), None);
-        assert_eq!(hospital_restricted(&json!("SIM")), None);
-        assert_eq!(hospital_restricted(&json!("X")), None);
+        assert_eq!(hospital_restricted(&json!(true)), Some(true));
+        assert_eq!(hospital_restricted(&json!(false)), Some(false));
+        // Anything else is unknown, never guessed: the CMED text is read by
+        // `medicines`, not here.
         assert_eq!(hospital_restricted(&Value::Null), None);
-        assert_eq!(hospital_restricted(&json!(true)), None);
+        assert_eq!(hospital_restricted(&json!("S")), None);
+        assert_eq!(hospital_restricted(&json!("Sim")), None);
+        assert_eq!(hospital_restricted(&json!("")), None);
+        assert_eq!(hospital_restricted(&json!(1)), None);
     }
 
     #[test]
@@ -1259,13 +1255,14 @@ mod tests {
                     "physical_form": if form.is_empty() { Value::Null } else { (*form).into() },
                     "registration_number": format!("{id}-{concentration}"),
                     "description": format!("{concentration} {form}"),
-                    "maximum_price": 1.5,
+                    "hospital_restricted": false,
+                    "pmc": {"without_taxes": 125, "icms_18": 150, "icms_12": null},
                 })
             })
             .collect::<Vec<_>>();
         serde_json::json!({
             "source_identifier": id,
-            "regulatory_identifier": id.trim_start_matches("process:"),
+            "regulatory_identifier": id.trim_start_matches("registration:"),
             "name": name,
             "manufacturer": "FABRICANTE",
             "manufacturer_cnpj": "1",
@@ -1339,7 +1336,7 @@ mod tests {
         let ingredient = "oxalato de escitalopram";
         vec![
             medicine(
-                "process:a",
+                "registration:a",
                 "ESCITA A",
                 ingredient,
                 &[tablet],
@@ -1352,7 +1349,7 @@ mod tests {
                 ],
             ),
             medicine(
-                "process:b",
+                "registration:b",
                 "ESCITA B",
                 ingredient,
                 &[tablet],
@@ -1362,7 +1359,7 @@ mod tests {
                 &[("10 MG", "Comprimido Revestido")],
             ),
             medicine(
-                "process:c",
+                "registration:c",
                 "LEXAPRASS",
                 ingredient,
                 &[tablet],
@@ -1372,7 +1369,7 @@ mod tests {
                 &[("20  MG", "Comprimido Revestido")],
             ),
             medicine(
-                "process:d",
+                "registration:d",
                 "ESCITA SOL D",
                 ingredient,
                 &["SOLUCAO"],
@@ -1382,7 +1379,7 @@ mod tests {
                 &[("20 MG/ML", "Solução")],
             ),
             medicine(
-                "process:e",
+                "registration:e",
                 "ESCITA SOL E",
                 ingredient,
                 &["SOLUCAO"],
@@ -1432,18 +1429,18 @@ mod tests {
         }
         assert_eq!(presentation(tablet, "20MG")["concentration"], "20 MG");
 
-        let a = registration(tablet, "process:a");
+        let a = registration(tablet, "registration:a");
         assert_eq!(a["declared_prescription_types"], serde_json::json!(["RCE"]));
         assert_eq!(a["sncr_suggestion"]["basis"], "registration");
         assert_eq!(a["sncr_suggestion"]["portaria_check"]["result"], "agrees");
         // Only the restriction text is a declared type: the published type is audit data.
-        let b = registration(tablet, "process:b");
+        let b = registration(tablet, "registration:b");
         assert_eq!(b["declared_prescription_types"], serde_json::json!([]));
         assert_eq!(b["sncr_prescription_types"], serde_json::json!(["RCE"]));
         assert_eq!(b["sncr_suggestion"]["types"], serde_json::json!(["RCE"]));
         assert_eq!(b["sncr_suggestion"]["basis"], "portaria_344_list");
         assert!(b["sncr_suggestion"].get("portaria_check").is_none());
-        let c = registration(tablet, "process:c");
+        let c = registration(tablet, "registration:c");
         assert_eq!(c["sncr_suggestion"]["types"], serde_json::json!(["NRA"]));
         let check = &c["sncr_suggestion"]["portaria_check"];
         assert_eq!(check["result"], "differs");
@@ -1457,7 +1454,7 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(differs.len(), 1);
-        assert_eq!(differs[0]["registration"], "process:c");
+        assert_eq!(differs[0]["registration"], "registration:c");
         assert_eq!(differs[0]["indicated"], serde_json::json!(["NRA"]));
         let indicated = divergences["sncr_types"]["indicated"].as_array().unwrap();
         let by_types = indicated
@@ -1477,9 +1474,9 @@ mod tests {
     #[test]
     fn items_carry_the_hospital_restriction_as_a_boolean_or_null() {
         let mut rows = escitalopram_rows();
-        rows[0]["presentations"][0]["hospital_restricted"] = "S".into();
-        rows[0]["presentations"][1]["hospital_restricted"] = "".into();
-        rows[1]["presentations"][0]["hospital_restricted"] = "N".into();
+        rows[0]["presentations"][0]["hospital_restricted"] = true.into();
+        rows[0]["presentations"][1]["hospital_restricted"] = Value::Null;
+        rows[1]["presentations"][0]["hospital_restricted"] = false.into();
         let groups = groups_of(&rows);
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
         let flag = |registration: &str, description: &str| -> Value {
@@ -1496,14 +1493,37 @@ mod tests {
                 .clone()
         };
         assert_eq!(
-            flag("process:a", "10 MG Comprimido Revestido"),
+            flag("registration:a", "10 MG Comprimido Revestido"),
             Value::Bool(true)
         );
-        assert_eq!(flag("process:a", "20 MG Comprimido Revestido"), Value::Null);
         assert_eq!(
-            flag("process:b", "10 MG Comprimido Revestido"),
+            flag("registration:a", "20 MG Comprimido Revestido"),
+            Value::Null
+        );
+        assert_eq!(
+            flag("registration:b", "10 MG Comprimido Revestido"),
             Value::Bool(false)
         );
+    }
+
+    #[test]
+    fn items_carry_the_pmc_object_of_the_presentation_and_no_maximum_price() {
+        let groups = groups_of(&escitalopram_rows());
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        let items = tablet["presentations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|presentation| presentation["items"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert!(!items.is_empty());
+        for item in items {
+            assert_eq!(
+                item["pmc"],
+                serde_json::json!({"without_taxes": 125, "icms_18": 150, "icms_12": null})
+            );
+            assert!(item.get("maximum_price").is_none());
+        }
     }
 
     #[test]
@@ -1526,10 +1546,10 @@ mod tests {
             presentation(solution, "20MG/ML")["sncr_suggestion"]["portaria_check"]["result"],
             "agrees"
         );
-        let d = registration(solution, "process:d");
+        let d = registration(solution, "registration:d");
         assert_eq!(d["sncr_suggestion"]["types"], serde_json::json!(["NRA"]));
         assert_eq!(d["sncr_suggestion"]["portaria_check"]["result"], "differs");
-        let e = registration(solution, "process:e");
+        let e = registration(solution, "registration:e");
         assert_eq!(e["sncr_suggestion"]["types"], serde_json::json!(["RCE"]));
         // A single declared type is not a disagreement between registrations.
         assert_eq!(
@@ -1561,7 +1581,7 @@ mod tests {
         let ingredient = "cloridrato de buspirona";
         let rows = [
             medicine(
-                "process:ansitec",
+                "registration:ansitec",
                 "ANSITEC",
                 ingredient,
                 &["COMPRIMIDO SIMPLES"],
@@ -1571,7 +1591,7 @@ mod tests {
                 &[("5 MG", "Comprimido"), ("10 MG", "Comprimido")],
             ),
             medicine(
-                "process:g1",
+                "registration:g1",
                 "BUSPIRONA G1",
                 ingredient,
                 &["COMPRIMIDO"],
@@ -1581,7 +1601,7 @@ mod tests {
                 &[],
             ),
             medicine(
-                "process:g2",
+                "registration:g2",
                 "BUSPIRONA G2",
                 ingredient,
                 &["COMPRIMIDO"],
@@ -1612,10 +1632,10 @@ mod tests {
             assert_eq!(presentation["sncr_suggestion"], *suggestion, "{key}");
             assert_eq!(
                 presentation["registrations"],
-                serde_json::json!(["process:ansitec"])
+                serde_json::json!(["registration:ansitec"])
             );
         }
-        let ansitec = registration(tablet, "process:ansitec");
+        let ansitec = registration(tablet, "registration:ansitec");
         assert_eq!(ansitec["name"], "ANSITEC");
         assert_eq!(
             ansitec["sncr_suggestion"]["types"],
@@ -1630,7 +1650,7 @@ mod tests {
             ansitec["sncr_suggestion"]["portaria_check"]["expected"],
             serde_json::json!(["RCE"])
         );
-        let generic = registration(tablet, "process:g1");
+        let generic = registration(tablet, "registration:g1");
         assert_eq!(
             generic["declared_prescription_types"],
             serde_json::json!([])
@@ -1646,7 +1666,7 @@ mod tests {
         assert_eq!(divergences["has_divergence"], true);
         assert_eq!(
             divergences["sncr_types"]["differs_from_portaria"][0]["registration"],
-            "process:ansitec"
+            "registration:ansitec"
         );
     }
 
@@ -1656,7 +1676,7 @@ mod tests {
         let coated = "COMPRIMIDO REVESTIDO";
         vec![
             medicine(
-                "process:t1",
+                "registration:t1",
                 "T1",
                 tramadol,
                 &[capsule],
@@ -1666,7 +1686,7 @@ mod tests {
                 &[("50 MG", "Cápsula Dura")],
             ),
             medicine(
-                "process:t2",
+                "registration:t2",
                 "T2",
                 tramadol,
                 &[capsule],
@@ -1676,7 +1696,7 @@ mod tests {
                 &[("50 MG", "Cápsula Dura")],
             ),
             medicine(
-                "process:t3",
+                "registration:t3",
                 "T3",
                 tramadol,
                 &[capsule],
@@ -1686,7 +1706,7 @@ mod tests {
                 &[("50 MG", "Cápsula Dura")],
             ),
             medicine(
-                "process:t4",
+                "registration:t4",
                 "T4",
                 tramadol,
                 &[capsule],
@@ -1696,7 +1716,7 @@ mod tests {
                 &[],
             ),
             medicine(
-                "process:t5",
+                "registration:t5",
                 "T5",
                 tramadol,
                 &[coated],
@@ -1709,7 +1729,7 @@ mod tests {
                 ],
             ),
             medicine(
-                "process:t6",
+                "registration:t6",
                 "T6",
                 tramadol,
                 &["SOLUCAO ORAL"],
@@ -1719,7 +1739,7 @@ mod tests {
                 &[("100 MG/ML", "Solução Oral")],
             ),
             medicine(
-                "process:t7",
+                "registration:t7",
                 "T7",
                 "cloridrato de tramadol, paracetamol",
                 &[coated],
@@ -1765,24 +1785,24 @@ mod tests {
         );
         assert_eq!(fifty["counts"], counts_json(3, 2, 1, 1));
         assert_eq!(
-            registration(capsule, "process:t2")["sncr_suggestion"]["portaria_check"]["result"],
+            registration(capsule, "registration:t2")["sncr_suggestion"]["portaria_check"]["result"],
             "differs"
         );
         assert_eq!(
-            registration(capsule, "process:t2")["sncr_suggestion"]["portaria_check"]["expected"],
+            registration(capsule, "registration:t2")["sncr_suggestion"]["portaria_check"]["expected"],
             serde_json::json!(["RCE"])
         );
         assert_eq!(
-            registration(capsule, "process:t3")["sncr_suggestion"]["portaria_check"]["result"],
+            registration(capsule, "registration:t3")["sncr_suggestion"]["portaria_check"]["result"],
             "agrees"
         );
         // No presentation: compared with the indeterminate rule of the group.
         assert_eq!(
-            registration(capsule, "process:t4")["sncr_suggestion"]["portaria_check"]["result"],
+            registration(capsule, "registration:t4")["sncr_suggestion"]["portaria_check"]["result"],
             "compatible"
         );
         // "Retenção de receita" in an A2 group is no declared type: the brand follows the presentation.
-        let t1 = registration(capsule, "process:t1");
+        let t1 = registration(capsule, "registration:t1");
         assert_eq!(t1["declared_prescription_types"], serde_json::json!([]));
         assert_eq!(t1["sncr_suggestion"]["status"], "by_presentation");
         assert!(t1["sncr_suggestion"].get("portaria_check").is_none());
@@ -1815,7 +1835,7 @@ mod tests {
         assert_eq!(suggestion["types"], serde_json::json!(["NRA"]));
         assert_eq!(suggestion["basis"], "registrations_unanimous");
         assert_eq!(suggestion["portaria_check"]["result"], "compatible");
-        let t6 = registration(solution, "process:t6");
+        let t6 = registration(solution, "registration:t6");
         assert_eq!(
             t6["sncr_suggestion"]["portaria_check"]["result"],
             "compatible"
@@ -1853,8 +1873,8 @@ mod tests {
     fn plain_oxycodone_tablets_have_no_dose_rule_and_inherit_the_group() {
         // The addendum only concerns controlled release: plain tablets are NRA at any dose.
         let groups = groups_of(&[
-            oxycodone("process:o1", "COMPRIMIDO", "10 MG"),
-            oxycodone("process:o2", "COMPRIMIDO", "80 MG"),
+            oxycodone("registration:o1", "COMPRIMIDO", "10 MG"),
+            oxycodone("registration:o2", "COMPRIMIDO", "80 MG"),
         ]);
         let tablet = group(&groups, "dcb:5000|COMPRIMIDO");
         assert_eq!(tablet["portaria_rule"]["status"], "resolved");
@@ -1875,9 +1895,21 @@ mod tests {
     #[test]
     fn controlled_release_oxycodone_is_decided_by_dose_and_prolonged_release_is_not() {
         let groups = groups_of(&[
-            oxycodone("process:c1", "COMPRIMIDO DE LIBERACAO CONTROLADA", "20 MG"),
-            oxycodone("process:c2", "COMPRIMIDO DE LIBERACAO CONTROLADA", "80 MG"),
-            oxycodone("process:p1", "COMPRIMIDO DE LIBERACAO PROLONGADA", "20 MG"),
+            oxycodone(
+                "registration:c1",
+                "COMPRIMIDO DE LIBERACAO CONTROLADA",
+                "20 MG",
+            ),
+            oxycodone(
+                "registration:c2",
+                "COMPRIMIDO DE LIBERACAO CONTROLADA",
+                "80 MG",
+            ),
+            oxycodone(
+                "registration:p1",
+                "COMPRIMIDO DE LIBERACAO PROLONGADA",
+                "20 MG",
+            ),
         ]);
         let controlled = group(&groups, "dcb:5000|COMPRIMIDO DE LIBERACAO CONTROLADA");
         assert_eq!(controlled["portaria_rule"]["status"], "by_presentation");
@@ -1904,7 +1936,7 @@ mod tests {
     fn registrations_without_a_type_abstain_under_an_indeterminate_rule() {
         let mut rows = tramadol_rows();
         rows.push(medicine(
-            "process:t8",
+            "registration:t8",
             "T8",
             "cloridrato de tramadol",
             &["SOLUCAO ORAL"],
@@ -1926,7 +1958,7 @@ mod tests {
         // Lenalidomide is C3 without the thalidomide addendum: the Portaria gives no SNCR type.
         let ingredient = "lenalidomida";
         let mut rows = vec![medicine(
-            "process:rev",
+            "registration:rev",
             "REV",
             ingredient,
             &["CAPSULA DURA"],
@@ -1937,7 +1969,7 @@ mod tests {
         )];
         for id in ["a", "b"] {
             rows.push(medicine(
-                &format!("process:{id}"),
+                &format!("registration:{id}"),
                 &id.to_uppercase(),
                 ingredient,
                 &["CAPSULA DURA"],
@@ -1965,7 +1997,7 @@ mod tests {
             ])
         );
         // The chosen brand keeps its own declared type, with the warning.
-        let brand = registration(capsule, "process:rev");
+        let brand = registration(capsule, "registration:rev");
         assert_eq!(
             brand["sncr_suggestion"]["types"],
             serde_json::json!(["RCE"])
@@ -1976,10 +2008,10 @@ mod tests {
         );
         let differs = &capsule["divergences"]["sncr_types"]["differs_from_portaria"];
         assert_eq!(differs.as_array().unwrap().len(), 1);
-        assert_eq!(differs[0]["registration"], "process:rev");
+        assert_eq!(differs[0]["registration"], "registration:rev");
         // An untyped brand follows the rule.
         assert_eq!(
-            registration(capsule, "process:a")["sncr_suggestion"]["types"],
+            registration(capsule, "registration:a")["sncr_suggestion"]["types"],
             serde_json::json!([])
         );
         assert_eq!(
@@ -1993,7 +2025,7 @@ mod tests {
         let ingredient = "cloridrato de buspirona";
         let rows = [
             medicine(
-                "process:r",
+                "registration:r",
                 "R",
                 ingredient,
                 &["COMPRIMIDO"],
@@ -2003,7 +2035,7 @@ mod tests {
                 &[],
             ),
             medicine(
-                "process:n",
+                "registration:n",
                 "N",
                 ingredient,
                 &["COMPRIMIDO"],
@@ -2022,7 +2054,7 @@ mod tests {
         );
         assert_eq!(
             presentation(tablet, "5MG")["registrations"],
-            serde_json::json!(["process:n"])
+            serde_json::json!(["registration:n"])
         );
     }
 
@@ -2031,7 +2063,7 @@ mod tests {
         let rows = [
             // Retention without a list is the RET type, and RET votes as a declared type.
             medicine(
-                "process:r1",
+                "registration:r1",
                 "R1",
                 "amoxicilina",
                 &["COMPRIMIDO"],
@@ -2041,7 +2073,7 @@ mod tests {
                 &[("500 MG", "Comprimido")],
             ),
             medicine(
-                "process:r2",
+                "registration:r2",
                 "R2",
                 "amoxicilina",
                 &["COMPRIMIDO"],
@@ -2052,7 +2084,7 @@ mod tests {
             ),
             // The text prevails even where `medicines` ignores it (B1 special).
             medicine(
-                "process:f1",
+                "registration:f1",
                 "F1",
                 "fenobarbital",
                 &["COMPRIMIDO"],
@@ -2063,7 +2095,7 @@ mod tests {
             ),
             // A type published only because of the list is not a declared type.
             medicine(
-                "process:f2",
+                "registration:f2",
                 "F2",
                 "fenobarbital",
                 &["COMPRIMIDO"],
@@ -2077,7 +2109,7 @@ mod tests {
         let amoxicillin = group(&groups, "dcb:100|COMPRIMIDO");
         assert_eq!(amoxicillin["portaria_rule"]["status"], "none");
         assert_eq!(amoxicillin["portaria_rule"]["basis"], "no_rule");
-        let r1 = registration(amoxicillin, "process:r1");
+        let r1 = registration(amoxicillin, "registration:r1");
         assert_eq!(
             r1["declared_prescription_types"],
             serde_json::json!(["RET"])
@@ -2097,7 +2129,7 @@ mod tests {
         assert_eq!(amoxicillin["divergences"]["has_divergence"], false);
 
         let phenobarbital = group(&groups, "dcb:2050|COMPRIMIDO");
-        let f1 = registration(phenobarbital, "process:f1");
+        let f1 = registration(phenobarbital, "registration:f1");
         assert_eq!(
             f1["declared_prescription_types"],
             serde_json::json!(["NRB"])
@@ -2107,7 +2139,7 @@ mod tests {
             f1["sncr_suggestion"]["portaria_check"]["expected"],
             serde_json::json!(["RCE"])
         );
-        let f2 = registration(phenobarbital, "process:f2");
+        let f2 = registration(phenobarbital, "registration:f2");
         assert_eq!(f2["declared_prescription_types"], serde_json::json!([]));
         assert_eq!(f2["sncr_prescription_types"], serde_json::json!(["RCE"]));
         // The reserve gives the registration without a type the rule of the Portaria.
@@ -2136,7 +2168,7 @@ mod tests {
     fn registrations_with_several_forms_go_to_the_group_of_each_presentation() {
         let ingredient = "oxalato de escitalopram";
         let rows = [medicine(
-            "process:m",
+            "registration:m",
             "MULTI",
             ingredient,
             &["COMPRIMIDO REVESTIDO", "SOLUCAO"],
@@ -2157,7 +2189,7 @@ mod tests {
         // The presentation without a form cannot choose between the two forms.
         assert_eq!(built.summary.unassigned_presentations, 1);
         assert_eq!(
-            registration(tablet, "process:m")["unassigned_presentations"]
+            registration(tablet, "registration:m")["unassigned_presentations"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -2239,7 +2271,7 @@ mod tests {
     #[test]
     fn a_registration_without_forms_goes_to_the_unknown_form() {
         let rows = [medicine(
-            "process:u",
+            "registration:u",
             "U",
             "amoxicilina",
             &[],
@@ -2259,7 +2291,7 @@ mod tests {
     #[test]
     fn substances_without_a_dcb_match_are_keyed_by_name() {
         let rows = [medicine(
-            "process:x",
+            "registration:x",
             "X",
             "substancia rara",
             &["COMPRIMIDO"],
@@ -2280,7 +2312,7 @@ mod tests {
     #[test]
     fn inactive_registrations_and_registrations_without_ingredient_are_left_out() {
         let mut inactive = medicine(
-            "process:i",
+            "registration:i",
             "I",
             "amoxicilina",
             &["COMPRIMIDO"],
@@ -2290,11 +2322,20 @@ mod tests {
             &[],
         );
         inactive["regulatory_status"] = "Inativo".into();
-        let no_ingredient = medicine("process:n", "N", " - ", &["COMPRIMIDO"], &[], &[], &[], &[]);
+        let no_ingredient = medicine(
+            "registration:n",
+            "N",
+            " - ",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
         assert!(project(&inactive).is_none());
         assert!(project(&no_ingredient).is_none());
         let kept = project(&medicine(
-            "process:k",
+            "registration:k",
             "K",
             "amoxicilina",
             &["COMPRIMIDO"],
@@ -2335,86 +2376,118 @@ mod tests {
         assert_eq!(dose_mg(NO_CONCENTRATION), None);
     }
 
-    /// Builds one group of 20.000 registrations, each with its own concentration,
-    /// and checks that it takes linear time. A quadratic build takes minutes.
+    /// Times `build` on inputs of the small and of the large size and fails when the
+    /// time grows much faster than the size. The proof is the ratio between two
+    /// sizes on the same machine, not an absolute time, so it does not depend on the
+    /// speed or on the load of the machine: going from the small to the large size
+    /// (8 times larger) a linear build grows about 8 times and a quadratic one about
+    /// 64 times, and the limit sits at twice the linear growth. Each size keeps its
+    /// fastest run, which discards the noise of a busy machine. Returns the build of
+    /// the large size.
+    ///
+    /// The proof sees a superlinear step whose cost is comparable to the rest of the
+    /// build (the scan of every key for every member that once made a 20,000 group
+    /// take minutes). A scan of cheap comparisons, such as a linear
+    /// `member_position`, is lost in the cost of the rest and is not caught.
+    fn assert_build_grows_linearly(
+        small_size: usize,
+        large_size: usize,
+        rows_of: impl Fn(usize) -> Vec<Value>,
+    ) -> Built {
+        let limit = 2.0 * large_size as f64 / small_size as f64;
+        let rules = load_rules(repository_root()).unwrap();
+        let dcb = dcb();
+        let classifier = classifier();
+        let fastest = |size: usize, runs: usize| {
+            let inputs = rows_of(size).iter().filter_map(project).collect::<Vec<_>>();
+            let mut best = None::<(std::time::Duration, Built)>;
+            for _ in 0..runs {
+                let started = std::time::Instant::now();
+                let built = build(&inputs, &dcb, &classifier, &rules).unwrap();
+                let elapsed = started.elapsed();
+                if best.as_ref().is_none_or(|(time, _)| elapsed < *time) {
+                    best = Some((elapsed, built));
+                }
+            }
+            best.unwrap()
+        };
+        let (small, _) = fastest(small_size, 3);
+        let (large, built) = fastest(large_size, 2);
+        let growth = large.as_secs_f64() / small.as_secs_f64();
+        assert!(
+            growth < limit,
+            "{small_size} -> {large_size} items took {small:?} -> {large:?}, {growth:.1} times (limit {limit})"
+        );
+        built
+    }
+
+    /// One group with a registration per item, each with its own concentration.
     fn assert_large_group_is_built_in_linear_time(ingredient: &str, lists: &[&str]) {
-        let rows = (0..20_000)
-            .map(|index| {
-                medicine(
-                    &format!("process:{index}"),
-                    &format!("P{index}"),
-                    ingredient,
-                    &["COMPRIMIDO"],
-                    &[],
-                    lists,
-                    &[],
-                    &[(&format!("{} MG", index + 1), "Comprimido")],
-                )
-            })
-            .collect::<Vec<_>>();
-        let started = std::time::Instant::now();
-        let built = build_with(&rows);
-        let elapsed = started.elapsed();
+        let built = assert_build_grows_linearly(500, 4_000, |size| {
+            (0..size)
+                .map(|index| {
+                    medicine(
+                        &format!("registration:{index}"),
+                        &format!("P{index}"),
+                        ingredient,
+                        &["COMPRIMIDO"],
+                        &[],
+                        lists,
+                        &[],
+                        &[(&format!("{} MG", index + 1), "Comprimido")],
+                    )
+                })
+                .collect()
+        });
         assert_eq!(built.groups.len(), 1);
         assert_eq!(
             built.groups[0]["presentations"].as_array().unwrap().len(),
-            20_000
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(20),
-            "building took {elapsed:?}"
+            4_000
         );
     }
 
     #[test]
-    fn a_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+    fn a_group_of_thousands_of_registrations_is_built_in_linear_time() {
         assert_large_group_is_built_in_linear_time("amoxicilina", &[]);
     }
 
     #[test]
-    fn a_dose_group_of_twenty_thousand_registrations_is_built_in_linear_time() {
+    fn a_dose_group_of_thousands_of_registrations_is_built_in_linear_time() {
         // Covers the per-presentation vote of a dose group, whose cost is dominated
-        // by `keys_of`. A linear scan in `member_position` (about 2 x 10^8
-        // comparisons at this size) would stay under the limit, so the time limit
-        // does not protect it.
+        // by `keys_of`.
         assert_large_group_is_built_in_linear_time("cloridrato de tramadol", &["A2"]);
     }
 
     #[test]
-    fn a_registration_with_twenty_thousand_distinct_concentrations_is_built_in_linear_time() {
-        let mut offered = (0..20_000)
-            .map(|index| format!("{} MG", index + 1))
-            .collect::<Vec<_>>();
-        // Repeats, with and without padding, must not be published twice.
-        offered.push("5 MG".to_string());
-        offered.push(" 7 MG ".to_string());
-        let presentations = offered
-            .iter()
-            .map(|concentration| (concentration.as_str(), "Comprimido"))
-            .collect::<Vec<_>>();
-        let rows = [medicine(
-            "process:a",
-            "A",
-            "amoxicilina",
-            &["COMPRIMIDO"],
-            &[],
-            &[],
-            &[],
-            &presentations,
-        )];
-        let started = std::time::Instant::now();
-        let built = build_with(&rows);
-        let elapsed = started.elapsed();
+    fn a_registration_with_thousands_of_distinct_concentrations_is_built_in_linear_time() {
+        let built = assert_build_grows_linearly(1_000, 8_000, |size| {
+            let mut offered = (0..size)
+                .map(|index| format!("{} MG", index + 1))
+                .collect::<Vec<_>>();
+            // Repeats, with and without padding, must not be published twice.
+            offered.push("5 MG".to_string());
+            offered.push(" 7 MG ".to_string());
+            let presentations = offered
+                .iter()
+                .map(|concentration| (concentration.as_str(), "Comprimido"))
+                .collect::<Vec<_>>();
+            vec![medicine(
+                "registration:a",
+                "A",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &presentations,
+            )]
+        });
         let published = built.groups[0]["registrations"][0]["concentrations"]
             .as_array()
             .unwrap();
-        assert_eq!(published.len(), 20_000);
+        assert_eq!(published.len(), 8_000);
         assert_eq!(published[0], "1 MG");
-        assert_eq!(published[19_999], "20000 MG");
-        assert!(
-            elapsed < std::time::Duration::from_secs(20),
-            "building took {elapsed:?}"
-        );
+        assert_eq!(published[7_999], "8000 MG");
     }
 
     #[test]
@@ -2422,7 +2495,7 @@ mod tests {
         let rules = load_rules(repository_root()).unwrap();
         let rows = [
             medicine(
-                "process:m",
+                "registration:m",
                 "M",
                 "morfina",
                 &["COMPRIMIDO"],
@@ -2432,7 +2505,7 @@ mod tests {
                 &[],
             ),
             medicine(
-                "process:p",
+                "registration:p",
                 "P",
                 "paracetamol",
                 &["COMPRIMIDO"],
@@ -2472,7 +2545,7 @@ mod tests {
     #[test]
     fn registrations_with_listed_lists_that_differ_from_the_group_are_reported() {
         let rows = [medicine(
-            "process:l",
+            "registration:l",
             "L",
             "oxalato de escitalopram",
             &["COMPRIMIDO"],
@@ -2484,7 +2557,7 @@ mod tests {
         let groups = groups_of(&rows);
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO");
         let divergent = &tablet["divergences"]["portaria_344_lists"]["divergent"];
-        assert_eq!(divergent[0]["registration"], "process:l");
+        assert_eq!(divergent[0]["registration"], "registration:l");
         assert_eq!(divergent[0]["indicated"], serde_json::json!(["A1", "C1"]));
         assert_eq!(divergent[0]["expected"], serde_json::json!(["C1"]));
         assert_eq!(tablet["divergences"]["has_divergence"], true);
@@ -2505,7 +2578,7 @@ mod tests {
             )
         };
         let groups = groups_of(&[codeine(
-            "process:h",
+            "registration:h",
             "fosfato de codeína hemi-hidratado; fosfato de codeína",
         )]);
         // The grouping still keeps the two DCB denominations apart.
@@ -2521,7 +2594,7 @@ mod tests {
         assert_eq!(high["types"], serde_json::json!(["NRA"]));
 
         // A real association of two substances stays undecided.
-        let groups = groups_of(&[codeine("process:a", "fosfato de codeína; paracetamol")]);
+        let groups = groups_of(&[codeine("registration:a", "fosfato de codeína; paracetamol")]);
         let low =
             &presentation(group(&groups, "dcb:2557+dcb:2900|COMPRIMIDO"), "30MG")["portaria_rule"];
         assert_eq!(low["status"], "indeterminate");
@@ -2530,7 +2603,7 @@ mod tests {
     #[test]
     fn one_substance_spelled_two_ways_in_a_registration_is_a_single_substance() {
         let rows = [medicine(
-            "process:s",
+            "registration:s",
             "S",
             "cloridrato de buspirona; CLORIDRATO DE BUSPIRONA",
             &["COMPRIMIDO"],

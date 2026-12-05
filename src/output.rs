@@ -42,6 +42,29 @@ pub fn write_batches(
     Ok(count)
 }
 
+/// Removes the `batch-*.json` files of a folder that is no longer written, and
+/// the folder too when nothing else is left in it. A folder that does not exist
+/// is left alone (and is not created).
+pub fn remove_stale_batches(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("batch-") && name.ends_with(".json"))
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    if fs::read_dir(dir)?.next().is_none() {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
 fn clear_batches(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dir)?;
     for entry in fs::read_dir(dir)? {
@@ -312,5 +335,35 @@ mod tests {
         assert!(error.to_string().contains("Unknown"));
         assert!(parent.join("batch-000001.json").exists());
         assert_eq!(fs::read_dir(parent.join("inativos")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stale_batches_are_removed_with_their_folder_once_it_is_empty() {
+        let root = TestDirectory::new();
+        let dir = root.0.join("medicines/inativos");
+        // Nothing there is nothing to do, and no folder is created.
+        remove_stale_batches(&dir).unwrap();
+        assert!(!dir.exists());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("batch-000001.json"), b"[]").unwrap();
+        fs::write(dir.join("batch-000002.json"), b"[]").unwrap();
+        remove_stale_batches(&dir).unwrap();
+        assert!(!dir.exists());
+        // The parent is not touched.
+        assert!(root.0.join("medicines").exists());
+    }
+
+    #[test]
+    fn stale_batches_removal_keeps_what_is_not_a_batch() {
+        let root = TestDirectory::new();
+        let dir = root.0.join("medicines/inativos");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("batch-000001.json"), b"[]").unwrap();
+        fs::write(dir.join("notes.json"), b"{}").unwrap();
+        fs::write(dir.join("batch-000002.json.tmp"), b"[").unwrap();
+        remove_stale_batches(&dir).unwrap();
+        assert!(!dir.join("batch-000001.json").exists());
+        assert!(dir.join("notes.json").exists());
+        assert!(dir.join("batch-000002.json.tmp").exists());
     }
 }
