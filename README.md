@@ -11,7 +11,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **Produtos farmacêuticos veterinários:** catálogo público do MAPA exportado do painel Qlik Sense.
 - **Biomarcadores:** definições, códigos LOINC, unidades, faixas de referência e bibliografia do fhir-brasil.
 - **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
-- **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), com as apresentações por concentração, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344.
+- **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), organizado para a tela de prescrição: resumo, doses, embalagens (quantidade e unidade lidas da descrição) e ofertas com preço, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344.
 
 O arquivo bruto da lista DCB vigente é preservado em `sources/` e registrado nos controles de download. A DCB só é lida como XLSX, o formato que a Anvisa publica; um arquivo em outro formato (`.xls`, `.ods`, uma página HTML) falha com "formato não suportado (esperado XLSX)". O link da planilha é escolhido só entre os `.xlsx` do item vigente: se a Anvisa publicar só `.xls`, a DCB falha com "não apresentou planilha XLSX", em vez de baixar um arquivo que não seria lido.
 
@@ -117,11 +117,25 @@ As apresentações (preços CMED) de um registro são distribuídas pelos grupos
 1. A forma da apresentação é uma das formas do registro: vale esse grupo.
 2. A forma da apresentação não consta do registro: se for compatível por prefixo com uma única forma do registro (`CAPSULA` e `CAPSULA DURA`), vale a forma do registro; senão, a forma própria da apresentação cria (ou entra em) um grupo, e o registro passa a integrá-lo.
 3. A apresentação não tem forma: vale a forma única do registro; se o registro não declara forma e as apresentações trazem uma só forma, vale essa; se não há forma em lugar nenhum, a apresentação vai para `NAO INFORMADA`, o grupo do próprio registro.
-4. Apresentação sem forma em registro com várias formas (declaradas ou, sem declaração, próprias das apresentações) não escolhe entre elas: fica fora dos grupos e aparece em `unassigned_presentations` do registro (lista das descrições, repetida em todos os grupos do registro). Registro sem apresentações entra no grupo com `presentations: []`. Kits (pó e diluente com formas separadas) entram em dois grupos.
+4. Apresentação sem forma em registro com várias formas (declaradas ou, sem declaração, próprias das apresentações) não escolhe entre elas: fica fora dos grupos e aparece em `audit.brands[].unassigned_presentations` do registro (lista das descrições, repetida em todos os grupos do registro). Registro sem apresentações entra no grupo, e a marca (`brands[]`) fica com `doses: []`; grupo sem nenhuma apresentação tem `doses: []`. Kits (pó e diluente com formas separadas) entram em dois grupos.
 
-Dentro do grupo, as apresentações são agrupadas por concentração: `concentration_key` é o texto da concentração em maiúsculas e sem espaços (`20  MG` e `20 MG` viram `20MG`), e `concentration` mostra o primeiro texto original. A ordem é natural (`5MG` antes de `10MG`), e `SEM CONCENTRACAO` fica por último. Cada apresentação lista os registros que a oferecem (`registrations`) e os itens (EAN, GGREM, descrição e os preços PMC).
+Dentro do grupo, as apresentações são agrupadas em **doses** por concentração: `concentration_key` é o texto da concentração em maiúsculas e sem espaços (`20  MG` e `20 MG` viram `20MG`), e `concentration` mostra o primeiro texto original. Um ponto depois de um dígito e antes de um ou dois dígitos é separador decimal e vira vírgula na chave (`2.5 MG/ML` e `2,5 MG/ML` são a mesma dose, `2,5MG/ML`); antes de exatamente três dígitos é separador de milhar e fica (`1.000 MG`); qualquer outro ponto fica como veio. Limite: uma casa decimal escrita com três dígitos (`0.333 MG/ML`) fica com o ponto. A ordem é natural (`5MG` antes de `10MG`), e `SEM CONCENTRACAO` fica por último. Cada dose lista os registros que a oferecem (`registrations`) e as embalagens (`packages`); cada embalagem, as ofertas (EAN, GGREM, descrição e os preços PMC).
+
+**Embalagem.** A quantidade e a unidade vêm da `description` da apresentação (texto da lista PMC), lida em tokens, sem inferência (`src/package.rs`, com as tabelas `package_containers` e `package_units` de `references/clinical_medicines.json`). A leitura começa no primeiro `CT` ou `CX` (sem eles, no primeiro código de recipiente, com o número logo antes dele) e para no primeiro `+`: o que vem depois é acessório, diluente ou o resto de um kit.
+
+- `CT 4 FA`, `CT 2 X SER` e `CX 10 EST X 03 AMP` contam recipientes (`containers`: 4, 2 e 30); `CT X 3 CAR` também.
+- `X 0,5 ML` é a quantidade por recipiente e a unidade (`mL`, `L`, `g`, `mg`, `kg`, `dose`, `acionamento`, `jato`); `X 30`, sem palavra de unidade (ou antes de `(`), são 30 `unidade`s. Uma palavra desconhecida depois de `X n` não conta nada.
+- Sem `X n`, uma contagem explícita de recipientes sem nenhum outro número depois (`CX 25 FA VD INC`) vale essa contagem em unidades (25).
+- Todo o resto fica **sem número**, e `containers`, `quantity`, `unit`, `total` e `label` são `null`: kit (`X 28 + 14`), quantidade só depois do `+`, número colado a uma palavra, recipiente sem contagem e sem quantidade (`CT FA VD TRANS`), descrição sem recipiente, contagem acima de 100.000 e número com mais de 12 dígitos. O texto `EMB HOSP` da descrição não conta; o log traz o total de ofertas sem número e o motivo.
+- A unidade vem do texto, não da forma: o pó para suspensão sai em `mL` (o volume reconstituído) e o granulado, em `g`.
+
+A **identidade** da embalagem dentro da dose (`packages[].key`) é: em unidades, o total (`30UN`; `CT 2 BL X 15` e `CT BL X 30` são a mesma embalagem, com `containers` 1 e `quantity` 30); nas outras unidades, recipientes × quantidade (`4X0,5ML`; `4 × 0,5 mL` e `1 × 2 mL` são embalagens diferentes); sem número, `SEM QUANTIDADE`. O tipo do recipiente não entra: seringa preenchida e frasco-ampola com a mesma quantidade ficam na mesma embalagem, e a `description` de cada oferta os distingue. A restrição hospitalar entra: a chave ganha o sufixo `|HOSPITALAR` (`hospital_restricted: true`) ou `|HOSPITALAR DESCONHECIDO` (`null`), de modo que o mesmo `label` pode aparecer duas vezes na dose (`60UN` e `60UN|HOSPITALAR`) e filtrar as embalagens hospitalares filtra exatamente as ofertas hospitalares. `hospital_restricted` vem só da coluna `RESTRIÇÃO HOSPITALAR` da lista PMC. As embalagens saem na ordem: com número antes das sem número; por unidade (`unidade`, `mL`, `L`, `g`, `mg`, `kg`, `dose`, `acionamento`, `jato`), por `total` e por `containers`; e a não hospitalar antes da hospitalar. Uma tabela de recipientes ou de unidades nova muda as embalagens (não a `key` do grupo) e entra no CHANGELOG.
+
+**`form_label`** é o texto original da forma, com acento (`Solução Injetável`), e `null` em `NAO INFORMADA`. Entre todos os textos de forma do catálogo (da apresentação e do registro) que a forma canônica do grupo lê, vale o de caixa mista mais frequente (empate: a ordem do texto); sem texto de caixa mista, o mais frequente em maiúsculas, como veio (`PO INJETAVEL`). A caixa e a abreviação (`p/`) são as da fonte; a aplicação pode mudá-las.
 
 ### Estrutura de um grupo
+
+O grupo serve a tela de prescrição sem cálculo: título (`name` e `form_label`), resumo, doses, embalagens e ofertas, e as marcas para a prescrição por marca. Os dados de conferência (regra da Portaria, votos, divergências) ficam em `audit` (ADR 0007).
 
 O exemplo abaixo é ilustrativo e não é JSON válido: `…`, `{}` e `"..."` abreviam conteúdo. Os formatos dos objetos abreviados estão descritos depois do exemplo.
 
@@ -133,37 +147,53 @@ O exemplo abaixo é ilustrativo e não é JSON válido: `…`, `{}` e `"..."` ab
   "substances": [{"dcb_number": "3513", "name": "…", "cas": "…", "classification": "IFA",
                   "match": "exact", "source_names": ["…"], "portaria_344_lists": ["C1"]}],
   "portaria_344_lists": ["C1"],
-  "portaria_rule": {"status": "resolved", "types": ["RCE"], "candidate_types": ["RCE"],
-                    "basis": "portaria_344_list", "rules": ["C1"]},
-  "sncr_suggestion": {"status": "resolved", "types": ["RCE"], "basis": "registrations_portaria_tiebreak", "...": "..."},
-  "presentations": [{"concentration": "10 MG", "concentration_key": "10MG", "portaria_rule": {},
-                     "sncr_suggestion": {}, "registrations": ["registration:…"], "items": [{}]}],
-  "registrations": [{"source_identifier": "registration:…", "name": "…", "manufacturer": "…",
-                     "regulatory_category": "…", "tarja": [], "declared_prescription_types": [],
-                     "sncr_prescription_types": [], "sncr_suggestion": {}, "concentrations": ["10 MG"],
-                     "unassigned_presentations": []}],
-  "divergences": {"has_divergence": true, "sncr_types": {}, "portaria_344_lists": {}}
+  "summary": {"manufacturers": ["…"], "doses": ["10 MG", "20 MG"], "tarjas": ["Vermelha"],
+              "sncr_suggestion": {"status": "resolved", "types": ["RCE"], "candidate_types": ["RCE"],
+                                  "basis": "registrations_portaria_tiebreak", "portaria_check": {}}},
+  "doses": [{"concentration": "10 MG", "concentration_key": "10MG", "registrations": ["registration:…"],
+             "sncr_suggestion": {},
+             "packages": [{"key": "30UN", "containers": 1, "quantity": 30, "unit": "unidade", "total": 30,
+                           "label": "30 unidades", "hospital_restricted": false,
+                           "offers": [{"registration": "registration:…", "brand": "…", "manufacturer": "…",
+                                       "registration_number": "…", "ean": "…", "ggrem": "…",
+                                       "description": "…", "expanded_description": "…",
+                                       "physical_form": "…", "hospital_restricted": false, "pmc": {}}]}]}],
+  "brands": [{"source_identifier": "registration:…", "name": "…", "manufacturer": "…",
+              "regulatory_category": "…", "tarja": [], "sncr_suggestion": {},
+              "doses": [{"concentration_key": "10MG", "sncr_suggestion": {}, "packages": ["30UN"]}]}],
+  "audit": {"portaria_rule": {}, "sncr_suggestion": {"rules": ["C1"], "votes": [], "counts": {}},
+            "doses": [{"concentration_key": "10MG", "portaria_rule": {}, "sncr_suggestion": {}}],
+            "brands": [{"source_identifier": "registration:…", "declared_prescription_types": [],
+                        "sncr_prescription_types": [], "portaria_344_lists": [],
+                        "sncr_suggestion": {}, "unassigned_presentations": []}],
+            "divergences": {"has_divergence": true, "sncr_types": {}, "portaria_344_lists": {}}}
 }
 ```
 
-`registrations[]` permite buscar por marca (`name`), fabricante e categoria (referência, genérico, similar). As listas 344 do grupo são a união, por substância, das listas da linha DCB e do casamento nominal da substância com a Portaria 344; não vêm de `portaria_344_lists` dos registros, que podem ter sido definidas pela receita.
+`brands[]` permite buscar por marca (`name`), fabricante e categoria (referência, genérico, similar). As listas 344 do grupo são a união, por substância, das listas da linha DCB e do casamento nominal da substância com a Portaria 344; não vêm de `portaria_344_lists` dos registros, que podem ter sido definidas pela receita.
 
 Formatos dos objetos abreviados no exemplo:
 
-- `registrations[]` traz, além dos campos do exemplo, `regulatory_identifier`, `manufacturer_cnpj`, `reference`, `therapeutic_classes`, `regulatory_restrictions` (textos de restrição) e `portaria_344_lists` (as listas do próprio registro, só para conferência). Os campos `manufacturer`, `regulatory_category`, `tarja` e `sncr_prescription_types` vêm de `medicines` sem alteração.
-- `presentations[].items[]` traz uma linha por apresentação do registro (CMED): `registration` (`source_identifier`), `registration_number`, `ean`, `ggrem`, `description`, `expanded_description`, `physical_form`, `hospital_restricted` e `pmc`. `hospital_restricted` é booleano (`true` para `Sim` e `false` para `Não` na lista da CMED) e `null` quando a lista não o informa; vem de `medicines` sem conversão. `pmc` é o mesmo objeto de `medicines` (as 26 chaves de preço, abaixo); `maximum_price` deixou de existir.
-- `portaria_rule` e `sncr_suggestion`: ver "Sugestão de tipo de receita". Ambos têm `status`, `types`, `candidate_types`, `basis` e `rules`; `votes` e `counts` existem na `sncr_suggestion` do grupo e da apresentação; `portaria_check` existe quando a sugestão vem do cadastro.
+- `summary`: `manufacturers` (nomes distintos dos fabricantes das marcas, ordenados; a tela mostra o tamanho da lista), `doses` (os `doses[].concentration`, na ordem de `doses[]`; `[]` sem oferta), `tarjas` (a união ordenada e sem repetição das `tarja` das marcas, `[]` quando nenhuma marca tem tarja; a regra de exibição fica com a aplicação) e `sncr_suggestion` (a decisão do grupo, "qualquer fabricante").
+- `doses[]`: `concentration`, `concentration_key`, `registrations`, `sncr_suggestion` (a decisão de "qualquer fabricante" nesta dose) e `packages[]`.
+- `doses[].packages[]`: `key`, `containers`, `quantity`, `unit`, `total`, `label`, `hospital_restricted` e `offers[]`, como em "Forma e apresentações". `quantity` e `total` são números JSON (inteiro sem parte fracionária, `0.5` com fração); a conta é feita em decimal exato. `label` é o texto para a tela: `30 unidades` (`1 unidade`), `0,5 mL`, `4 × 0,5 mL`, `120 doses`.
+- `offers[]` traz uma linha por apresentação do registro (CMED): `registration` (`source_identifier`), `brand` (o `name` da marca), `manufacturer`, `registration_number`, `ean`, `ggrem`, `description`, `expanded_description`, `physical_form`, `hospital_restricted` e `pmc`. `hospital_restricted` é booleano (`true` para `Sim` e `false` para `Não` na lista da CMED) e `null` quando a lista não o informa; vem de `medicines` sem conversão. `pmc` é o mesmo objeto de `medicines` (as 26 chaves de preço em centavos inteiros, abaixo), ou `null`; `maximum_price` deixou de existir.
+- `brands[]` traz `source_identifier`, `regulatory_identifier`, `name`, `manufacturer`, `manufacturer_cnpj`, `reference`, `regulatory_category`, `tarja`, `therapeutic_classes` e `regulatory_restrictions` (textos de restrição), que vêm de `medicines` sem alteração; `sncr_suggestion` (a decisão da marca escolhida) e `doses[]`: as doses que a marca oferece (`concentration_key`), cada uma com a `sncr_suggestion` da marca naquela dose e `packages`, as `key` das embalagens da dose que têm oferta da marca. Marca sem oferta tem `doses: []`.
+- `audit`: `portaria_rule` (a regra da Portaria do grupo); `sncr_suggestion` (a evidência do grupo: `rules`, `votes` e `counts`); `doses[]` (`concentration_key`, `portaria_rule` e `sncr_suggestion`, a evidência da dose, na ordem de `doses[]`); `brands[]` (`source_identifier`, `declared_prescription_types`, `sncr_prescription_types`, `portaria_344_lists` (as listas do próprio registro, só para conferência), `sncr_suggestion` (a evidência da marca) e `unassigned_presentations`, na ordem de `brands[]`); e `divergences`.
+- `sncr_suggestion` fora de `audit` (a decisão): `status`, `types`, `candidate_types`, `basis` e, quando a sugestão vem do cadastro, `portaria_check`. Dentro de `audit` (a evidência): `rules` e, no grupo, na dose e na marca votados, `votes` e `counts`. A decisão e a evidência juntas são o objeto de sugestão inteiro; `audit.portaria_rule` e `audit.doses[].portaria_rule` têm os dois (`status`, `types`, `candidate_types`, `basis` e `rules`).
 - `votes[]`: `{types, count, declared, portaria_fallback, matches_portaria}`.
 - `portaria_check`: `{result, expected, candidate_types, rules}`, em que `expected` é o tipo resolvido pela regra da Portaria do escopo.
-- `divergences.sncr_types.differs_from_portaria[]`: `{registration, indicated, expected, candidate_types, rules}`; `divergences.portaria_344_lists.divergent[]`: `{registration, indicated, expected}`; `divergences.sncr_types.indicated[]`: `{types, count, registrations}`.
+- `audit.divergences.sncr_types.differs_from_portaria[]`: `{registration, indicated, expected, candidate_types, rules}`; `audit.divergences.portaria_344_lists.divergent[]`: `{registration, indicated, expected}`; `audit.divergences.sncr_types.indicated[]`: `{types, count, registrations}`.
 
 ### Sugestão de tipo de receita
 
 O tipo sugerido segue primeiro o que o cadastro de cada registro informa, e a Portaria 344 é desempate e reserva.
 
-**Tipo declarado no cadastro (`declared_prescription_types`).** Só o tipo explícito do texto de restrição do registro conta: `Notificação de Receita A/B/B2` (`NRA`, `NRB`, `NRB2`) e `Receita de Controle Especial` (`RCE`). "Retenção de receita" vale `RET` somente quando o grupo não tem lista 344; em grupo com lista, não é tipo e o registro fica sem tipo declarado. O `sncr_prescription_types` de `medicines`, que sem texto explícito deriva o tipo das listas do próprio registro, aparece em `registrations[]` só para auditoria e não vota. O texto vale mesmo onde `medicines` o ignora (C2, C3, C5 e B1 de fenobarbital), de modo que o declarado pode diferir do publicado em `medicines`.
+Nesta seção, "apresentação" é a dose do grupo (`doses[]`, que antes se chamava `presentations[]`), "registro" e "marca" são `brands[]`, e a regra, os votos e as contagens ficam em `audit`; a decisão que a tela lê fica em `summary`, `doses[]` e `brands[]` (ver "Estrutura de um grupo").
 
-**Regra da Portaria (`portaria_rule`).** Calculada só pelas substâncias (nunca pelo texto): A1, A2 e A3 dão `NRA`; B1, `NRB` (`RCE` para fenobarbital, metilfenobarbital, barbital, barbexaclona e perampanel); B2, `NRB2`; C1, `RCE`; C2, `NRR` e C5, `RCE` dependem da via, lida só da forma farmacêutica: forma sistêmica (oral, injetável, cápsula, comprimido) dá o tipo; forma tópica (creme, gel, pomada, dermatológica) resolve para nenhum tipo (`types: []`); sem evidência de via, a regra fica `indeterminate`, com o tipo como candidato; C3, nenhum tipo, exceto talidomida, `NRT`. Listas sem tipo SNCR (C4, precursores etc.) resolvem para nenhum tipo (`resolved` com `types: []`), diferente de `none`, que significa que nenhuma lista se aplica. Adendos que dependem de dose ou formulação (tabela abaixo) são resolvidos por apresentação, só em substância única e com a concentração `MG`, `G` ou `MCG` por unidade; os limiares de tramadol, codeína e afins, dextropropoxifeno e nalbufina exigem também forma unitária, e o da oxicodona de liberação controlada (40 mg) não checa a forma unitária; senão ficam `indeterminate`, com os tipos candidatos `NRA` e `RCE`. Quando há apresentações, o grupo fica `by_presentation` e cada apresentação traz a sua regra; sem nenhuma apresentação, vale o parágrafo "Eleitorado por escopo".
+**Tipo declarado no cadastro (`audit.brands[].declared_prescription_types`).** Só o tipo explícito do texto de restrição do registro conta: `Notificação de Receita A/B/B2` (`NRA`, `NRB`, `NRB2`) e `Receita de Controle Especial` (`RCE`). "Retenção de receita" vale `RET` somente quando o grupo não tem lista 344; em grupo com lista, não é tipo e o registro fica sem tipo declarado. O `sncr_prescription_types` de `medicines`, que sem texto explícito deriva o tipo das listas do próprio registro, aparece em `audit.brands[]` só para auditoria e não vota. O texto vale mesmo onde `medicines` o ignora (C2, C3, C5 e B1 de fenobarbital), de modo que o declarado pode diferir do publicado em `medicines`.
+
+**Regra da Portaria (`audit.portaria_rule`, e `audit.doses[].portaria_rule` em cada dose).** Calculada só pelas substâncias (nunca pelo texto): A1, A2 e A3 dão `NRA`; B1, `NRB` (`RCE` para fenobarbital, metilfenobarbital, barbital, barbexaclona e perampanel); B2, `NRB2`; C1, `RCE`; C2, `NRR` e C5, `RCE` dependem da via, lida só da forma farmacêutica: forma sistêmica (oral, injetável, cápsula, comprimido) dá o tipo; forma tópica (creme, gel, pomada, dermatológica) resolve para nenhum tipo (`types: []`); sem evidência de via, a regra fica `indeterminate`, com o tipo como candidato; C3, nenhum tipo, exceto talidomida, `NRT`. Listas sem tipo SNCR (C4, precursores etc.) resolvem para nenhum tipo (`resolved` com `types: []`), diferente de `none`, que significa que nenhuma lista se aplica. Adendos que dependem de dose ou formulação (tabela abaixo) são resolvidos por apresentação, só em substância única e com a concentração `MG`, `G` ou `MCG` por unidade; os limiares de tramadol, codeína e afins, dextropropoxifeno e nalbufina exigem também forma unitária, e o da oxicodona de liberação controlada (40 mg) não checa a forma unitária; senão ficam `indeterminate`, com os tipos candidatos `NRA` e `RCE`. Quando há apresentações, o grupo fica `by_presentation` e cada apresentação traz a sua regra; sem nenhuma apresentação, vale o parágrafo "Eleitorado por escopo".
 
 | Adendo | Substâncias | Condição | Resultado | Condição da norma que o código não verifica |
 |---|---|---|---|---|
@@ -189,13 +219,13 @@ Os limiares são inclusivos. Em associação (mais de uma substância distinta; 
 
 **Votação em "qualquer fabricante".** No grupo e na apresentação, cada registro com tipo declarado vota uma vez, e a opção é o conjunto inteiro de tipos (`["NRB","RCE"]` é uma opção própria). O registro sem tipo declarado vota com a reserva da Portaria, isto é, com o que a regra do escopo daria a ele. Se a regra está resolvida, a reserva é o seu tipo; se está resolvida sem tipo SNCR (C4, C3 sem talidomida, C2 e C5 tópicos, precursores), a reserva é a opção `[]`, "sem receita especial"; se não está resolvida (indeterminada, por apresentação ou sem lista), ele se abstém. `votes[].declared` conta os votos de cadastro e `votes[].portaria_fallback`, os votos pela reserva. A opção `[]` só aparece em `votes` como voto pela reserva (`declared: 0`): nenhum registro declara `[]`. Sem nenhum voto declarado, vale a própria regra da Portaria. Com uma única opção, há unanimidade. Com várias, vence a que coincide com a Portaria; sem coincidência, vence a maioria; empate na maior contagem dá `indeterminate`, com as opções empatadas em `candidate_types` (não há desempate arbitrário). Como o registro sem tipo vota com a Portaria, com regra resolvida (com ou sem tipo) um único cadastro contra a Portaria não decide o grupo: o grupo e as apresentações seguem a Portaria, e o cadastro divergente aparece como aviso no registro. Por exemplo, na lenalidomida em cápsula (C3, sem tipo SNCR) um cadastro declara `RCE`, mas o grupo sugere `[]`. O consumidor deve tratar `types: []` com `status: "resolved"` como sugestão válida ("sem receita especial"), e não como ausência de dado.
 
-**Eleitorado por escopo.** O grupo vota com todos os seus registros. Sem regra de dose, a apresentação herda a sugestão do grupo (o tipo do cadastro é do registro, não da concentração, e a cobertura de apresentações é parcial). Com regra de dose, cada apresentação vota só com os registros que a oferecem, usando a regra de dose da apresentação, e a sugestão do grupo é `by_presentation`, com `candidate_types` e, só como informação, os votos declarados de todos os registros. Registros sem apresentações num grupo com regra de dose não votam em nenhuma apresentação; aparecem em `divergences.sncr_types.indicated` e nos `votes` do grupo. Grupo com regra de dose e sem nenhuma apresentação não é `by_presentation` (não há apresentação a escolher): vota como grupo sem regra de dose, com todos os registros; se nenhum registro declara tipo, a sugestão é a própria regra, `indeterminate` com os tipos candidatos da regra (`basis: "portaria_344_dose"`).
+**Eleitorado por escopo.** O grupo vota com todos os seus registros. Sem regra de dose, a apresentação herda a sugestão do grupo (o tipo do cadastro é do registro, não da concentração, e a cobertura de apresentações é parcial). Com regra de dose, cada apresentação vota só com os registros que a oferecem, usando a regra de dose da apresentação, e a sugestão do grupo é `by_presentation`, com `candidate_types` e, só como informação, os votos declarados de todos os registros. Registros sem apresentações num grupo com regra de dose não votam em nenhuma apresentação; aparecem em `audit.divergences.sncr_types.indicated` e nos `votes` de `audit.sncr_suggestion` do grupo. Grupo com regra de dose e sem nenhuma apresentação não é `by_presentation` (não há apresentação a escolher): vota como grupo sem regra de dose, com todos os registros; se nenhum registro declara tipo, a sugestão é a própria regra, `indeterminate` com os tipos candidatos da regra (`basis: "portaria_344_dose"`).
 
-**Marca escolhida.** A sugestão de `registrations[].sncr_suggestion` depende de o registro declarar tipo e de o grupo ter regra de dose:
+**Marca escolhida.** A sugestão de `brands[].sncr_suggestion` depende de o registro declarar tipo e de o grupo ter regra de dose:
 
 - Tipo declarado: a sugestão é o tipo do registro (`basis: "registration"`), mesmo em grupo de dose.
 - Cadastro vazio em grupo sem regra de dose: a sugestão é a reserva da Portaria (a regra do grupo).
-- Cadastro vazio em grupo com regra de dose: o registro que oferece apresentações fica `status: "by_presentation"`, e o consumidor deve esperar a escolha da apresentação e então usar a `portaria_rule` dela (`presentations[].portaria_rule`, localizada por `presentations[].registrations`). O registro sem nenhuma apresentação no grupo não tem como resolver por dose e fica `indeterminate`, com os tipos candidatos da regra do grupo; o médico escolhe entre eles.
+- Cadastro vazio em grupo com regra de dose: o registro que oferece apresentações fica `status: "by_presentation"`, e o consumidor deve esperar a escolha da apresentação e então usar a regra da Portaria dela, que `brands[].doses[].sncr_suggestion` já traz para cada dose que a marca oferece (a mesma de `audit.doses[].portaria_rule`). O registro sem nenhuma apresentação no grupo não tem como resolver por dose e fica `indeterminate`, com os tipos candidatos da regra do grupo; o médico escolhe entre eles.
 
 **Aviso (`portaria_check`).** Toda sugestão baseada no cadastro (registro, grupo e apresentação) compara os tipos sugeridos com a regra da Portaria do escopo, sem mudar a sugestão: `agrees`; `differs` (é o aviso que a interface deve mostrar, por exemplo Ansitec `NRA` contra a lista C1, que indica `RCE`); `compatible` (regra indeterminada que contém o tipo); `not_applicable` (sem lista 344) e `not_comparable` (empate).
 
@@ -210,13 +240,13 @@ Os limiares são inclusivos. Em associação (mais de uma substância distinta; 
 | `portaria_344_dose` | Vale o adendo de dose ou formulação da Portaria (ou depende da apresentação); também vale para o grupo de dose sem apresentação, quando nenhum registro declara tipo (regra do grupo, `indeterminate`). |
 | `no_rule` | Nenhum registro declara tipo e nenhuma lista 344 se aplica. |
 
-`status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`; dentro de `resolved`, `types: []` é a sugestão "sem receita especial" (regra sem tipo SNCR, como C4, ou voto dos registros sem tipo pela reserva `[]`), e não ausência de dado. `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem no grupo e na apresentação, não no registro.
+`status` é `resolved`, `indeterminate`, `by_presentation` ou `none`. `types` fica vazio fora de `resolved`; dentro de `resolved`, `types: []` é a sugestão "sem receita especial" (regra sem tipo SNCR, como C4, ou voto dos registros sem tipo pela reserva `[]`), e não ausência de dado. `candidate_types` traz as opções quando há dúvida. `rules` lista as listas e os adendos da Portaria do escopo. `votes` e `counts` (`registrations`, `with_type`, `without_type`, `portaria_fallback`) existem na evidência (`audit`) do grupo e da dose, e na da marca só quando ela é votada; ver "Estrutura de um grupo".
 
-Uso pelo sistema de prescrição: a busca por marca indexa `registrations[].name`. Em "qualquer fabricante", depois de escolhida a apresentação, vale `presentations[].sncr_suggestion` (antes disso, a do grupo é uma prévia). Para uma marca específica, as apresentações são filtradas por `presentations[].registrations` e vale `registrations[].sncr_suggestion`; quando ela é `by_presentation` (marca sem tipo declarado em grupo de dose), vale a `presentations[].portaria_rule` da apresentação escolhida, e `indeterminate` pede a escolha do médico.
+Uso pelo sistema de prescrição: a busca por marca indexa `brands[].name`. Em "qualquer fabricante", depois de escolhida a dose, vale `doses[].sncr_suggestion` (antes disso, `summary.sncr_suggestion` do grupo é uma prévia). Para uma marca específica, as doses são filtradas por `doses[].registrations` e vale `brands[].sncr_suggestion`; depois de escolhida a dose, vale `brands[].doses[].sncr_suggestion` dessa marca, que já traz a regra da dose quando a marca é `by_presentation` (marca sem tipo declarado em grupo de dose), e `indeterminate` pede a escolha do médico. A tela não precisa de `audit`, que serve à explicação e à conferência.
 
 ### Divergências
 
-As divergências ficam dentro de cada grupo (`divergences`); não há arquivo separado.
+As divergências ficam dentro de cada grupo (`audit.divergences`); não há arquivo separado.
 
 - `sncr_types.indicated`: distribuição de `declared_prescription_types` com contagem e registros, incluindo `[]` (cadastro vazio).
 - `sncr_types.registrations_disagree` ("registros divergem entre si"): algum escopo votado tem mais de uma opção entre os votos declarados. Um cadastro contra a reserva da Portaria não é isso.
@@ -234,11 +264,35 @@ As divergências ficam dentro de cada grupo (`divergences`); não há arquivo se
 - O limite de dose é comparado com o valor declarado, sem converter o sal em base.
 - Sal e base são denominações distintas, e hidratos com número DCB próprio ficam em grupos separados. Na regra de dose, porém, o hidrato ou a forma anidra e a forma sem qualificador do mesmo sal contam como uma substância (a chave `key` e o `id` não mudam). Limite: isso não vale para sais escritos "de sódio" ou "de potássio" (`diclofenaco de sódio hidratado` e `diclofenaco de sódio`): o grupo segue como associação, `indeterminate`, o erro conservador de antes.
 - Grafias de forma distintas ficam em grupos separados.
-- A cobertura de apresentações é parcial: muitos registros ativos não têm preços CMED e entram só em `registrations`.
+- A cobertura de apresentações é parcial: muitos registros ativos não têm preços CMED e entram só em `brands`, com `doses: []`.
+
+### Migração do formato (master `d95dca8`)
+
+O formato do grupo mudou de forma incompatível (ADR 0007). O catálogo `clinical_medicines` ainda não saiu numa versão publicada (só existe em Unreleased), então a mudança não tem versão nova; a tabela serve a quem leu o output do master `d95dca8`. A `key` e o `id` dos grupos não mudam; muda só a `concentration_key` de 3 doses (ponto e vírgula, acima).
+
+| Antes | Depois |
+|---|---|
+| `id`, `key`, `name`, `form`, `source_forms`, `dcb_complete`, `substances`, `portaria_344_lists` | iguais |
+| `form_label` (forma canônica em caixa de título, sem acento: `Solucao Injetavel`) | `form_label` (texto original: `Solução Injetável`; `null` em `NAO INFORMADA`) |
+| `portaria_rule` | `audit.portaria_rule` |
+| `sncr_suggestion` (`status`, `types`, `candidate_types`, `basis`, `portaria_check`) | `summary.sncr_suggestion` |
+| `sncr_suggestion` (`rules`, `votes`, `counts`) | `audit.sncr_suggestion` |
+| `presentations[]` | `doses[]` |
+| `presentations[].concentration`, `.concentration_key`, `.registrations` | `doses[].concentration`, `.concentration_key`, `.registrations` |
+| `presentations[].portaria_rule` | `audit.doses[].portaria_rule` (pela `concentration_key`) |
+| `presentations[].sncr_suggestion` (decisão / evidência) | `doses[].sncr_suggestion` / `audit.doses[].sncr_suggestion` |
+| `presentations[].items[]` | `doses[].packages[].offers[]` (mesmos campos, mais `brand` e `manufacturer`) |
+| `registrations[]` | `brands[]` |
+| `registrations[]`: `source_identifier`, `regulatory_identifier`, `name`, `manufacturer`, `manufacturer_cnpj`, `regulatory_category`, `reference`, `tarja`, `therapeutic_classes`, `regulatory_restrictions` | iguais em `brands[]` |
+| `registrations[].sncr_suggestion` (decisão / `rules`) | `brands[].sncr_suggestion` / `audit.brands[].sncr_suggestion` |
+| `registrations[].declared_prescription_types`, `.sncr_prescription_types`, `.portaria_344_lists`, `.unassigned_presentations` | `audit.brands[]` (pelo `source_identifier`) |
+| `registrations[].concentrations` (textos) | `brands[].doses[].concentration_key` (o texto está em `doses[].concentration`) |
+| `divergences` | `audit.divergences` (igual) |
+| (novo) | `summary.manufacturers`, `summary.doses`, `summary.tarjas`, `doses[].packages[]`, `brands[].doses[]` |
 
 ### Regras de referência
 
-`references/clinical_medicines.json` reúne as tabelas revisáveis: substituição e remoção de tokens de forma, prefixos de hidratação, grafias, forma do nome de sais (`de sódio` e `sódico`) e qualificadores ignorados. Cada entrada exige `reason`, e o arquivo é validado ao ser carregado. Ele acompanha o executável no pacote de release, junto de `references/dcb_classifications.json`, que o carregamento da DCB (usado por `clinical_medicines`) também lê. O arquivo de regras é lido antes de qualquer dependência: se estiver ausente ou inválido, só `clinical_medicines` falha, e os demais catálogos seguem. Em `--catalog clinical_medicines` isolado, nenhuma fonte é obtida nesse caso; sem `dcb_classifications.json`, a falha vem do carregamento da DCB, depois de obtidas as listas da Portaria 344 e as fontes de medicamentos e antes de obter a planilha DCB.
+`references/clinical_medicines.json` (`schema_version` 2) reúne as tabelas revisáveis: substituição e remoção de tokens de forma, prefixos de hidratação, grafias, forma do nome de sais (`de sódio` e `sódico`), qualificadores ignorados e, para a leitura da embalagem, `package_containers` (códigos de recipiente: os do Vocabulário Controlado da Anvisa e grafias da fonte) e `package_units` (palavras de unidade e a unidade publicada, de um conjunto fechado). Cada entrada exige `reason`, e o arquivo é validado ao ser carregado (código normalizado, sem repetição, e nenhum código nas duas tabelas de embalagem). O binário recusa a `schema_version` 1, com erro que nomeia o arquivo. Ele acompanha o executável no pacote de release, junto de `references/dcb_classifications.json`, que o carregamento da DCB (usado por `clinical_medicines`) também lê. O arquivo de regras é lido antes de qualquer dependência: se estiver ausente ou inválido, só `clinical_medicines` falha, e os demais catálogos seguem. Em `--catalog clinical_medicines` isolado, nenhuma fonte é obtida nesse caso; sem `dcb_classifications.json`, a falha vem do carregamento da DCB, depois de obtidas as listas da Portaria 344 e as fontes de medicamentos e antes de obter a planilha DCB.
 
 ## Arquivos gerados
 
