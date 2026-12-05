@@ -268,7 +268,7 @@ As divergências ficam dentro de cada grupo (`audit.divergences`); não há arqu
 
 ### Migração do formato (master `d95dca8`)
 
-O formato do grupo mudou de forma incompatível (ADR 0007). O catálogo `clinical_medicines` ainda não saiu numa versão publicada (só existe em Unreleased), então a mudança não tem versão nova; a tabela serve a quem leu o output do master `d95dca8`. A `key` e o `id` dos grupos não mudam; muda só a `concentration_key` de 3 doses (ponto e vírgula, acima).
+O formato do grupo mudou de forma incompatível (ADR 0007). O catálogo `clinical_medicines` ainda não saiu numa versão publicada (só existe em Unreleased), então a mudança não tem versão nova; a tabela serve a quem leu o output do master `d95dca8`. A `key` e o `id` dos grupos não mudam; muda só a `concentration_key` de 17 doses em 10 grupos (3 se fundem em outra dose e 14 trocam o ponto pela vírgula; ver acima).
 
 | Antes | Depois |
 |---|---|
