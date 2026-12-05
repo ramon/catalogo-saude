@@ -367,7 +367,10 @@ fn assign_presentations(
 /// A dot after a digit and before one or two digits is a decimal separator and
 /// becomes a comma ("2.5 MG/ML" is "2,5MG/ML"), so the dose written either way is
 /// one; before exactly three digits it is a thousands separator and stays
-/// ("1.000 MG"); any other dot stays as it came (ADR 0007, decision 8).
+/// ("1.000 MG"). The exception is the dot of a number that starts with `0`
+/// ("0.333 MG/ML" is "0,333MG/ML"): no thousands group starts with zero, so it
+/// is a decimal whatever the digits after it. Any other dot stays as it came
+/// (ADR 0007, decision 8).
 fn concentration_key(concentration: Option<&str>) -> String {
     match concentration.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => decimal_comma(&text.to_uppercase().split_whitespace().collect::<String>()),
@@ -379,17 +382,19 @@ fn decimal_comma(text: &str) -> String {
     let characters = text.chars().collect::<Vec<_>>();
     let mut key = String::with_capacity(text.len());
     for (position, &character) in characters.iter().enumerate() {
-        // The digits after the dot are counted only at a dot that follows a digit.
-        let decimal = character == '.'
-            && position > 0
-            && characters[position - 1].is_ascii_digit()
-            && matches!(
-                characters[position + 1..]
-                    .iter()
-                    .take_while(|next| next.is_ascii_digit())
-                    .count(),
-                1 | 2
-            );
+        let decimal = character == '.' && position > 0 && {
+            // The digits after the dot are counted only at a dot that follows a digit.
+            let following = characters[position + 1..]
+                .iter()
+                .take_while(|next| next.is_ascii_digit())
+                .count();
+            // The whole integer part is a single `0`: the character before it is
+            // the start or neither a digit nor a separator of a number.
+            let leading_zero = characters[position - 1] == '0'
+                && (position == 1 || !matches!(characters[position - 2], '0'..='9' | '.' | ','));
+            characters[position - 1].is_ascii_digit()
+                && (matches!(following, 1 | 2) || (leading_zero && following > 0))
+        };
         key.push(if decimal { ',' } else { character });
     }
     key
@@ -2931,13 +2936,31 @@ mod tests {
             ("U.I. 5", "U.I.5"),
             ("5.", "5."),
             // More than three digits: neither a decimal nor a thousands group; as it came.
-            ("0.1234 MG", "0.1234MG"),
+            ("1.1234 MG", "1.1234MG"),
+            // A number that starts with `0.` is a decimal whatever the digits after the
+            // dot: no thousands group starts with zero.
+            ("0.333 MG/ML", "0,333MG/ML"),
+            ("0.1234 MG", "0,1234MG"),
+            (
+                "20 MG/ML + 0.333 MG/ML + 1.0 MCG/ML",
+                "20MG/ML+0,333MG/ML+1,0MCG/ML",
+            ),
+            ("(0.125 + 9.532) MG", "(0,125+9.532)MG"),
+            ("50 MG/0.333 ML", "50MG/0,333ML"),
+            ("2-0.333 MG", "2-0,333MG"),
+            // A zero inside a number, or after a digit or a comma, does not start one.
+            ("10.500 MG", "10.500MG"),
+            ("100.250 MG", "100.250MG"),
+            ("1,0.333 MG", "1,0.333MG"),
+            ("9.532 MG", "9.532MG"),
         ] {
             assert_eq!(concentration_key(Some(text)), key, "{text}");
         }
         // The dose rule reads the strength once the separator is a comma.
         assert_eq!(dose_mg(&concentration_key(Some("2.5 MG"))), Some(2.5));
         assert_eq!(dose_mg(&concentration_key(Some("1.000 MG"))), Some(1000.0));
+        // A leading `0.` is read as a decimal by the dose rule too, not as thousands.
+        assert_eq!(dose_mg(&concentration_key(Some("0.125 MG"))), Some(0.125));
     }
 
     #[test]
