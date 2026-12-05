@@ -364,11 +364,35 @@ fn assign_presentations(
 }
 
 /// Upper case without spaces: "20  MG" and "20 MG" are the same concentration.
+/// A dot after a digit and before one or two digits is a decimal separator and
+/// becomes a comma ("2.5 MG/ML" is "2,5MG/ML"), so the dose written either way is
+/// one; before exactly three digits it is a thousands separator and stays
+/// ("1.000 MG"); any other dot stays as it came (ADR 0007, decision 8).
 fn concentration_key(concentration: Option<&str>) -> String {
     match concentration.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => text.to_uppercase().split_whitespace().collect::<String>(),
+        Some(text) => decimal_comma(&text.to_uppercase().split_whitespace().collect::<String>()),
         None => NO_CONCENTRATION.to_string(),
     }
+}
+
+fn decimal_comma(text: &str) -> String {
+    let characters = text.chars().collect::<Vec<_>>();
+    let mut key = String::with_capacity(text.len());
+    for (position, &character) in characters.iter().enumerate() {
+        // The digits after the dot are counted only at a dot that follows a digit.
+        let decimal = character == '.'
+            && position > 0
+            && characters[position - 1].is_ascii_digit()
+            && matches!(
+                characters[position + 1..]
+                    .iter()
+                    .take_while(|next| next.is_ascii_digit())
+                    .count(),
+                1 | 2
+            );
+        key.push(if decimal { ',' } else { character });
+    }
+    key
 }
 
 /// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1.000MG").
@@ -2883,6 +2907,85 @@ mod tests {
             .to_vec();
         keys.sort_by(|a, b| compare_concentrations(a, b));
         assert_eq!(keys, ["5MG", "5,5MG", "20MG", "100MG", NO_CONCENTRATION]);
+    }
+
+    #[test]
+    fn a_dot_is_a_decimal_comma_before_one_or_two_digits_and_a_thousands_mark_before_three() {
+        for (text, key) in [
+            ("2.5 MG/ML", "2,5MG/ML"),
+            ("2,5 MG/ML", "2,5MG/ML"),
+            ("0.05 MG/ML", "0,05MG/ML"),
+            ("20 MG/G + 1.0 MG/G", "20MG/G+1,0MG/G"),
+            (
+                "(99.65 + 1.5 + 2.5 + 1.0) MEQ/L",
+                "(99,65+1,5+2,5+1,0)MEQ/L",
+            ),
+            ("250 MG/1.25 G", "250MG/1,25G"),
+            // Three digits after the dot: the thousands separator of the source.
+            ("1.000 MG", "1.000MG"),
+            ("1.200.000 UI", "1.200.000UI"),
+            ("5.000.000 UI", "5.000.000UI"),
+            ("10.000 UI/G + 25 MG/G", "10.000UI/G+25MG/G"),
+            // A dot that does not follow a digit, or is followed by no digit, stays.
+            ("25.000 U.I./G", "25.000U.I./G"),
+            ("U.I. 5", "U.I.5"),
+            ("5.", "5."),
+            // More than three digits: neither a decimal nor a thousands group; as it came.
+            ("0.1234 MG", "0.1234MG"),
+        ] {
+            assert_eq!(concentration_key(Some(text)), key, "{text}");
+        }
+        // The dose rule reads the strength once the separator is a comma.
+        assert_eq!(dose_mg(&concentration_key(Some("2.5 MG"))), Some(2.5));
+        assert_eq!(dose_mg(&concentration_key(Some("1.000 MG"))), Some(1000.0));
+    }
+
+    #[test]
+    fn the_same_dose_written_with_a_dot_and_with_a_comma_is_one_dose() {
+        let one = |id: &str, name: &str, concentration: &str| {
+            amoxicillin(
+                id,
+                name,
+                "LAB",
+                &[],
+                vec![offer(
+                    concentration,
+                    "Comprimido",
+                    &format!("{concentration} COM CT BL X 30"),
+                    false.into(),
+                )],
+            )
+        };
+        let groups = groups_of(&[
+            one("registration:a", "A", "2.5 MG"),
+            one("registration:b", "B", "2,5 MG"),
+            one("registration:c", "C", "1.000 MG"),
+        ]);
+        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        let doses = group["doses"].as_array().unwrap();
+        assert_eq!(doses.len(), 2);
+        // The order is the natural one of the keys (`1.000MG` reads as 1, as before).
+        let dose = doses
+            .iter()
+            .find(|dose| dose["concentration_key"] == "2,5MG")
+            .unwrap();
+        // The text shown is the first one, as written.
+        assert_eq!(dose["concentration"], "2.5 MG");
+        assert_eq!(
+            dose["registrations"],
+            serde_json::json!(["registration:a", "registration:b"])
+        );
+        assert!(
+            doses
+                .iter()
+                .any(|dose| dose["concentration_key"] == "1.000MG")
+        );
+        assert_eq!(dose["packages"].as_array().unwrap().len(), 1);
+        assert_eq!(dose["packages"][0]["offers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            group["summary"]["doses"],
+            serde_json::json!(["1.000 MG", "2.5 MG"])
+        );
     }
 
     #[test]
