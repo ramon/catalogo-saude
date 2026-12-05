@@ -380,7 +380,7 @@ fn finish(containers: u64, quantity: Quantity, unit: Unit) -> Result<Reading, Un
 /// Reads the package of a description of the CMED list.
 ///
 /// The reading starts at the first `CT`/`CX` (else at the first container
-/// code, with the number just before it) and stops at the first `+`: what
+/// code, with the number just before it, if any) and stops at the first `+`: what
 /// follows is an accessory, a diluent or the rest of a kit.
 /// - `n` before a container (`CT 4 FA`, `CT 2 X SER`) or `X n` before one
 ///   (`CT X 3 CAR`) multiplies the containers.
@@ -397,19 +397,19 @@ pub(crate) fn read(description: &str, rules: &PackageRules) -> Result<Reading, U
     let start = match all
         .iter()
         .position(|token| token.is_word("CT") || token.is_word("CX"))
-        .or_else(|| all.iter().position(|token| token.is_container(rules)))
     {
-        Some(position) => {
-            // A count just before the first container belongs to it.
-            if position > 0
-                && matches!(all[position - 1], Token::Number(text) if !text.contains(','))
+        Some(position) => position,
+        None => match all.iter().position(|token| token.is_container(rules)) {
+            // Without `CT`/`CX`, a count just before the first container belongs to it.
+            Some(position)
+                if position > 0
+                    && matches!(all[position - 1], Token::Number(text) if !text.contains(',')) =>
             {
                 position - 1
-            } else {
-                position
             }
-        }
-        None => return Err(Unread::NoPackaging),
+            Some(position) => position,
+            None => return Err(Unread::NoPackaging),
+        },
     };
     let end = all[start..]
         .iter()
@@ -605,6 +605,19 @@ mod tests {
             (
                 "25 MG COM CT BL AL PLAS TRANS X 500 (EMB HOSP)",
                 ok(1, "500", "unidade", "500UN", "500 unidades"),
+            ),
+            // A number just before `CT`/`CX` is not its count; only before a container code it is.
+            (
+                "2 MG COM REV X 11 + (2 + 1) MG COM REV X 10 CT BL AL PLAS PVC TRANS",
+                Err(Unread::NoNumber),
+            ),
+            (
+                "150 MG PO LIOF SUS INJ SC 5 CT FA VD TRANS",
+                Err(Unread::NoNumber),
+            ),
+            (
+                "5 MG/ML SOL INJ 10 AMP X 2 ML",
+                ok(10, "2", "mL", "10X2ML", "10 × 2 mL"),
             ),
             ("CTBL X 10", Err(Unread::NoPackaging)),
             ("20 MG COM X 10", Err(Unread::NoPackaging)),
