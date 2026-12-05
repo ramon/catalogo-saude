@@ -307,14 +307,40 @@ impl Suggestion {
         )
     }
 
+    /// The whole suggestion: its decision and its evidence.
     pub(crate) fn to_json(&self) -> Value {
+        let mut json = self.decision_json();
+        if let (Some(whole), Value::Object(evidence)) = (json.as_object_mut(), self.evidence_json())
+        {
+            whole.extend(evidence);
+        }
+        json
+    }
+
+    /// What a screen reads: the status, the types, the candidates, the basis and,
+    /// when there is one, the check against the Portaria (the warning to show).
+    pub(crate) fn decision_json(&self) -> Value {
         let mut json = serde_json::json!({
             "status": self.status.as_str(),
             "types": types_json(&self.types),
             "candidate_types": types_json(&self.candidate_types),
             "basis": self.basis,
-            "rules": self.rules,
         });
+        if let Some(check) = &self.portaria_check {
+            json["portaria_check"] = serde_json::json!({
+                "result": check.result,
+                "expected": types_json(&check.expected),
+                "candidate_types": types_json(&check.candidate_types),
+                "rules": check.rules,
+            });
+        }
+        json
+    }
+
+    /// What explains the decision: the rules, and the votes and counts when the
+    /// suggestion came from a vote.
+    pub(crate) fn evidence_json(&self) -> Value {
+        let mut json = serde_json::json!({"rules": self.rules});
         if let Some(votes) = &self.votes {
             json["votes"] = votes
                 .iter()
@@ -335,14 +361,6 @@ impl Suggestion {
                 "with_type": counts.with_type,
                 "without_type": counts.without_type,
                 "portaria_fallback": counts.portaria_fallback,
-            });
-        }
-        if let Some(check) = &self.portaria_check {
-            json["portaria_check"] = serde_json::json!({
-                "result": check.result,
-                "expected": types_json(&check.expected),
-                "candidate_types": types_json(&check.candidate_types),
-                "rules": check.rules,
             });
         }
         json
@@ -1379,5 +1397,40 @@ mod tests {
         assert!(rule.get("votes").is_none());
         assert!(rule.get("counts").is_none());
         assert!(rule.get("portaria_check").is_none());
+    }
+
+    #[test]
+    fn decision_and_evidence_together_are_the_whole_suggestion() {
+        let with_all = resolve_by_registrations(&declared(&[(&["NRA"], 1)]), 4, &c1());
+        let rule_only = c1();
+        let mut without_check = with_all.clone();
+        without_check.portaria_check = None;
+        for suggestion in [with_all, rule_only, without_check] {
+            let whole = suggestion.to_json();
+            let decision = suggestion.decision_json();
+            let evidence = suggestion.evidence_json();
+            let mut merged = decision.as_object().unwrap().clone();
+            for (key, value) in evidence.as_object().unwrap() {
+                assert!(
+                    merged.insert(key.clone(), value.clone()).is_none(),
+                    "`{key}` is in both parts"
+                );
+            }
+            assert_eq!(Value::Object(merged), whole);
+            // The decision is what the screen reads; the evidence only explains it.
+            for key in ["status", "types", "candidate_types", "basis"] {
+                assert!(decision.get(key).is_some(), "{key}");
+                assert!(evidence.get(key).is_none(), "{key}");
+            }
+            for key in ["rules", "votes", "counts"] {
+                assert!(decision.get(key).is_none(), "{key}");
+            }
+        }
+        let full = resolve_by_registrations(&declared(&[(&["NRA"], 1)]), 4, &c1());
+        assert!(full.decision_json().get("portaria_check").is_some());
+        assert!(full.evidence_json().get("votes").is_some());
+        assert!(full.evidence_json().get("counts").is_some());
+        assert!(c1().evidence_json().get("votes").is_none());
+        assert!(c1().evidence_json().get("rules").is_some());
     }
 }
