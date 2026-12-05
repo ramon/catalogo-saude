@@ -685,7 +685,7 @@ pub(crate) fn build(
             )
             .into());
         }
-        let group = finalize_group(
+        let facts = group_facts(
             classifier,
             rules.matching(),
             key,
@@ -693,10 +693,10 @@ pub(crate) fn build(
             builder,
             &registrations,
         );
-        if group["divergences"]["has_divergence"] == true {
+        if facts.has_divergence() {
             summary.groups_with_divergence += 1;
         }
-        groups.push(group);
+        groups.push(render_legacy(&facts));
     }
     summary.groups = groups.len();
     Ok(Built { groups, summary })
@@ -765,14 +765,56 @@ fn declared_disagreement(suggestion: &Suggestion) -> bool {
         .is_some_and(|votes| votes.iter().filter(|vote| vote.declared > 0).count() > 1)
 }
 
-fn finalize_group(
+/// A registration of a group with the suggestion of the chosen brand.
+struct MemberFacts {
+    /// Position in the registrations of the catalog.
+    registration: usize,
+    /// Types the registration declares (empty when none).
+    declared: Types,
+    suggestion: Suggestion,
+}
+
+/// Everything the rules, the votes and the suggestions say about a group, apart
+/// from the JSON they are published in.
+struct GroupFacts<'a> {
+    id: &'a str,
+    key: &'a str,
+    name: String,
+    builder: &'a GroupBuilder,
+    registrations: &'a [Registration<'a>],
+    dcb_complete: bool,
+    substances: Vec<Value>,
+    lists: BTreeSet<String>,
+    group_rule: Suggestion,
+    group_suggestion: Suggestion,
+    /// Concentration keys, in the natural order.
+    keys: Vec<String>,
+    aggregates: BTreeMap<String, PresentationAggregate>,
+    presentation_rules: BTreeMap<String, Suggestion>,
+    presentation_suggestions: BTreeMap<String, Suggestion>,
+    members: Vec<MemberFacts>,
+    /// Registrations by the set of types they declare.
+    indicated: BTreeMap<Types, Vec<String>>,
+    /// More than one option has a declared vote somewhere in the group.
+    disagree: bool,
+    differs: Vec<Value>,
+    divergent_lists: Vec<Value>,
+}
+
+impl GroupFacts<'_> {
+    fn has_divergence(&self) -> bool {
+        self.disagree || !self.differs.is_empty() || !self.divergent_lists.is_empty()
+    }
+}
+
+fn group_facts<'a>(
     classifier: &PortariaClassifier,
     matching: &MatchRules,
-    key: &str,
-    id: &str,
-    builder: &GroupBuilder,
-    registrations: &[Registration],
-) -> Value {
+    key: &'a str,
+    id: &'a str,
+    builder: &'a GroupBuilder,
+    registrations: &'a [Registration<'a>],
+) -> GroupFacts<'a> {
     let substances = builder.substances.values().collect::<Vec<_>>();
     let mut lists = BTreeSet::new();
     let mut ingredients = BTreeSet::new();
@@ -949,7 +991,7 @@ fn finalize_group(
     };
 
     // Suggestion of each registration (the chosen brand).
-    let mut registrations_json = Vec::new();
+    let mut members = Vec::new();
     let mut differs = Vec::new();
     let mut divergent_lists = Vec::new();
     let mut indicated: BTreeMap<Types, Vec<String>> = BTreeMap::new();
@@ -1019,48 +1061,97 @@ fn finalize_group(
                 "expected": lists_json(&lists),
             }));
         }
-        // The set only answers "seen already" in constant time; the vector keeps the
-        // order of the presentations.
-        let mut concentrations = Vec::new();
-        let mut seen_concentrations = HashSet::new();
-        for &presentation in &member.presentations {
-            if let Some(text) = registration.presentations()[presentation]["concentration"].as_str()
-            {
-                let text = text.trim().to_string();
-                if !text.is_empty() && seen_concentrations.insert(text.clone()) {
-                    concentrations.push(text);
-                }
-            }
-        }
-        let row = registration.row;
-        registrations_json.push(serde_json::json!({
-            "source_identifier": row["source_identifier"],
-            "regulatory_identifier": row["regulatory_identifier"],
-            "name": row["name"],
-            "manufacturer": row["manufacturer"],
-            "manufacturer_cnpj": row["manufacturer_cnpj"],
-            "regulatory_category": row["regulatory_category"],
-            "reference": row["reference"],
-            "tarja": row["tarja"],
-            "therapeutic_classes": row["therapeutic_classes"],
-            "regulatory_restrictions": row["regulatory_restrictions"],
-            "portaria_344_lists": row["portaria_344_lists"],
-            "sncr_prescription_types": row["sncr_prescription_types"],
-            "declared_prescription_types": types_json(own),
-            "sncr_suggestion": suggestion.to_json(),
-            "concentrations": concentrations,
-            "unassigned_presentations": registration
-                .unassigned
-                .iter()
-                .map(|&index| registration.presentations()[index]["description"].clone())
-                .collect::<Vec<_>>(),
-        }));
+        members.push(MemberFacts {
+            registration: member.registration,
+            declared: own.clone(),
+            suggestion,
+        });
     }
 
-    let presentations_json = keys
+    let name = substances
+        .iter()
+        .map(|substance| substance.display_name())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    GroupFacts {
+        id,
+        key,
+        name,
+        builder,
+        registrations,
+        dcb_complete,
+        substances: substances_json,
+        lists,
+        group_rule,
+        group_suggestion,
+        keys,
+        aggregates,
+        presentation_rules,
+        presentation_suggestions,
+        members,
+        indicated,
+        disagree,
+        differs,
+        divergent_lists,
+    }
+}
+
+/// The group in the layout that `master` published before ADR 0007.
+fn render_legacy(facts: &GroupFacts) -> Value {
+    let registrations = facts.registrations;
+    let builder = facts.builder;
+    let registrations_json = facts
+        .members
+        .iter()
+        .zip(&builder.members)
+        .map(|(member, source)| {
+            let registration = &registrations[member.registration];
+            let positions = &source.presentations;
+            // The set only answers "seen already" in constant time; the vector keeps the
+            // order of the presentations.
+            let mut concentrations = Vec::new();
+            let mut seen_concentrations = HashSet::new();
+            for &presentation in positions {
+                if let Some(text) =
+                    registration.presentations()[presentation]["concentration"].as_str()
+                {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() && seen_concentrations.insert(text.clone()) {
+                        concentrations.push(text);
+                    }
+                }
+            }
+            let row = registration.row;
+            serde_json::json!({
+                "source_identifier": row["source_identifier"],
+                "regulatory_identifier": row["regulatory_identifier"],
+                "name": row["name"],
+                "manufacturer": row["manufacturer"],
+                "manufacturer_cnpj": row["manufacturer_cnpj"],
+                "regulatory_category": row["regulatory_category"],
+                "reference": row["reference"],
+                "tarja": row["tarja"],
+                "therapeutic_classes": row["therapeutic_classes"],
+                "regulatory_restrictions": row["regulatory_restrictions"],
+                "portaria_344_lists": row["portaria_344_lists"],
+                "sncr_prescription_types": row["sncr_prescription_types"],
+                "declared_prescription_types": types_json(&member.declared),
+                "sncr_suggestion": member.suggestion.to_json(),
+                "concentrations": concentrations,
+                "unassigned_presentations": registration
+                    .unassigned
+                    .iter()
+                    .map(|&index| registration.presentations()[index]["description"].clone())
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let presentations_json = facts
+        .keys
         .iter()
         .map(|key| {
-            let aggregate = &aggregates[key];
+            let aggregate = &facts.aggregates[key];
             let items = aggregate
                 .items
                 .iter()
@@ -1083,8 +1174,8 @@ fn finalize_group(
             serde_json::json!({
                 "concentration": aggregate.display,
                 "concentration_key": key,
-                "portaria_rule": presentation_rules[key].to_json(),
-                "sncr_suggestion": presentation_suggestions[key].to_json(),
+                "portaria_rule": facts.presentation_rules[key].to_json(),
+                "sncr_suggestion": facts.presentation_suggestions[key].to_json(),
                 "registrations": aggregate
                     .registrations
                     .iter()
@@ -1095,40 +1186,35 @@ fn finalize_group(
         })
         .collect::<Vec<_>>();
 
-    let indicated_json = indicated
+    let indicated_json = facts
+        .indicated
         .iter()
         .map(|(types, ids)| {
             serde_json::json!({"types": types_json(types), "count": ids.len(), "registrations": ids})
         })
         .collect::<Vec<_>>();
-    let has_divergence = disagree || !differs.is_empty() || !divergent_lists.is_empty();
-    let name = substances
-        .iter()
-        .map(|substance| substance.display_name())
-        .collect::<Vec<_>>()
-        .join(" + ");
     serde_json::json!({
-        "id": id,
-        "key": key,
-        "name": name,
+        "id": facts.id,
+        "key": facts.key,
+        "name": facts.name,
         "form": builder.form,
         "form_label": title_case(&builder.form),
         "source_forms": builder.source_forms,
-        "dcb_complete": dcb_complete,
-        "substances": substances_json,
-        "portaria_344_lists": lists_json(&lists),
-        "portaria_rule": group_rule.to_json(),
-        "sncr_suggestion": group_suggestion.to_json(),
+        "dcb_complete": facts.dcb_complete,
+        "substances": facts.substances,
+        "portaria_344_lists": lists_json(&facts.lists),
+        "portaria_rule": facts.group_rule.to_json(),
+        "sncr_suggestion": facts.group_suggestion.to_json(),
         "presentations": presentations_json,
         "registrations": registrations_json,
         "divergences": {
-            "has_divergence": has_divergence,
+            "has_divergence": facts.has_divergence(),
             "sncr_types": {
                 "indicated": indicated_json,
-                "registrations_disagree": disagree,
-                "differs_from_portaria": differs,
+                "registrations_disagree": facts.disagree,
+                "differs_from_portaria": facts.differs,
             },
-            "portaria_344_lists": {"divergent": divergent_lists},
+            "portaria_344_lists": {"divergent": facts.divergent_lists},
         },
     })
 }
