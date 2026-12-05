@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 /// The closed set of units a package quantity is published in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unit {
-    Unit,
+    Item,
     Milliliter,
     Liter,
     Gram,
@@ -24,7 +24,7 @@ impl Unit {
     /// The unit as published (`unit` of a package).
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Unit => "unidade",
+            Self::Item => "unidade",
             Self::Milliliter => "mL",
             Self::Liter => "L",
             Self::Gram => "g",
@@ -39,7 +39,7 @@ impl Unit {
     /// Reads a published unit name; `None` outside the closed set.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         [
-            Self::Unit,
+            Self::Item,
             Self::Milliliter,
             Self::Liter,
             Self::Gram,
@@ -176,6 +176,26 @@ impl Quantity {
     }
 }
 
+impl Quantity {
+    /// The mantissa as if the scale were `scale` (at least the own scale).
+    fn scaled(self, scale: u8) -> u128 {
+        u128::from(self.mantissa) * 10u128.pow(u32::from(scale - self.scale))
+    }
+}
+
+impl Ord for Quantity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let scale = self.scale.max(other.scale);
+        self.scaled(scale).cmp(&other.scaled(scale))
+    }
+}
+
+impl PartialOrd for Quantity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// What the description says about the package.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reading {
@@ -195,10 +215,24 @@ impl Reading {
         )
     }
 
+    /// The reading as the package publishes it: in units the package is its
+    /// total, so `CT 2 BL X 15` and `CT BL X 30` are the same one container of 30.
+    pub(crate) fn canonical(&self) -> Self {
+        if self.unit == Unit::Item {
+            Self {
+                containers: 1,
+                quantity: self.total(),
+                unit: self.unit,
+            }
+        } else {
+            *self
+        }
+    }
+
     /// Identity of the package inside a dose: the total in units (`30UN`), and
     /// containers times quantity in the other units (`4X0,5ML`).
     pub(crate) fn key(&self) -> String {
-        if self.unit == Unit::Unit {
+        if self.unit == Unit::Item {
             format!("{}UN", self.total().text())
         } else {
             format!(
@@ -212,7 +246,7 @@ impl Reading {
 
     /// Text for the screen: `30 unidades`, `0,5 mL`, `4 × 0,5 mL`.
     pub(crate) fn label(&self) -> String {
-        if self.unit == Unit::Unit {
+        if self.unit == Unit::Item {
             let total = self.total();
             return format!(
                 "{} {}",
@@ -394,10 +428,10 @@ pub(crate) fn read(description: &str, rules: &PackageRules) -> Result<Reading, U
                     if next.is_none() && all.get(end + 1).is_some_and(Token::is_number) {
                         return Err(Unread::Kit);
                     }
-                    return finish(containers, Quantity::parse(number)?, Unit::Unit);
+                    return finish(containers, Quantity::parse(number)?, Unit::Item);
                 }
                 Some(Token::Word(word)) if rules.unit(word).is_some() => {
-                    let unit = rules.unit(word).unwrap_or(Unit::Unit);
+                    let unit = rules.unit(word).unwrap_or(Unit::Item);
                     return finish(containers, Quantity::parse(number)?, unit);
                 }
                 Some(next) if next.is_container(rules) && !number.contains(',') => {
@@ -441,7 +475,7 @@ pub(crate) fn read(description: &str, rules: &PackageRules) -> Result<Reading, U
         if let Some(last) = last
             && !all[start + last + 1..].iter().any(Token::is_number)
         {
-            return finish(containers, Quantity::new(1, 0), Unit::Unit);
+            return finish(containers, Quantity::new(1, 0), Unit::Item);
         }
     }
     Err(Unread::NoNumber)

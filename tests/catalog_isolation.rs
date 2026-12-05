@@ -307,7 +307,7 @@ fn assert_isolation(corrupt: Option<&str>) {
         let group = &groups[0];
         assert_eq!(groups.as_array().unwrap().len(), 1);
         // The presentation of the PMC list reaches the clinical group with its prices.
-        let item = &group["presentations"][0]["items"][0];
+        let item = &group["doses"][0]["packages"][0]["offers"][0];
         assert_eq!(item["registration"], "registration:123456789");
         assert_eq!(item["pmc"]["icms_18"], 1234);
         assert_eq!(item["hospital_restricted"], false);
@@ -315,13 +315,15 @@ fn assert_isolation(corrupt: Option<&str>) {
         assert_eq!(group["substances"][0]["dcb_number"], "1");
         assert_eq!(group["substances"][0]["match"], "exact");
         assert_eq!(group["portaria_344_lists"], json!(["A1"]));
-        let suggestion = &group["sncr_suggestion"];
+        let suggestion = &group["summary"]["sncr_suggestion"];
         assert_eq!(suggestion["status"], "resolved");
         assert_eq!(suggestion["types"], json!(["NRA"]));
         assert_eq!(suggestion["basis"], "portaria_344_list");
-        // No restriction: the registration declares no type and only votes the reserve.
-        assert_eq!(suggestion["counts"]["without_type"], 1);
-        assert_eq!(suggestion["counts"]["portaria_fallback"], 1);
+        // No restriction: the registration declares no type and only votes the reserve;
+        // the counts are the evidence, and the audit keeps them.
+        let evidence = &group["audit"]["sncr_suggestion"];
+        assert_eq!(evidence["counts"]["without_type"], 1);
+        assert_eq!(evidence["counts"]["portaria_fallback"], 1);
     }
     assert!(manifest["catalog_errors"].get("dcb").is_none(), "{logs}");
     assert_eq!(manifest["counts"]["dcb"], 2);
