@@ -8,6 +8,7 @@ mod downloads;
 mod log_text;
 mod mapa;
 mod output;
+mod package;
 mod portaria;
 mod prescription;
 mod sigtap;

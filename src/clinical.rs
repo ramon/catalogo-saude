@@ -1,6 +1,7 @@
 //! Clinical medicines: groups of registrations by DCB substance and dosage form.
 
 use crate::{
+    package::PackageRules,
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
         DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
@@ -51,6 +52,7 @@ impl FormRules {
 pub(crate) struct ClinicalRules {
     forms: FormRules,
     matching: MatchRules,
+    packages: PackageRules,
 }
 
 impl ClinicalRules {
@@ -60,6 +62,10 @@ impl ClinicalRules {
 
     pub(crate) fn matching(&self) -> &MatchRules {
         &self.matching
+    }
+
+    pub(crate) fn packages(&self) -> &PackageRules {
+        &self.packages
     }
 }
 
@@ -112,9 +118,9 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let json: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{}: JSON inválido: {error}", path.display()))?;
-    if json["schema_version"] != 1 {
+    if json["schema_version"] != 2 {
         return Err(format!(
-            "{}: schema_version {} não suportado (esperado 1)",
+            "{}: schema_version {} não suportado (esperado 2)",
             path.display(),
             json["schema_version"]
         )
@@ -150,7 +156,24 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
         pairs("salt_name_forms", "noun", "adjective")?,
         singles("ignored_qualifiers", "token")?,
     );
-    Ok(ClinicalRules { forms, matching })
+    // The unit is published as written (`mL`), so it is checked against the closed
+    // set of the reader and not for normalization.
+    let units = entries(&json, "package_units", &path)?
+        .iter()
+        .map(|entry| {
+            Ok((
+                text_field(entry, "code", "package_units", &path)?,
+                entry["unit"].as_str().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let packages = PackageRules::new(singles("package_containers", "code")?, units)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(ClinicalRules {
+        forms,
+        matching,
+        packages,
+    })
 }
 
 /// Substances of a registration: `active_ingredients` split like `medicines` does.
@@ -1156,7 +1179,7 @@ mod tests {
     fn unsupported_schema_and_entries_without_reason_are_rejected() {
         let root = temp_root("invalid");
         let file = root.join(RULES_FILE);
-        fs::write(&file, r#"{"schema_version": 2}"#).unwrap();
+        fs::write(&file, r#"{"schema_version": 3}"#).unwrap();
         let error = load_rules(&root).unwrap_err().to_string();
         assert!(error.contains("schema_version"), "{error}");
 
@@ -1189,6 +1212,102 @@ mod tests {
         );
         // Distinct spellings of the source stay in distinct groups.
         assert_ne!(forms.canonical("SOLUCAO"), forms.canonical("SOLUCAO ORAL"));
+    }
+
+    fn rules_error_after(name: &str, change: impl FnOnce(&mut Value)) -> String {
+        let root = temp_root(name);
+        let valid = fs::read_to_string(repository_root().join(RULES_FILE)).unwrap();
+        let mut json: Value = serde_json::from_str(&valid).unwrap();
+        change(&mut json);
+        fs::write(root.join(RULES_FILE), serde_json::to_vec(&json).unwrap()).unwrap();
+        let error = load_rules(&root).unwrap_err().to_string();
+        fs::remove_dir_all(root).unwrap();
+        error
+    }
+
+    #[test]
+    fn package_tables_load_from_the_repository_rules() {
+        use crate::package::Unit;
+        let rules = load_rules(repository_root()).unwrap();
+        let packages = rules.packages();
+        for container in ["CT", "CX", "FA", "SER", "CARP", "CANETAS", "ENVOL"] {
+            assert!(packages.is_container(container), "{container}");
+        }
+        assert!(!packages.is_container("ML"));
+        assert!(!packages.is_container("XYZ"));
+        assert_eq!(packages.unit("ML"), Some(Unit::Milliliter));
+        assert_eq!(packages.unit("ML").map(Unit::as_str), Some("mL"));
+        assert_eq!(packages.unit("DOSES").map(Unit::as_str), Some("dose"));
+        assert_eq!(
+            packages.unit("ACION").map(Unit::as_str),
+            Some("acionamento")
+        );
+        assert_eq!(packages.unit("JATOS").map(Unit::as_str), Some("jato"));
+        assert_eq!(packages.unit("EMB").map(Unit::as_str), Some("unidade"));
+        assert_eq!(packages.unit("CT"), None);
+        assert_eq!(packages.unit("XYZ"), None);
+    }
+
+    #[test]
+    fn schema_version_1_is_refused_with_the_file_path() {
+        let error = rules_error_after("rules-1", |json| json["schema_version"] = 1.into());
+        assert!(
+            error.contains("references/clinical_medicines.json"),
+            "{error}"
+        );
+        assert!(error.contains("schema_version 1"), "{error}");
+        assert!(error.contains("esperado 2"), "{error}");
+    }
+
+    #[test]
+    fn package_entries_need_a_reason_a_normalized_code_and_a_known_unit() {
+        let error = rules_error_after("rules-2", |json| {
+            json["package_containers"][0]["reason"] = " ".into();
+        });
+        assert!(error.contains("package_containers"), "{error}");
+        assert!(error.contains("reason"), "{error}");
+
+        let error = rules_error_after("rules-3", |json| {
+            json["package_containers"][0]["code"] = "ct".into();
+        });
+        assert!(error.contains("package_containers"), "{error}");
+        assert!(error.contains("normalizado"), "{error}");
+
+        let error = rules_error_after("rules-4", |json| {
+            json["package_units"][0]["unit"] = "litro".into();
+        });
+        assert!(error.contains("package_units"), "{error}");
+        assert!(error.contains("litro"), "{error}");
+
+        let error = rules_error_after("rules-5", |json| {
+            json.as_object_mut().unwrap().remove("package_units");
+        });
+        assert!(error.contains("package_units"), "{error}");
+    }
+
+    #[test]
+    fn a_code_cannot_be_both_a_container_and_a_unit_or_be_repeated() {
+        let error = rules_error_after("rules-6", |json| {
+            json["package_units"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(
+                    {"code": "CT", "unit": "unidade", "reason": "test"}
+                ));
+        });
+        assert!(error.contains("CT"), "{error}");
+        assert!(error.contains("recipiente"), "{error}");
+
+        let error = rules_error_after("rules-7", |json| {
+            json["package_containers"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(
+                    {"code": "FA", "reason": "test"}
+                ));
+        });
+        assert!(error.contains("FA"), "{error}");
+        assert!(error.contains("repetido"), "{error}");
     }
 
     // Fixtures of the registrations, the DCB and the Portaria 344.
