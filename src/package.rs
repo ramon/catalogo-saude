@@ -364,7 +364,9 @@ fn multiply(containers: u64, factor: u64) -> Result<u64, Unread> {
 }
 
 fn finish(containers: u64, quantity: Quantity, unit: Unit) -> Result<Reading, Unread> {
-    if containers == 0 || quantity.is_zero() {
+    // `X n` without a unit word counts units, and a fraction of a unit is not a count
+    // (`X 4,5` of an ointment is grams that the description does not name).
+    if containers == 0 || quantity.is_zero() || (unit == Unit::Item && quantity.scale != 0) {
         return Err(Unread::NoNumber);
     }
     if containers * quantity.mantissa >= MAX_TOTAL {
@@ -385,7 +387,7 @@ fn finish(containers: u64, quantity: Quantity, unit: Unit) -> Result<Reading, Un
 /// - `n` before a container (`CT 4 FA`, `CT 2 X SER`) or `X n` before one
 ///   (`CT X 3 CAR`) multiplies the containers.
 /// - `X n <unit word>` is the quantity per container and ends the reading;
-///   `X n` at the end (or before `(`) is `n` units.
+///   `X n` at the end (or before `(`) is `n` units, when `n` is whole.
 /// - `X n` before an unknown word counts nothing.
 /// - Without `X n`, an explicit container count with no other number after it
 ///   (`CX 25 FA`) is that many units.
@@ -618,6 +620,12 @@ mod tests {
             (
                 "5 MG/ML SOL INJ 10 AMP X 2 ML",
                 ok(10, "2", "mL", "10X2ML", "10 × 2 mL"),
+            ),
+            // `X n` without a unit word counts units: a fraction of a unit is not a count.
+            ("30 MG/G POM OFT CT BG AL X 4,5", Err(Unread::NoNumber)),
+            (
+                "40 MG SOL INJ CT BL PLAS X 2 SER VD PREENCH C/ AGU X 0,4",
+                Err(Unread::NoNumber),
             ),
             ("CTBL X 10", Err(Unread::NoPackaging)),
             ("20 MG COM X 10", Err(Unread::NoPackaging)),
