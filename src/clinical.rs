@@ -28,6 +28,8 @@ const RULES_FILE: &str = "references/clinical_medicines.json";
 pub(crate) struct FormRules {
     replacements: BTreeMap<String, String>,
     ignored: Vec<String>,
+    /// The replacements marked as abbreviations: `P` for `PARA`.
+    abbreviations: BTreeMap<String, String>,
 }
 
 impl FormRules {
@@ -44,6 +46,30 @@ impl FormRules {
             .filter(|token| !self.ignored.iter().any(|ignored| ignored == token))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Comparison key of a form text for the variants of its label: the normalized
+    /// tokens with only the abbreviations spelled out (`p/` as `PARA`). The words
+    /// the canonical form replaces or ignores are kept, so `Simples` or a gender
+    /// agreement does not make two texts the same variant.
+    fn spelled_out_key(&self, text: &str) -> String {
+        normalize_text(text)
+            .split_whitespace()
+            .map(|token| {
+                self.abbreviations
+                    .get(token)
+                    .map(String::as_str)
+                    .unwrap_or(token)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Whether the text has an abbreviation (`p/`) that a spelled-out text would not.
+    fn is_abbreviated(&self, text: &str) -> bool {
+        normalize_text(text)
+            .split_whitespace()
+            .any(|token| self.abbreviations.contains_key(token))
     }
 }
 
@@ -149,6 +175,16 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
             .into_iter()
             .collect(),
         ignored: singles("form_tokens_ignored", "token")?,
+        abbreviations: entries(&json, "form_token_replacements", &path)?
+            .iter()
+            .filter(|entry| entry["abbreviation"] == true)
+            .map(|entry| {
+                Ok((
+                    text_field(entry, "from", "form_token_replacements", &path)?,
+                    text_field(entry, "to", "form_token_replacements", &path)?,
+                ))
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?,
     };
     let matching = MatchRules::new(
         singles("hydrate_prefixes", "prefix")?,
@@ -1124,9 +1160,11 @@ fn group_facts<'a>(
 
 /// The text of each canonical form for the whole catalog (ADR 0007, decision 6):
 /// among the texts of the forms of the presentations and of the registrations
-/// that read as the form, the mixed-case one that is most frequent (a tie goes
-/// to the order of the text), else the most frequent one in capitals, as it
-/// came. The unknown form has no text.
+/// that read as the form, the mixed-case ones if there is any (else the ones in
+/// capitals, as they came); a text with an abbreviation (`p/`) gives way to a
+/// spelled-out text of the same words (`para`), even a less frequent one; then
+/// the most frequent text, a tie going to the order of the text. The label is
+/// always a text of the source, never an expansion. The unknown form has no text.
 fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<String, String> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut see = |text: &str| {
@@ -1153,9 +1191,23 @@ fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<Str
         .into_iter()
         .filter_map(|(canonical, found)| {
             let mixed_case = found.keys().any(|text| *text != text.to_uppercase());
-            found
+            let candidates = found
                 .into_iter()
                 .filter(|(text, _)| !mixed_case || *text != text.to_uppercase())
+                .collect::<Vec<_>>();
+            // The keys that have a spelled-out text: the abbreviated ones of the
+            // same key are not candidates.
+            let spelled_out = candidates
+                .iter()
+                .filter(|(text, _)| !forms.is_abbreviated(text))
+                .map(|(text, _)| forms.spelled_out_key(text))
+                .collect::<HashSet<_>>();
+            candidates
+                .into_iter()
+                .filter(|(text, _)| {
+                    !forms.is_abbreviated(text)
+                        || !spelled_out.contains(&forms.spelled_out_key(text))
+                })
                 .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
                 .map(|(text, _)| (canonical, text))
         })
@@ -1533,6 +1585,23 @@ mod tests {
         );
         // Distinct spellings of the source stay in distinct groups.
         assert_ne!(forms.canonical("SOLUCAO"), forms.canonical("SOLUCAO ORAL"));
+    }
+
+    #[test]
+    fn repository_rules_mark_p_as_the_only_abbreviation_of_the_form_texts() {
+        let rules = load_rules(repository_root()).unwrap();
+        let forms = rules.forms();
+        assert!(forms.is_abbreviated("Solução p/ Infusão"));
+        assert!(!forms.is_abbreviated("Solução para Infusão"));
+        assert_eq!(
+            forms.spelled_out_key("Solução p/ Diluição p/ Infusão"),
+            forms.spelled_out_key("Solução Para Diluição para Infusão")
+        );
+        // Only the abbreviations are spelled out, not the other replacements.
+        assert_ne!(
+            forms.spelled_out_key("PO LIOFILO INJETAVEL"),
+            forms.spelled_out_key("PO LIOFILIZADO INJETAVEL")
+        );
     }
 
     fn rules_error_after(name: &str, change: impl FnOnce(&mut Value)) -> String {
@@ -3757,6 +3826,100 @@ mod tests {
         assert_eq!(
             group(&groups, "dcb:100|COMPRIMIDO")["form_label"],
             "Comprimido"
+        );
+    }
+
+    /// One registration whose offers carry the given form texts, one offer per text.
+    fn forms_rows(texts: &[&str]) -> Vec<Value> {
+        let offers = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                offer(
+                    "500 MG",
+                    text,
+                    &format!("500 MG SOL INJ CT FA X {}", index + 1),
+                    false.into(),
+                )
+            })
+            .collect();
+        vec![amoxicillin("registration:a", "A", "LAB", &[], offers)]
+    }
+
+    #[test]
+    fn form_label_prefers_the_spelled_out_variant_of_an_abbreviated_text_even_when_less_frequent() {
+        // `p/` is the more frequent text (3 against 1), but the catalog has the same
+        // form spelled out: the label is the spelled-out one, a text of the source.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução para Infusão"
+        );
+        // Among several spelled-out spellings the most frequent one wins, as before,
+        // and the case of the text does not matter for the match.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução Para Infusão",
+            "Solução Para Infusão",
+            "Solução para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução Para Infusão"
+        );
+    }
+
+    #[test]
+    fn form_label_keeps_the_abbreviation_when_the_catalog_has_no_spelled_out_variant() {
+        // Only `p/` exists: it stays as it came, nothing is expanded.
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "Solução p/ Infusão"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
+        );
+        // Another text of the same canonical form that is not the spelled-out variant
+        // (`Simples` is ignored by the canonical form, but the words differ) is not a match.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução Simples para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
+        );
+        // Every abbreviation of the text must be spelled out: a text that still has a
+        // `p/` is not a spelled-out variant of one that has two.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Diluição p/ Infusão",
+            "Solução p/ Diluição p/ Infusão",
+            "Solução p/ Diluição para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA DILUICAO PARA INFUSAO")["form_label"],
+            "Solução p/ Diluição p/ Infusão"
+        );
+        // A tie of the two abbreviated spellings and no spelled-out text: unchanged rule.
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "Solução P/ Infusão"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução P/ Infusão"
+        );
+    }
+
+    #[test]
+    fn form_label_keeps_the_mixed_case_priority_over_a_spelled_out_text_in_capitals() {
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "SOLUÇÃO PARA INFUSÃO"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
         );
     }
 

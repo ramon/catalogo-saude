@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "form_token_replacements": [
-    {"from": "P", "to": "PARA", "reason": "A fonte abrevia \"para\" como \"P\" (ex.: \"SOLUCAO P DILUICAO INJETAVEL\"); a grafia por extenso aparece em outros registros da mesma forma."},
+    {"from": "P", "to": "PARA", "abbreviation": true, "reason": "A fonte abrevia \"para\" como \"P\" (ex.: \"SOLUCAO P DILUICAO INJETAVEL\"); a grafia por extenso aparece em outros registros da mesma forma."},
     {"from": "LIOFILO", "to": "LIOFILIZADO", "reason": "\"PO LIOFILO INJETAVEL\" e \"PO LIOFILIZADO INJETAVEL\" descrevem a mesma forma na fonte."},
     {"from": "DERMATOLOGICO", "to": "DERMATOLOGICA", "reason": "A concordância de gênero varia entre registros da mesma forma (\"CREME DERMATOLOGICO\", \"POMADA DERMATOLOGICA\")."}
   ],
