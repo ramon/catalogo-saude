@@ -279,6 +279,12 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// Largest brand name (`name`) or manufacturer a registration can have, in UTF-8
+/// bytes. Both are copied into every offer of the group, so an unbounded text
+/// would be multiplied by the offers of the registration (ADR 0007). The largest
+/// real ones are 173 and 118 bytes (2026-11-11).
+const MAX_NAME_BYTES: usize = 1024;
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
@@ -587,6 +593,41 @@ fn lists_json(lists: &BTreeSet<String>) -> Value {
     Value::from(lists.iter().cloned().collect::<Vec<_>>())
 }
 
+/// Refuses the catalog when a brand name or a manufacturer is longer than
+/// [`MAX_NAME_BYTES`]: they are copied into every offer, so their size times the
+/// offers of the catalog bounds the output. The message names the field, the first
+/// registration over the limit and its size, and counts the others; it never
+/// prints the text.
+fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let largest = [("name", "marca"), ("manufacturer", "fabricante")]
+            .into_iter()
+            .map(|(field, label)| (field, label, row[field].as_str().map_or(0, str::len)))
+            .filter(|(_, _, size)| *size > MAX_NAME_BYTES)
+            .max_by_key(|(_, _, size)| *size);
+        if let Some((field, label, size)) = largest {
+            registrations += 1;
+            first.get_or_insert((
+                field,
+                label,
+                size,
+                row["source_identifier"]
+                    .as_str()
+                    .map(crate::log_text::log_text)
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    match first {
+        Some((field, label, size, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} registros com {label} acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Builds the groups. Every input must come from [`project`].
 pub(crate) fn build(
     inputs: &[Value],
@@ -594,6 +635,7 @@ pub(crate) fn build(
     classifier: &PortariaClassifier,
     rules: &ClinicalRules,
 ) -> Result<Built, Box<dyn Error>> {
+    check_name_sizes(inputs)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -3774,6 +3816,63 @@ mod tests {
         assert_eq!(empty["summary"]["doses"], serde_json::json!([]));
         assert_eq!(empty["summary"]["tarjas"], serde_json::json!([]));
         assert_eq!(empty["doses"], serde_json::json!([]));
+    }
+
+    fn build_error_of(rows: &[Value]) -> Option<String> {
+        let rules = load_rules(repository_root()).unwrap();
+        let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+        build(&inputs, &dcb(), &classifier(), &rules)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_brand_or_manufacturer_name_over_one_kib_refuses_the_catalog_naming_field_registration_and_size()
+     {
+        let row = |name: &str, manufacturer: &str| {
+            amoxicillin(
+                "registration:big",
+                name,
+                manufacturer,
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            )
+        };
+        // Exactly 1 KiB passes, in either field.
+        let at_limit = "N".repeat(MAX_NAME_BYTES);
+        assert_eq!(build_error_of(&[row(&at_limit, "LAB")]), None);
+        assert_eq!(build_error_of(&[row("A", &at_limit)]), None);
+        // One byte more refuses, and the message names the field, the registration
+        // and the size, never the whole value.
+        let over = "N".repeat(MAX_NAME_BYTES + 1);
+        let error = build_error_of(&[row(&over, "LAB")]).unwrap();
+        assert!(error.contains("name"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
+        assert!(error.contains("1025"), "{error}");
+        assert!(error.contains("1024"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        let error = build_error_of(&[row("A", &over)]).unwrap();
+        assert!(error.contains("manufacturer"), "{error}");
+        assert!(error.contains("1025"), "{error}");
+        // The limit counts bytes (UTF-8), not characters: 513 two-byte letters are 1026 bytes.
+        let accented = "é".repeat(MAX_NAME_BYTES / 2 + 1);
+        assert!(accented.chars().count() < MAX_NAME_BYTES);
+        let error = build_error_of(&[row(&accented, "LAB")]).unwrap();
+        assert!(error.contains("1026"), "{error}");
+        assert_eq!(
+            build_error_of(&[row(&"é".repeat(MAX_NAME_BYTES / 2), "LAB")]),
+            None
+        );
+        // Every registration over the limit is counted, with the first one named.
+        let other = {
+            let mut row = row("A", "LAB");
+            row["source_identifier"] = "registration:other".into();
+            row["manufacturer"] = over.clone().into();
+            row
+        };
+        let error = build_error_of(&[row(&over, "LAB"), other]).unwrap();
+        assert!(error.contains("2 registros"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
     }
 
     #[test]
