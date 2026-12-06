@@ -177,12 +177,24 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
         ignored: singles("form_tokens_ignored", "token")?,
         abbreviations: entries(&json, "form_token_replacements", &path)?
             .iter()
-            .filter(|entry| entry["abbreviation"] == true)
+            .enumerate()
+            .filter_map(|(index, entry)| match entry.get("abbreviation") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(Ok((
+                    text_field(entry, "from", "form_token_replacements", &path),
+                    text_field(entry, "to", "form_token_replacements", &path),
+                ))),
+                // `"true"` or `1` must not read as "not an abbreviation" without a word.
+                Some(other) => Some(Err(format!(
+                    "{}: entrada {} de `form_token_replacements`: `abbreviation` precisa ser true ou false (veio {})",
+                    path.display(),
+                    index + 1,
+                    crate::log_text::log_text(&other.to_string())
+                ))),
+            })
             .map(|entry| {
-                Ok((
-                    text_field(entry, "from", "form_token_replacements", &path)?,
-                    text_field(entry, "to", "form_token_replacements", &path)?,
-                ))
+                let (from, to) = entry?;
+                Ok((from?, to?))
             })
             .collect::<Result<_, Box<dyn Error>>>()?,
     };
@@ -1740,6 +1752,41 @@ mod tests {
             forms.spelled_out_key("PO LIOFILO INJETAVEL"),
             forms.spelled_out_key("PO LIOFILIZADO INJETAVEL")
         );
+    }
+
+    #[test]
+    fn an_abbreviation_flag_that_is_not_a_boolean_is_refused_naming_file_and_entry() {
+        for wrong in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let error = rules_error_after("abbreviation-type", |json| {
+                json["form_token_replacements"][1]["abbreviation"] = wrong.clone();
+            });
+            assert!(error.contains("clinical_medicines.json"), "{error}");
+            assert!(error.contains("form_token_replacements"), "{error}");
+            assert!(error.contains("entrada 2"), "{error}");
+            assert!(error.contains("abbreviation"), "{error}");
+        }
+        // Absent and `false` are valid: only `true` marks an abbreviation.
+        for flag in [None, Some(false)] {
+            let root = temp_root("abbreviation-valid");
+            let mut json: Value =
+                serde_json::from_slice(&fs::read(repository_root().join(RULES_FILE)).unwrap())
+                    .unwrap();
+            let entry = &mut json["form_token_replacements"][1];
+            match flag {
+                Some(flag) => entry["abbreviation"] = flag.into(),
+                None => {
+                    entry.as_object_mut().unwrap().remove("abbreviation");
+                }
+            }
+            fs::write(root.join(RULES_FILE), serde_json::to_vec(&json).unwrap()).unwrap();
+            let rules = load_rules(&root).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(!rules.forms().is_abbreviated("Pomada Dermatológica"));
+        }
     }
 
     fn rules_error_after(name: &str, change: impl FnOnce(&mut Value)) -> String {
