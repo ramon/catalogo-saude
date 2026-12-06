@@ -469,7 +469,9 @@ enum Thousands {
 
 /// Reads the dots of a normalized concentration (decision 8):
 /// - after a digit and before one or two digits, a decimal separator: a comma
-///   ("2.5MG/ML" is "2,5MG/ML");
+///   ("2.5MG/ML" is "2,5MG/ML"); the dots after it, up to the next character that
+///   is neither a digit nor a dot, are inside the fraction and keep the dot
+///   ("1.23.456MG" is "1,23.456MG");
 /// - the dot of a number that starts with `0` ("0.333MG/ML" is "0,333MG/ML"): no
 ///   thousands group starts with zero, so it is a decimal whatever the digits
 ///   after it;
@@ -512,7 +514,12 @@ fn read_dots(text: &str, thousands: Thousands) -> String {
             after_digit && (matches!(following, 1 | 2) || (leading_zero && following > 0));
         let grouping = after_digit && !decimal && following == 3 && !in_fraction;
         match (decimal, grouping, thousands) {
-            (true, _, _) | (_, true, Thousands::Decimal) => key.push(','),
+            (true, _, _) | (_, true, Thousands::Decimal) => {
+                key.push(',');
+                // What follows a decimal separator is a fraction, as after a comma
+                // of the source: `1.23.456` is `1,23.456`, not `1,23456`.
+                in_fraction = true;
+            }
             (_, true, Thousands::Drop) => {}
             _ => key.push('.'),
         }
@@ -3296,6 +3303,15 @@ mod tests {
             ("1,25.333 MG", "1,25.333MG"),
             // Four digits or more after the dot (and not after a leading zero): as it came.
             ("2.5000 MG", "2.5000MG"),
+            // After a dot read as a decimal, the dots that follow are inside the fraction:
+            // `.456` is no thousands group of `1,23`, and the text stays as it came.
+            ("1.23.456MG", "1,23.456MG"),
+            ("0.0.250 MG", "0,0.250MG"),
+            ("1.0.000 MG", "1,0.000MG"),
+            ("0.5.000 MG", "0,5.000MG"),
+            // A new number starts after a character that is not a digit or a dot.
+            ("1.5 MG + 5.000 UI", "1,5MG+5000UI"),
+            ("1.5/5.000 UI", "1,5/5000UI"),
         ] {
             assert_eq!(concentration_key(Some(text)), key, "{text}");
         }
