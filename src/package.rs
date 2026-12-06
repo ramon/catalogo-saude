@@ -105,6 +105,10 @@ impl PackageRules {
 const MAX_CONTAINERS: u64 = 100_000;
 /// Largest number of significant digits of a quantity that is still read.
 const MAX_DIGITS: usize = 12;
+/// Most decimal places of a quantity that is still read (without the zeros at the
+/// end): the shortest `f64` of a smaller number would be written in scientific
+/// notation (`1e-7`), which no reader of this catalog expects. The real ones have 3.
+const MAX_DECIMALS: u8 = 6;
 /// A total below this fits a JSON number (an `f64`) without rounding: 10^15.
 const MAX_TOTAL: u64 = 1_000_000_000_000_000;
 
@@ -138,7 +142,15 @@ impl Quantity {
         } else {
             digits.parse::<u64>().map_err(|_| Unread::Overflow)?
         };
-        Ok(Self::new(mantissa, fraction.len() as u8))
+        let quantity = Self::new(mantissa, fraction.len() as u8);
+        // Below 0,00001 the shortest `f64` is written as `1e-6` as well, so those six
+        // places are out too.
+        if quantity.scale > MAX_DECIMALS
+            || (quantity.scale == MAX_DECIMALS && quantity.mantissa < 10)
+        {
+            return Err(Unread::Overflow);
+        }
+        Ok(quantity)
     }
 
     fn is_zero(self) -> bool {
@@ -655,6 +667,35 @@ mod tests {
         assert_eq!(read_text("CT FA X 0"), Err(Unread::NoNumber));
         // The largest count and quantity that still read.
         assert!(read_text("CT 100000 FA X 999999999 ML").is_ok());
+    }
+
+    #[test]
+    fn a_quantity_with_more_than_six_decimal_places_is_unread_and_no_json_number_is_scientific() {
+        // Seven places: no number (a JSON number would come out as `1e-7`).
+        assert_eq!(read_text("SOL CT FA X 0,0000001 ML"), Err(Unread::Overflow));
+        assert_eq!(read_text("SOL CT FA X 0,1234567 ML"), Err(Unread::Overflow));
+        // Zeros at the end are not places: `0,5000000` is `0,5`.
+        assert_eq!(
+            read_text("SOL CT FA X 0,5000000 ML"),
+            ok(1, "0,5", "mL", "1X0,5ML", "0,5 mL")
+        );
+        // Below 0,00001 the JSON number would be `1e-6`: unread as well.
+        assert_eq!(read_text("SOL CT FA X 0,000001 ML"), Err(Unread::Overflow));
+        assert_eq!(read_text("SOL CT FA X 0,000009 ML"), Err(Unread::Overflow));
+        // Up to six places read, and the JSON number is written in plain decimal
+        // notation, the smallest one included.
+        let rules = load_rules(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        for (description, json) in [
+            ("SOL CT FA X 0,123456 ML", "0.123456"),
+            ("SOL CT FA X 0,000012 ML", "0.000012"),
+            ("SOL CT FA X 0,00001 ML", "0.00001"),
+        ] {
+            let reading = read(description, rules.packages()).unwrap();
+            let text = reading.quantity.to_json().to_string();
+            assert_eq!(text, json, "{description}");
+            assert!(!text.contains('e'), "{description}: {text}");
+            assert!(!reading.total().to_json().to_string().contains('e'));
+        }
     }
 
     #[test]
