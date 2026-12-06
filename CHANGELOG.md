@@ -41,7 +41,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
   substância DCB e forma farmacêutica e organiza cada grupo para a tela de
   prescrição (ADR 0007): `form_label` com o texto original da forma (com
-  acento), `summary` (fabricantes, doses, lista de tarjas e a sugestão de tipo
+  acento; se o catálogo tem a forma por extenso, `para` no lugar de `p/`, vale
+  o texto por extenso), `summary` (fabricantes, doses, lista de tarjas e a sugestão de tipo
   de receita), `doses[]` por concentração, `doses[].packages[]` (quantidade e
   unidade lidas da descrição: unidades nos sólidos, volume nos líquidos, sem
   número quando ilegível; `hospital_restricted` da coluna `RESTRIÇÃO
@@ -61,7 +62,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   formados por dígitos entram no casamento, e um número repetido com nomes
   diferentes é conflito e não casa nenhuma substância. A mesma dose escrita
   `2.5 MG/ML` e `2,5 MG/ML` é uma dose só (um ponto antes de um ou dois
-  dígitos é decimal; antes de três, milhar). Em `doses[].packages[].offers[]`,
+  dígitos é decimal; antes de três, milhar, salvo o `0.` inicial de um número,
+  que é sempre decimal: `0.333 MG/ML` é `0,333MG/ML`). Em `doses[].packages[].offers[]`,
   o campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê
   como `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o
   preço é o objeto `pmc`. A tabela de migração do formato do master
