@@ -75,7 +75,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   (`name`) e fabricante acima de 1 KiB recusam o catálogo `clinical_medicines`
   (o maior real tem 173 e 118 bytes), com mensagem no log; o mesmo vale para
   um registro com mais de 32 formas físicas, 16 classes terapêuticas, 48
-  restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3) e para um
+  restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3), para um
+  valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
+  bytes) e para um
   caractere de controle em marca ou fabricante (nenhum real); depois de um
   ponto lido como decimal, os pontos seguintes da chave ficam como vieram
   (`1.23.456MG` é `1,23.456MG`; nenhuma dose real muda); uma quantidade de
