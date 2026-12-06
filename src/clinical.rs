@@ -340,9 +340,22 @@ struct Registration<'a> {
     /// Presentation indexes by the canonical form of the group they go to.
     assigned: BTreeMap<String, Vec<usize>>,
     unassigned: Vec<usize>,
+    /// Concentration texts (normalized) whose thousands dot is decimal in this
+    /// registration, with their key ([`decimal_dot_texts`]).
+    decimal_dots: HashMap<String, String>,
 }
 
 impl Registration<'_> {
+    /// The key of the concentration of one of its presentations.
+    fn concentration_key(&self, concentration: Option<&str>) -> String {
+        concentration
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| self.decimal_dots.get(&normalized_concentration(text)))
+            .cloned()
+            .unwrap_or_else(|| concentration_key(concentration))
+    }
+
     fn name(&self) -> &str {
         self.row["name"].as_str().unwrap_or_default()
     }
@@ -406,55 +419,118 @@ fn assign_presentations(
 }
 
 /// Upper case without spaces: "20  MG" and "20 MG" are the same concentration.
-/// A dot after a digit and before one or two digits is a decimal separator and
-/// becomes a comma ("2.5 MG/ML" is "2,5MG/ML"), so the dose written either way is
-/// one; before exactly three digits it is a thousands separator and stays
-/// ("1.000 MG"). The exception is the dot of a number that starts with `0`
-/// ("0.333 MG/ML" is "0,333MG/ML"): no thousands group starts with zero, so it
-/// is a decimal whatever the digits after it. Any other dot stays as it came
-/// (ADR 0007, decision 8).
+fn normalized_concentration(text: &str) -> String {
+    text.to_uppercase().split_whitespace().collect()
+}
+
+/// The key of a concentration text, from what the text says alone (the reading of
+/// the dots, below): "2.5 MG/ML" and "2,5 MG/ML" are one dose, and so are "5.000
+/// UI" and "5000 UI". A registration that writes the same dose both ways adds
+/// the evidence of [`decimal_dot_texts`].
 fn concentration_key(concentration: Option<&str>) -> String {
     match concentration.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => decimal_comma(&text.to_uppercase().split_whitespace().collect::<String>()),
+        Some(text) => read_dots(&normalized_concentration(text), Thousands::Drop),
         None => NO_CONCENTRATION.to_string(),
     }
 }
 
-fn decimal_comma(text: &str) -> String {
+/// What a dot after a digit and before exactly three digits is (ADR 0007, decision 8).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Thousands {
+    /// The thousands separator of the source: dropped (`1.000MG` is `1000MG`).
+    Drop,
+    /// A decimal separator: a comma (`17.602G` is `17,602G`). Only a registration
+    /// that writes the same dose both ways says so.
+    Decimal,
+}
+
+/// Reads the dots of a normalized concentration (decision 8):
+/// - after a digit and before one or two digits, a decimal separator: a comma
+///   ("2.5MG/ML" is "2,5MG/ML");
+/// - the dot of a number that starts with `0` ("0.333MG/ML" is "0,333MG/ML"): no
+///   thousands group starts with zero, so it is a decimal whatever the digits
+///   after it;
+/// - after a digit and before exactly three digits, a thousands separator, which
+///   `thousands` drops or reads as a decimal comma. Three digits after a comma
+///   are the fraction of a number, not a group, and keep the dot ("1,0.333MG");
+/// - any other dot stays as it came.
+fn read_dots(text: &str, thousands: Thousands) -> String {
     let characters = text.chars().collect::<Vec<_>>();
     let mut key = String::with_capacity(text.len());
+    // The last character that is neither a digit nor a dot was a comma: the dots
+    // that follow, up to the next such character, are inside a fraction.
+    let mut in_fraction = false;
     for (position, &character) in characters.iter().enumerate() {
-        let decimal = character == '.' && position > 0 && {
-            // The digits after the dot are counted only at a dot that follows a digit.
-            let following = characters[position + 1..]
+        match character {
+            ',' => in_fraction = true,
+            '0'..='9' | '.' => {}
+            _ => in_fraction = false,
+        }
+        if character != '.' {
+            key.push(character);
+            continue;
+        }
+        // The digits after the dot are counted only at a dot that follows a digit.
+        let after_digit = position > 0 && characters[position - 1].is_ascii_digit();
+        let following = if after_digit {
+            characters[position + 1..]
                 .iter()
                 .take_while(|next| next.is_ascii_digit())
-                .count();
-            // The whole integer part is a single `0`: the character before it is
-            // the start or neither a digit nor a separator of a number.
-            let leading_zero = characters[position - 1] == '0'
-                && (position == 1 || !matches!(characters[position - 2], '0'..='9' | '.' | ','));
-            characters[position - 1].is_ascii_digit()
-                && (matches!(following, 1 | 2) || (leading_zero && following > 0))
+                .count()
+        } else {
+            0
         };
-        key.push(if decimal { ',' } else { character });
+        // The whole integer part is a single `0`: the character before it is
+        // the start or neither a digit nor a separator of a number.
+        let leading_zero = after_digit
+            && characters[position - 1] == '0'
+            && (position == 1 || !matches!(characters[position - 2], '0'..='9' | '.' | ','));
+        let decimal =
+            after_digit && (matches!(following, 1 | 2) || (leading_zero && following > 0));
+        let grouping = after_digit && !decimal && following == 3 && !in_fraction;
+        match (decimal, grouping, thousands) {
+            (true, _, _) | (_, true, Thousands::Decimal) => key.push(','),
+            (_, true, Thousands::Drop) => {}
+            _ => key.push('.'),
+        }
     }
     key
 }
 
-/// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1.000MG").
+/// The texts of a registration whose thousands dots are decimal: the registration
+/// writes the same concentration both ways (`17.602 G` and `17,602 G`), and the
+/// text with the dot is that of the comma. The key is that of the comma text, so
+/// the dose is one; the map goes from the normalized text to its key. The other
+/// texts of the registration, and the texts of other registrations, keep the
+/// thousands rule (a plain `1000 G` next to `1.000 G` and `1,000 G` stays 1000 g).
+fn decimal_dot_texts<'a>(concentrations: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    let texts = concentrations
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(normalized_concentration)
+        .collect::<HashSet<_>>();
+    let keys = texts
+        .iter()
+        .map(|text| read_dots(text, Thousands::Drop))
+        .collect::<HashSet<_>>();
+    texts
+        .into_iter()
+        .filter_map(|text| {
+            let decimal = read_dots(&text, Thousands::Decimal);
+            (decimal != read_dots(&text, Thousands::Drop) && keys.contains(&decimal))
+                .then_some((text, decimal))
+        })
+        .collect()
+}
+
+/// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1000MG").
 /// Ratios ("50MG/ML"), percentages and associations ("37,5MG+325MG") have none.
 fn dose_mg(key: &str) -> Option<f64> {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| {
-        Regex::new(r"^(\d+(?:\.\d{3})*(?:,\d+)?)(MG|G|MCG)$").expect("valid dose pattern")
-    });
+    let pattern = PATTERN
+        .get_or_init(|| Regex::new(r"^(\d+(?:,\d+)?)(MG|G|MCG)$").expect("valid dose pattern"));
     let captures = pattern.captures(key)?;
-    let number = captures[1]
-        .replace('.', "")
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()?;
+    let number = captures[1].replace(',', ".").parse::<f64>().ok()?;
     Some(match &captures[2] {
         "G" => number * 1000.0,
         "MCG" => number / 1000.0,
@@ -716,6 +792,11 @@ pub(crate) fn build(
             declared_forms,
             assigned,
             unassigned,
+            decimal_dots: decimal_dot_texts(
+                presentations
+                    .iter()
+                    .filter_map(|presentation| presentation["concentration"].as_str()),
+            ),
         });
     }
     registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
@@ -972,7 +1053,7 @@ fn group_facts<'a>(
             let item = &registration.presentations()[presentation];
             let concentration = item["concentration"].as_str();
             let aggregate = aggregates
-                .entry(concentration_key(concentration))
+                .entry(registration.concentration_key(concentration))
                 .or_insert_with(|| PresentationAggregate {
                     display: concentration
                         .map(str::trim)
@@ -3030,7 +3111,8 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_is_a_decimal_comma_before_one_or_two_digits_and_a_thousands_mark_before_three() {
+    fn a_dot_is_a_decimal_comma_before_one_or_two_digits_and_a_thousands_mark_before_three_is_dropped()
+     {
         for (text, key) in [
             ("2.5 MG/ML", "2,5MG/ML"),
             ("2,5 MG/ML", "2,5MG/ML"),
@@ -3041,13 +3123,16 @@ mod tests {
                 "(99,65+1,5+2,5+1,0)MEQ/L",
             ),
             ("250 MG/1.25 G", "250MG/1,25G"),
-            // Three digits after the dot: the thousands separator of the source.
-            ("1.000 MG", "1.000MG"),
-            ("1.200.000 UI", "1.200.000UI"),
-            ("5.000.000 UI", "5.000.000UI"),
-            ("10.000 UI/G + 25 MG/G", "10.000UI/G+25MG/G"),
+            // Exactly three digits after the dot: the thousands separator of the source,
+            // dropped from the key (`5.000UI` and `5000UI` are one dose).
+            ("1.000 MG", "1000MG"),
+            ("1.200.000 UI", "1200000UI"),
+            ("5.000.000 UI", "5000000UI"),
+            ("100.000 UI/G", "100000UI/G"),
+            ("10.000 UI/G + 25 MG/G", "10000UI/G+25MG/G"),
+            ("1.000,5 MG", "1000,5MG"),
             // A dot that does not follow a digit, or is followed by no digit, stays.
-            ("25.000 U.I./G", "25.000U.I./G"),
+            ("25.000 U.I./G", "25000U.I./G"),
             ("U.I. 5", "U.I.5"),
             ("5.", "5."),
             // More than three digits: neither a decimal nor a thousands group; as it came.
@@ -3060,20 +3145,28 @@ mod tests {
                 "20 MG/ML + 0.333 MG/ML + 1.0 MCG/ML",
                 "20MG/ML+0,333MG/ML+1,0MCG/ML",
             ),
-            ("(0.125 + 9.532) MG", "(0,125+9.532)MG"),
+            ("(0.125 + 9.532) MG", "(0,125+9532)MG"),
             ("50 MG/0.333 ML", "50MG/0,333ML"),
             ("2-0.333 MG", "2-0,333MG"),
             // A zero inside a number, or after a digit or a comma, does not start one.
-            ("10.500 MG", "10.500MG"),
-            ("100.250 MG", "100.250MG"),
+            ("10.500 MG", "10500MG"),
+            ("100.250 MG", "100250MG"),
+            ("9.532 MG", "9532MG"),
+            // The three digits after a comma are the fraction of a number, not a group.
             ("1,0.333 MG", "1,0.333MG"),
-            ("9.532 MG", "9.532MG"),
+            ("1,25.333 MG", "1,25.333MG"),
+            // Four digits or more after the dot (and not after a leading zero): as it came.
+            ("2.5000 MG", "2.5000MG"),
         ] {
             assert_eq!(concentration_key(Some(text)), key, "{text}");
         }
         // The dose rule reads the strength once the separator is a comma.
         assert_eq!(dose_mg(&concentration_key(Some("2.5 MG"))), Some(2.5));
         assert_eq!(dose_mg(&concentration_key(Some("1.000 MG"))), Some(1000.0));
+        assert_eq!(
+            dose_mg(&concentration_key(Some("10.500 MG"))),
+            Some(10500.0)
+        );
         // A leading `0.` is read as a decimal by the dose rule too, not as thousands.
         assert_eq!(dose_mg(&concentration_key(Some("0.125 MG"))), Some(0.125));
     }
@@ -3102,7 +3195,9 @@ mod tests {
         let group = group(&groups, "dcb:100|COMPRIMIDO");
         let doses = group["doses"].as_array().unwrap();
         assert_eq!(doses.len(), 2);
-        // The order is the natural one of the keys (`1.000MG` reads as 1, as before).
+        // The order is the natural one of the keys: `1000MG` is after `2,5MG`.
+        assert_eq!(doses[0]["concentration_key"], "2,5MG");
+        assert_eq!(doses[1]["concentration_key"], "1000MG");
         let dose = doses
             .iter()
             .find(|dose| dose["concentration_key"] == "2,5MG")
@@ -3113,24 +3208,161 @@ mod tests {
             dose["registrations"],
             serde_json::json!(["registration:a", "registration:b"])
         );
-        assert!(
-            doses
-                .iter()
-                .any(|dose| dose["concentration_key"] == "1.000MG")
-        );
         assert_eq!(dose["packages"].as_array().unwrap().len(), 1);
         assert_eq!(dose["packages"][0]["offers"].as_array().unwrap().len(), 2);
         assert_eq!(
             group["summary"]["doses"],
-            serde_json::json!(["1.000 MG", "2.5 MG"])
+            serde_json::json!(["2.5 MG", "1.000 MG"])
         );
+    }
+
+    fn doses_of(rows: &[Value]) -> Vec<Value> {
+        let groups = groups_of(rows);
+        group(&groups, "dcb:100|COMPRIMIDO")["doses"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn registration_with(id: &str, concentrations: &[&str]) -> Value {
+        amoxicillin(
+            id,
+            id,
+            "LAB",
+            &[],
+            concentrations
+                .iter()
+                .map(|concentration| {
+                    offer(
+                        concentration,
+                        "Comprimido",
+                        &format!("{concentration} COM CT BL X 30"),
+                        false.into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_thousands_dot_is_dropped_so_5_000_ui_and_5000_ui_are_one_dose() {
+        let doses = doses_of(&[
+            registration_with("registration:a", &["5.000 UI"]),
+            registration_with("registration:b", &["5000 UI"]),
+            registration_with("registration:c", &["1.250 MG", "1.250MG"]),
+            registration_with("registration:d", &["1250 MG"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["1250MG", "5000UI"]);
+        let dose = |key: &str| {
+            doses
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()
+        };
+        // The text shown is the first one as written; no dose is lost.
+        assert_eq!(dose("5000UI")["concentration"], "5.000 UI");
+        assert_eq!(
+            dose("5000UI")["registrations"],
+            serde_json::json!(["registration:a", "registration:b"])
+        );
+        assert_eq!(
+            dose("1250MG")["registrations"],
+            serde_json::json!(["registration:c", "registration:d"])
+        );
+        let offers = |key: &str| {
+            dose(key)["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|package| package["offers"].as_array().unwrap().len())
+                .sum::<usize>()
+        };
+        assert_eq!(offers("5000UI"), 2);
+        assert_eq!(offers("1250MG"), 3);
+    }
+
+    #[test]
+    fn a_registration_that_writes_one_dose_with_a_dot_and_with_a_comma_reads_the_dot_as_decimal() {
+        let doses = doses_of(&[
+            // The same registration writes `17.602 G` and `17,602 G`: one dose, 17,602 g.
+            registration_with("registration:a", &["17.602 G", "17,602 G"]),
+            // Another registration that writes only `17.602 G` has no such evidence:
+            // the dot is a thousands mark there (17602 g), as the rule of the key says.
+            registration_with("registration:b", &["17.602 G"]),
+            // `1.000 G` and `1,000 G` in one registration: the dot is decimal (1 g)...
+            registration_with("registration:c", &["1.000 G", "1,000 G", "1000 G"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        // ...and the plain `1000 G` of the same registration stays 1000 g.
+        assert_eq!(keys, ["1,000G", "17,602G", "1000G", "17602G"]);
+        let dose = |key: &str| {
+            doses
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()
+        };
+        assert_eq!(
+            dose("17,602G")["registrations"],
+            serde_json::json!(["registration:a"])
+        );
+        assert_eq!(
+            dose("17602G")["registrations"],
+            serde_json::json!(["registration:b"])
+        );
+        assert_eq!(
+            dose("1,000G")["registrations"],
+            serde_json::json!(["registration:c"])
+        );
+        assert_eq!(
+            dose("1000G")["registrations"],
+            serde_json::json!(["registration:c"])
+        );
+        // Two offers of registration a (`17.602 G` and `17,602 G`) are in the one dose.
+        let offers = dose("17,602G")["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|package| package["offers"].as_array().unwrap().len())
+            .sum::<usize>();
+        assert_eq!(offers, 2);
+    }
+
+    #[test]
+    fn the_registration_rule_reads_whole_associations_and_leaves_other_dots_alone() {
+        let doses = doses_of(&[
+            registration_with(
+                "registration:a",
+                &[
+                    "3,0 G + 0.352 G + 17.602 G + 11,735 G",
+                    "3,0 G + 0,352 G + 17,602 G + 11,735 G",
+                ],
+            ),
+            // The rule changes nothing when no other text of the registration matches
+            // after swapping every thousands dot for a comma.
+            registration_with("registration:b", &["1.200.000 UI", "1,200 UI"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains(&"1,200UI"), "{keys:?}");
+        assert!(keys.contains(&"1200000UI"), "{keys:?}");
+        assert!(keys.contains(&"3,0G+0,352G+17,602G+11,735G"), "{keys:?}");
     }
 
     #[test]
     fn dose_reads_plain_strengths_only() {
         assert_eq!(dose_mg("100MG"), Some(100.0));
         assert_eq!(dose_mg("0,5G"), Some(500.0));
-        assert_eq!(dose_mg("1.000MG"), Some(1000.0));
+        assert_eq!(dose_mg("1000MG"), Some(1000.0));
         assert_eq!(dose_mg("250MCG"), Some(0.25));
         assert_eq!(dose_mg("50MG/ML"), None);
         assert_eq!(dose_mg("37,5MG+325MG"), None);
