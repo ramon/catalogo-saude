@@ -308,6 +308,14 @@ const MAX_CLASSES: usize = 16;
 const MAX_RESTRICTIONS: usize = 48;
 const MAX_TARJAS: usize = 16;
 
+// The caps keep 4 to 8 times of room over the largest real values (8, 4, 9 and 3).
+const _: () = {
+    assert!(MAX_FORMS >= 4 * 8 && MAX_FORMS <= 8 * 8);
+    assert!(MAX_CLASSES >= 4 * 4 && MAX_CLASSES <= 8 * 4);
+    assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
+    assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
+};
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
@@ -4293,12 +4301,6 @@ mod tests {
         assert!(error.contains(" 2 registros com"), "{error}");
         assert!(error.contains("registration:a"), "{error}");
         assert!(error.contains("campo tarja"), "{error}");
-        // Real values of today fit with room to spare: the largest of 2026-11-11 are 8
-        // forms, 4 classes, 9 restrictions and 3 tarjas.
-        assert!(MAX_FORMS >= 4 * 8 && MAX_CLASSES >= 4 * 4);
-        assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_TARJAS >= 4 * 3);
-        assert!(MAX_FORMS <= 8 * 8 && MAX_CLASSES <= 8 * 4);
-        assert!(MAX_RESTRICTIONS <= 8 * 9 && MAX_TARJAS <= 8 * 3);
     }
 
     #[test]
