@@ -297,6 +297,17 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
 /// real ones are 173 and 118 bytes (2026-11-11).
 const MAX_NAME_BYTES: usize = 1024;
 
+/// Largest number of distinct values a registration can have in each multivalued
+/// field the grouping reads: the forms (`physical_forms`, `CO_FORMA_FISICA`) make a
+/// group each, and the classes, restrictions and tarjas are copied into every group
+/// of the registration (and into every brand of it), so without a cap their product
+/// is the output (ADR 0007). The largest real ones are 8, 4, 9 and 3 (2026-11-11):
+/// 4, 4, 5.3 and 5.3 times of room.
+const MAX_FORMS: usize = 32;
+const MAX_CLASSES: usize = 16;
+const MAX_RESTRICTIONS: usize = 48;
+const MAX_TARJAS: usize = 16;
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
@@ -700,27 +711,91 @@ fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
             .max_by_key(|(_, size)| *size);
         if let Some((field, size)) = largest {
             registrations += 1;
-            first.get_or_insert((
-                field,
-                size,
-                row["source_identifier"]
-                    .as_str()
-                    .map(crate::log_text::log_text)
-                    .unwrap_or_default(),
-            ));
+            first.get_or_insert((field, size, registration_id(row)));
         }
     }
     match first {
         Some((field, size, id)) => Err(format!(
             "Medicamentos clínicos recusados: {registrations} {} com marca (name) ou fabricante (manufacturer) acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
-            if registrations == 1 {
-                "registro"
-            } else {
-                "registros"
-            }
+            registrations_noun(registrations)
         )),
         None => Ok(()),
     }
+}
+
+/// `"registro"` or `"registros"`, for the count of the refusal messages.
+fn registrations_noun(count: usize) -> &'static str {
+    if count == 1 { "registro" } else { "registros" }
+}
+
+/// Refuses a control character (Unicode category `Cc`: the C0 and C1 controls and
+/// DEL) in the brand or the manufacturer of a registration. The JSON writer
+/// escapes it as `\u00XX`, six bytes for one, so a text under the cap of
+/// [`MAX_NAME_BYTES`] could still grow six times in each offer; no real text has
+/// one (ADR 0007). The message names the field, the first registration and the
+/// count; it never prints the text.
+fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let field = ["name", "manufacturer"].into_iter().find(|field| {
+            row[*field]
+                .as_str()
+                .is_some_and(|text| text.chars().any(char::is_control))
+        });
+        if let Some(field) = field {
+            registrations += 1;
+            first.get_or_insert((field, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com caractere de controle em marca (name) ou fabricante (manufacturer) (ADR 0007); o primeiro é {id}, campo {field}",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a registration with more distinct values than the cap in a multivalued
+/// field the grouping copies ([`MAX_FORMS`] and the others): the forms make the
+/// groups of the registration and the other values are copied into each of them.
+/// The message names the field, the first registration, its count and the cap, and
+/// counts the registrations over a cap; it never prints a value.
+fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
+    const CAPS: [(&str, usize); 4] = [
+        ("physical_forms", MAX_FORMS),
+        ("therapeutic_classes", MAX_CLASSES),
+        ("regulatory_restrictions", MAX_RESTRICTIONS),
+        ("tarja", MAX_TARJAS),
+    ];
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = CAPS.into_iter().find_map(|(field, cap)| {
+            let count = string_set(&row[field]).len();
+            (count > cap).then_some((field, count, cap))
+        });
+        if let Some((field, count, cap)) = over {
+            registrations += 1;
+            first.get_or_insert((field, count, cap, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, count, cap, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The identifier of a registration, as safe text for the log.
+fn registration_id(row: &Value) -> String {
+    row["source_identifier"]
+        .as_str()
+        .map(crate::log_text::log_text)
+        .unwrap_or_default()
 }
 
 /// Builds the groups. Every input must come from [`project`].
@@ -731,6 +806,8 @@ pub(crate) fn build(
     rules: &ClinicalRules,
 ) -> Result<Built, Box<dyn Error>> {
     check_name_sizes(inputs)?;
+    check_control_characters(inputs)?;
+    check_value_counts(inputs)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -4131,6 +4208,127 @@ mod tests {
         assert_eq!(empty["summary"]["doses"], serde_json::json!([]));
         assert_eq!(empty["summary"]["tarjas"], serde_json::json!([]));
         assert_eq!(empty["doses"], serde_json::json!([]));
+    }
+
+    /// A registration with the given number of distinct values in each multivalued
+    /// field the grouping copies.
+    fn with_values(id: &str, field: &str, count: usize) -> Value {
+        let mut row = amoxicillin(
+            id,
+            "A",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        );
+        row[field] = (0..count)
+            .map(|number| format!("{field}-{number}"))
+            .collect::<Vec<_>>()
+            .into();
+        row
+    }
+
+    #[test]
+    fn a_registration_with_more_distinct_values_than_the_cap_in_a_multivalued_field_refuses_the_catalog()
+     {
+        for (field, cap) in [
+            ("physical_forms", MAX_FORMS),
+            ("therapeutic_classes", MAX_CLASSES),
+            ("regulatory_restrictions", MAX_RESTRICTIONS),
+            ("tarja", MAX_TARJAS),
+        ] {
+            // Exactly the cap passes; one more refuses, naming field, registration,
+            // count and cap, and never printing a value.
+            assert_eq!(
+                build_error_of(&[with_values("registration:big", field, cap)]),
+                None,
+                "{field}"
+            );
+            let error = build_error_of(&[with_values("registration:big", field, cap + 1)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains("registration:big"), "{error}");
+            assert!(
+                error.contains(&format!("{} valores distintos", cap + 1)),
+                "{error}"
+            );
+            assert!(error.contains(&format!("teto de {cap}")), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            assert!(!error.contains(&format!("{field}-0")), "{error}");
+            assert!(error.len() < 400, "{error}");
+        }
+    }
+
+    #[test]
+    fn the_cap_counts_distinct_values_and_the_catalog_refuses_before_any_group_is_built() {
+        // The same value repeated many times is one value.
+        let mut row = with_values("registration:same", "physical_forms", 1);
+        row["physical_forms"] = vec!["COMPRIMIDO"; 10 * MAX_FORMS].into();
+        assert_eq!(build_error_of(&[row]), None);
+        // Several registrations over a cap are counted, with the first one named.
+        let error = build_error_of(&[
+            with_values("registration:a", "tarja", MAX_TARJAS + 1),
+            with_values("registration:b", "physical_forms", MAX_FORMS + 1),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo tarja"), "{error}");
+        // Real values of today fit with room to spare: the largest of 2026-11-11 are 8
+        // forms, 4 classes, 9 restrictions and 3 tarjas.
+        assert!(MAX_FORMS >= 4 * 8 && MAX_CLASSES >= 4 * 4);
+        assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_TARJAS >= 4 * 3);
+        assert!(MAX_FORMS <= 8 * 8 && MAX_CLASSES <= 8 * 4);
+        assert!(MAX_RESTRICTIONS <= 8 * 9 && MAX_TARJAS <= 8 * 3);
+    }
+
+    #[test]
+    fn a_control_character_in_the_brand_or_the_manufacturer_refuses_the_catalog() {
+        let row = |name: &str, manufacturer: &str| {
+            amoxicillin(
+                "registration:ctl",
+                name,
+                manufacturer,
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            )
+        };
+        // Characters that are not controls pass: spaces, a no-break space, accents,
+        // a zero-width joiner and an emoji.
+        assert_eq!(
+            build_error_of(&[row("Ação\u{a0}Forte\u{200d} \u{1f48a}", "LAB  S/A")]),
+            None
+        );
+        // Every character of the Unicode category Cc refuses, in either field: C0
+        // (tab, line feed, the escape), DEL and C1.
+        for control in [
+            '\u{1}', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}',
+        ] {
+            for (name, manufacturer, field) in [
+                (format!("A{control}B"), "LAB".to_string(), "name"),
+                ("A".to_string(), format!("{control}LAB"), "manufacturer"),
+            ] {
+                let error = build_error_of(&[row(&name, &manufacturer)]).unwrap();
+                assert!(
+                    error.starts_with("Medicamentos clínicos recusados: "),
+                    "{error}"
+                );
+                assert!(error.contains("caractere de controle"), "{error}");
+                assert!(error.contains(&format!("campo {field}")), "{error}");
+                assert!(error.contains(" 1 registro com"), "{error}");
+                assert!(error.contains("registration:ctl"), "{error}");
+                assert!(error.contains("ADR 0007"), "{error}");
+                // The text is never printed.
+                assert!(!error.contains(control), "{error:?}");
+                assert!(error.len() < 400, "{error}");
+            }
+        }
+        // Every registration with a control character is counted.
+        let error = build_error_of(&[row("A\u{1}", "LAB"), row("A", "L\u{2}")]).unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
     }
 
     fn build_error_of(rows: &[Value]) -> Option<String> {
