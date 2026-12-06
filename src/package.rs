@@ -21,6 +21,19 @@ pub(crate) enum Unit {
 }
 
 impl Unit {
+    /// Every unit, so that a published name is read back without a second list.
+    const ALL: [Self; 9] = [
+        Self::Item,
+        Self::Milliliter,
+        Self::Liter,
+        Self::Gram,
+        Self::Milligram,
+        Self::Kilogram,
+        Self::Dose,
+        Self::Actuation,
+        Self::Jet,
+    ];
+
     /// The unit as published (`unit` of a package).
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -38,19 +51,7 @@ impl Unit {
 
     /// Reads a published unit name; `None` outside the closed set.
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        [
-            Self::Item,
-            Self::Milliliter,
-            Self::Liter,
-            Self::Gram,
-            Self::Milligram,
-            Self::Kilogram,
-            Self::Dose,
-            Self::Actuation,
-            Self::Jet,
-        ]
-        .into_iter()
-        .find(|unit| unit.as_str() == name)
+        Self::ALL.into_iter().find(|unit| unit.as_str() == name)
     }
 }
 
@@ -181,14 +182,15 @@ impl Quantity {
         if self.scale == 0 {
             return self.mantissa.into();
         }
+        // At most 12 digits and 6 places: always a finite decimal, so a failure here
+        // would be a bug of the reader, not data, and must not become a silent `null`.
         self.text()
             .replace(',', ".")
             .parse::<f64>()
-            .map_or(serde_json::Value::Null, serde_json::Value::from)
+            .map(serde_json::Value::from)
+            .expect("a quantity read by the reader is a finite decimal")
     }
-}
 
-impl Quantity {
     /// The mantissa as if the scale were `scale` (at least the own scale).
     fn scaled(self, scale: u8) -> u128 {
         u128::from(self.mantissa) * 10u128.pow(u32::from(scale - self.scale))
@@ -759,6 +761,20 @@ mod tests {
         let reading = read("SOL CT 4 FA X 0,5 ML", rules.packages()).unwrap();
         assert_eq!(reading.quantity.to_json().to_string(), "0.5");
         assert_eq!(reading.total().to_json().to_string(), "2");
+    }
+
+    #[test]
+    fn every_readable_quantity_is_a_json_number_and_every_unit_reads_back_its_name() {
+        for scale in 0..=MAX_DECIMALS {
+            for mantissa in [10, 123_456, 999_999_999_999] {
+                let quantity = Quantity::new(mantissa, scale);
+                assert!(quantity.to_json().is_number(), "{mantissa} / 10^{scale}");
+            }
+        }
+        for unit in Unit::ALL {
+            assert_eq!(Unit::parse(unit.as_str()), Some(unit));
+        }
+        assert_eq!(Unit::parse("litro"), None);
     }
 
     #[test]
