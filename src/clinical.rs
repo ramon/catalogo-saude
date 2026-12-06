@@ -693,16 +693,15 @@ fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let largest = [("name", "marca"), ("manufacturer", "fabricante")]
+        let largest = ["name", "manufacturer"]
             .into_iter()
-            .map(|(field, label)| (field, label, row[field].as_str().map_or(0, str::len)))
-            .filter(|(_, _, size)| *size > MAX_NAME_BYTES)
-            .max_by_key(|(_, _, size)| *size);
-        if let Some((field, label, size)) = largest {
+            .map(|field| (field, row[field].as_str().map_or(0, str::len)))
+            .filter(|(_, size)| *size > MAX_NAME_BYTES)
+            .max_by_key(|(_, size)| *size);
+        if let Some((field, size)) = largest {
             registrations += 1;
             first.get_or_insert((
                 field,
-                label,
                 size,
                 row["source_identifier"]
                     .as_str()
@@ -712,8 +711,13 @@ fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
         }
     }
     match first {
-        Some((field, label, size, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} registros com {label} acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes"
+        Some((field, size, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com marca (name) ou fabricante (manufacturer) acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
+            if registrations == 1 {
+                "registro"
+            } else {
+                "registros"
+            }
         )),
         None => Ok(()),
     }
@@ -4157,13 +4161,14 @@ mod tests {
         // and the size, never the whole value.
         let over = "N".repeat(MAX_NAME_BYTES + 1);
         let error = build_error_of(&[row(&over, "LAB")]).unwrap();
-        assert!(error.contains("name"), "{error}");
+        assert!(error.contains("campo name"), "{error}");
+        assert!(error.contains(" 1 registro com"), "{error}");
         assert!(error.contains("registration:big"), "{error}");
         assert!(error.contains("1025"), "{error}");
         assert!(error.contains("1024"), "{error}");
         assert!(error.len() < 400, "{error}");
         let error = build_error_of(&[row("A", &over)]).unwrap();
-        assert!(error.contains("manufacturer"), "{error}");
+        assert!(error.contains("campo manufacturer"), "{error}");
         assert!(error.contains("1025"), "{error}");
         // The limit counts bytes (UTF-8), not characters: 513 two-byte letters are 1026 bytes.
         let accented = "é".repeat(MAX_NAME_BYTES / 2 + 1);
