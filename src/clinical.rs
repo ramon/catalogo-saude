@@ -308,12 +308,20 @@ const MAX_CLASSES: usize = 16;
 const MAX_RESTRICTIONS: usize = 48;
 const MAX_TARJAS: usize = 16;
 
-// The caps keep 4 to 8 times of room over the largest real values (8, 4, 9 and 3).
+/// Largest value of those multivalued fields, in UTF-8 bytes. A value is copied
+/// with the registration into each group (and brand) it makes, so the count cap
+/// alone still lets a few dozen long values multiply into hundreds of megabytes
+/// (ADR 0007). The largest real value is 93 bytes (2026-11-11): 11 times of room.
+const MAX_VALUE_BYTES: usize = 1024;
+
+// The caps of count keep 4 to 8 times of room over the largest real values (8, 4,
+// 9 and 3); the cap of size, at least 4 times over the largest real one.
 const _: () = {
     assert!(MAX_FORMS >= 4 * 8 && MAX_FORMS <= 8 * 8);
     assert!(MAX_CLASSES >= 4 * 4 && MAX_CLASSES <= 8 * 4);
     assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
     assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
+    assert!(MAX_VALUE_BYTES >= 4 * 93);
 };
 
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
@@ -805,6 +813,45 @@ fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
     }
 }
 
+/// Refuses a registration with a value longer than [`MAX_VALUE_BYTES`] in a
+/// multivalued field the grouping copies (forms, classes, restrictions and
+/// tarjas). The message names the field, the first registration and the size of
+/// its longest value, and counts the registrations over the cap; it never prints
+/// a value.
+fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
+    const FIELDS: [&str; 4] = [
+        "physical_forms",
+        "therapeutic_classes",
+        "regulatory_restrictions",
+        "tarja",
+    ];
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = FIELDS.into_iter().find_map(|field| {
+            let size = row[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .max()?;
+            (size > MAX_VALUE_BYTES).then_some((field, size))
+        });
+        if let Some((field, size)) = over {
+            registrations += 1;
+            first.get_or_insert((field, size, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, size, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The identifier of a registration, as safe text for the log.
 fn registration_id(row: &Value) -> String {
     row["source_identifier"]
@@ -823,6 +870,7 @@ pub(crate) fn build(
     check_name_sizes(inputs)?;
     check_control_characters(inputs)?;
     check_value_counts(inputs)?;
+    check_value_sizes(inputs)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -4296,6 +4344,68 @@ mod tests {
         let error = build_error_of(&[
             with_values("registration:a", "tarja", MAX_TARJAS + 1),
             with_values("registration:b", "physical_forms", MAX_FORMS + 1),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo tarja"), "{error}");
+    }
+
+    #[test]
+    fn a_value_over_one_kib_in_a_multivalued_field_refuses_the_catalog() {
+        for field in [
+            "physical_forms",
+            "therapeutic_classes",
+            "regulatory_restrictions",
+            "tarja",
+        ] {
+            let with_value = |id: &str, value: &str| {
+                let mut row = with_values(id, field, 2);
+                row[field][1] = value.into();
+                row
+            };
+            // Exactly 1 KiB passes; one byte more refuses, naming field,
+            // registration and size, and never printing the value.
+            let at_limit = "V".repeat(MAX_VALUE_BYTES);
+            assert_eq!(
+                build_error_of(&[with_value("registration:big", &at_limit)]),
+                None,
+                "{field}"
+            );
+            let over = "V".repeat(MAX_VALUE_BYTES + 1);
+            let error = build_error_of(&[with_value("registration:big", &over)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains("registration:big"), "{error}");
+            assert!(error.contains("1025 bytes"), "{error}");
+            assert!(error.contains("teto de 1024 bytes"), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            assert!(!error.contains("VVVV"), "{error}");
+            assert!(error.len() < 400, "{error}");
+            // The limit counts bytes (UTF-8), not characters.
+            let accented = "é".repeat(MAX_VALUE_BYTES / 2 + 1);
+            assert!(accented.chars().count() < MAX_VALUE_BYTES);
+            let error = build_error_of(&[with_value("registration:big", &accented)]).unwrap();
+            assert!(error.contains("1026 bytes"), "{error}");
+            let accented = "é".repeat(MAX_VALUE_BYTES / 2);
+            assert_eq!(
+                build_error_of(&[with_value("registration:big", &accented)]),
+                None
+            );
+        }
+        // Every registration over the limit is counted, with the first one named.
+        let big = |id: &str, field: &str| {
+            let mut row = with_values(id, field, 1);
+            row[field][0] = "V".repeat(MAX_VALUE_BYTES + 1).into();
+            row
+        };
+        let error = build_error_of(&[
+            big("registration:a", "tarja"),
+            big("registration:b", "physical_forms"),
         ])
         .unwrap();
         assert!(error.contains(" 2 registros com"), "{error}");
