@@ -1291,6 +1291,8 @@ fn render(
         .collect::<HashMap<_, _>>();
     let mut brand_doses: Vec<Vec<BrandDose>> = facts.members.iter().map(|_| Vec::new()).collect();
 
+    // Only a brand with an offer in the group is a manufacturer to prescribe from.
+    let mut manufacturers = BTreeSet::new();
     let mut doses_json = Vec::with_capacity(facts.keys.len());
     for key in &facts.keys {
         let aggregate = &facts.aggregates[key];
@@ -1299,6 +1301,12 @@ fn render(
         for &(registration, presentation) in &aggregate.items {
             let brand = &registrations[registration];
             let item = &brand.presentations()[presentation];
+            if let Some(manufacturer) = brand.row["manufacturer"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+            {
+                manufacturers.insert(manufacturer.to_string());
+            }
             let hospital_restricted = hospital_restricted(&item["hospital_restricted"]);
             let reading = match read(
                 item["description"].as_str().unwrap_or_default(),
@@ -1398,16 +1406,12 @@ fn render(
         }));
     }
 
-    let mut manufacturers = BTreeSet::new();
     let mut tarjas = BTreeSet::new();
     let mut brands_json = Vec::with_capacity(facts.members.len());
     let mut audit_brands = Vec::with_capacity(facts.members.len());
     for (member, doses) in facts.members.iter().zip(brand_doses) {
         let registration = &registrations[member.registration];
         let row = registration.row;
-        if let Some(manufacturer) = row["manufacturer"].as_str().filter(|text| !text.is_empty()) {
-            manufacturers.insert(manufacturer.to_string());
-        }
         tarjas.extend(string_set(&row["tarja"]));
         brands_json.push(serde_json::json!({
             "source_identifier": row["source_identifier"],
@@ -3770,6 +3774,57 @@ mod tests {
         assert_eq!(empty["summary"]["doses"], serde_json::json!([]));
         assert_eq!(empty["summary"]["tarjas"], serde_json::json!([]));
         assert_eq!(empty["doses"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn summary_manufacturers_are_only_those_of_the_brands_with_an_offer() {
+        let groups = groups_of(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB WITH OFFER",
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            ),
+            // A brand without any presentation in the group: it stays in `brands[]`
+            // with no doses, but its manufacturer offers nothing to prescribe.
+            amoxicillin("registration:b", "B", "LAB WITHOUT OFFER", &[], vec![]),
+        ]);
+        let only = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(
+            only["summary"]["manufacturers"],
+            serde_json::json!(["LAB WITH OFFER"])
+        );
+        let brands = only["brands"].as_array().unwrap();
+        assert_eq!(brands.len(), 2);
+        let without = brands
+            .iter()
+            .find(|brand| brand["source_identifier"] == "registration:b")
+            .unwrap();
+        assert_eq!(without["manufacturer"], "LAB WITHOUT OFFER");
+        assert_eq!(without["doses"], serde_json::json!([]));
+        // The manufacturers of the offers are the manufacturers of the summary.
+        let offered = only["doses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|dose| dose["packages"].as_array().unwrap())
+            .flat_map(|package| package["offers"].as_array().unwrap())
+            .map(|offer| offer["manufacturer"].as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        let published = only["summary"]["manufacturers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(published, offered);
+        // A group without offers has no manufacturers either.
+        let groups = groups_of(&[amoxicillin("registration:c", "C", "LAB C", &[], vec![])]);
+        assert_eq!(
+            group(&groups, "dcb:100|COMPRIMIDO")["summary"]["manufacturers"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
