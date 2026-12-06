@@ -602,6 +602,9 @@ struct GroupBuilder {
 /// One concentration of a group.
 struct PresentationAggregate {
     display: Option<String>,
+    /// Every text the dose was written with (trimmed), for the audit: the dose is
+    /// one even when its texts differ (`5.000 UI`, `5000 UI`).
+    texts: BTreeSet<String>,
     registrations: BTreeSet<usize>,
     items: Vec<(usize, usize)>,
 }
@@ -1059,9 +1062,16 @@ fn group_facts<'a>(
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
                         .map(str::to_string),
+                    texts: BTreeSet::new(),
                     registrations: BTreeSet::new(),
                     items: Vec::new(),
                 });
+            aggregate.texts.extend(
+                concentration
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
+            );
             aggregate.registrations.insert(member.registration);
             aggregate.items.push((member.registration, presentation));
         }
@@ -1577,6 +1587,7 @@ fn render(
         .map(|key| {
             serde_json::json!({
                 "concentration_key": key,
+                "source_concentrations": facts.aggregates[key].texts,
                 "portaria_rule": facts.presentation_rules[key].to_json(),
                 "sncr_suggestion": facts.presentation_suggestions[key].evidence_json(),
             })
@@ -3282,6 +3293,27 @@ mod tests {
                 .sum::<usize>()
         };
         assert_eq!(offers("5000UI"), 2);
+        // The audit keeps every text a merged dose was written with.
+        let audited = |key: &str| {
+            let groups = groups_of(&[
+                registration_with("registration:a", &["5.000 UI"]),
+                registration_with("registration:b", &["5000  UI", "5000 UI"]),
+                registration_with("registration:c", &[""]),
+            ]);
+            let group = group(&groups, "dcb:100|COMPRIMIDO");
+            group["audit"]["doses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()["source_concentrations"]
+                .clone()
+        };
+        assert_eq!(
+            audited("5000UI"),
+            serde_json::json!(["5.000 UI", "5000  UI", "5000 UI"])
+        );
+        assert_eq!(audited(NO_CONCENTRATION), serde_json::json!([]));
         assert_eq!(offers("1250MG"), 3);
     }
 
