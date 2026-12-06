@@ -62,8 +62,20 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   formados por dígitos entram no casamento, e um número repetido com nomes
   diferentes é conflito e não casa nenhuma substância. A mesma dose escrita
   `2.5 MG/ML` e `2,5 MG/ML` é uma dose só (um ponto antes de um ou dois
-  dígitos é decimal; antes de três, milhar, salvo o `0.` inicial de um número,
-  que é sempre decimal: `0.333 MG/ML` é `0,333MG/ML`). Em `doses[].packages[].offers[]`,
+  dígitos é decimal; o `0.` inicial de um número é sempre decimal: `0.333
+  MG/ML` é `0,333MG/ML`), e `5.000 UI` e `5000 UI` também (o ponto de milhar,
+  antes de exatamente três dígitos, sai da chave; quando o mesmo registro
+  escreve `17.602 G` e `17,602 G`, o ponto é decimal e a dose é uma só). Em
+  relação ao master `d95dca8`, 52 grupos têm doses com a chave mudada (60
+  doses só trocam a chave e 20 se fundem em outras, em 12 grupos; 5.192 doses
+  viram 5.172) e a ordem das doses muda em 7 grupos (`1000UI` ordena pelo
+  valor); `audit.doses[].source_concentrations` guarda os textos com que cada
+  dose foi escrita. `summary.manufacturers` traz só os fabricantes das ofertas
+  do grupo (a marca sem oferta fica em `brands[]` com `doses: []`). Marca
+  (`name`) e fabricante acima de 1 KiB recusam o catálogo `clinical_medicines`
+  (o maior real tem 173 e 118 bytes), com mensagem no log; uma quantidade de
+  embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
+  `form_token_replacements` que não seja booleano é recusado. Em `doses[].packages[].offers[]`,
   o campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê
   como `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o
   preço é o objeto `pmc`. A tabela de migração do formato do master
