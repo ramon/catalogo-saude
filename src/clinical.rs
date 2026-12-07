@@ -1764,6 +1764,13 @@ pub(crate) fn form_labels<'a>(
 ) -> HashMap<String, String> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut see = |text: &str| {
+        // The label is published in every group of the form. The forms of a
+        // registration are checked by the caps, but the text of a presentation
+        // and the rows of the other catalog are not: a text over the cap of a
+        // value, or with a control character, is never a candidate.
+        if text.len() > MAX_VALUE_BYTES || text.chars().any(char::is_control) {
+            return;
+        }
         let canonical = forms.canonical(text);
         if !canonical.is_empty() && canonical != UNKNOWN_FORM {
             *counts
@@ -5194,6 +5201,31 @@ mod tests {
             group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
             "Solução p/ Infusão"
         );
+    }
+
+    #[test]
+    fn form_label_ignores_a_text_over_the_value_cap_or_with_a_control_character() {
+        // The presentations are not checked by the caps of the registration, so a
+        // text of a presentation must not become the label of every group of the
+        // form: the mixed-case rule would pick it over `COMPRIMIDO`.
+        let padded = format!("Comprimido{}", " ".repeat(MAX_VALUE_BYTES));
+        let controlled = "Comprimido\u{7}";
+        let at_cap = format!(
+            "Comprimido{}",
+            " ".repeat(MAX_VALUE_BYTES - "Comprimido".len())
+        );
+        for (text, label) in [
+            (padded.as_str(), "COMPRIMIDO"),
+            (controlled, "COMPRIMIDO"),
+            (at_cap.as_str(), at_cap.as_str()),
+        ] {
+            let groups = groups_of(&forms_rows(&["COMPRIMIDO", text]));
+            let found = groups
+                .iter()
+                .find(|group| group["form"] == "COMPRIMIDO")
+                .unwrap_or_else(|| panic!("no COMPRIMIDO group for {text:?}"));
+            assert_eq!(found["form_label"], label, "{text:?}");
+        }
     }
 
     #[test]
