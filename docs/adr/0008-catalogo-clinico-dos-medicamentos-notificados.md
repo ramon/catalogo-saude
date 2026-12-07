@@ -43,8 +43,8 @@ Toda linha de notificado traz `DS_PRODUTO_NOTIFICADO`, o produto da notificaçã
 
 ## Consequências
 
-- Os notificados aparecem na busca em cerca de 1.761 grupos (2026-11-11: 1.759 por texto do produto, 2 dos radiofármacos; o maior, `ÓLEO MINERAL 100% C`, com 177 marcas), cerca de 8,9 MB em 2 lotes.
-- O `clinical_medicines` mantém grupos, `id`, `key` e conteúdo; ganha só `free_entry` (grupo e marca) e `brands[].synonyms` (`[]` hoje), cerca de +0,9% nos lotes.
+- Os notificados aparecem na busca em 1.761 grupos (medido em 2026-11-11: 6.861 itens, 1.759 grupos pelos 6.858 `notification:` e 2 pelos 3 radiofármacos; o maior, `ÓLEO MINERAL 100% C`, com 177 marcas e 172 KB), 9,7 MB (9.692.170 bytes contados para o teto) em 2 lotes, 255 deles sem `form_label` (a forma está no texto do produto). A etapa leva 0,4 s e o pico de memória não muda (696 mil KiB, dominado pela carga das fontes).
+- O `clinical_medicines` mantém grupos, `id`, `key` e conteúdo; ganha só `catalog`, `free_entry` (grupo e marca) e `brands[].synonyms` (`[]` hoje): +0,9 MB nos lotes (81,3 para 82,2 MB, +1,1%).
 - A aplicação importa duas pastas para a mesma tabela e distingue a origem pelo campo `catalog` de cada grupo (e, redundantemente, pelo prefixo do `id`).
 - O mesmo produto pode aparecer duas vezes na busca, registrado (`Simeticona · Emulsão oral`) e notificado (`SIMETICONA 75 MG/ML (EMULSÃO ORAL) C`); unir exigiria ler o texto livre.
 - O `id` do grupo notificado muda quando muda o texto do produto (normalizado) ou a forma.
