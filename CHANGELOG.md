@@ -202,7 +202,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   `in_360_2025_prescription_exempt`), `rules` ganha cinco rótulos e
   `portaria_check` de um cadastro `RET` passa de `not_applicable` a `agrees`;
   um consumidor com enumeração fechada de `basis` precisa conhecê-los.
-  `retention_list` é campo novo e opcional de `medicines`.
+  `retention_list` é campo novo de `medicines` (`null` sem substância da lista).
 
 - **`name` e `regulatory_category` de `medicines`: `NÃO DECLARADO` e
   `FITOTERÁPICO` (ADR 0008).** A fonte escreve o nome `NÃO DECLARADO` como
