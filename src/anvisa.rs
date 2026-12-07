@@ -123,6 +123,20 @@ fn csv_rows_measured(
 pub(crate) fn get(row: &impl Fields, key: &str) -> String {
     row.field(key).unwrap_or("").to_owned()
 }
+
+/// The text of a product (`NO_PRODUTO`, `DS_PRODUTO_NOTIFICADO`) with the one
+/// value the source is known to have broken repaired. The Anvisa writes the
+/// placeholder `NÃO DECLARADO` of 6,152 lines as `N?O DECLARADO` (a literal byte
+/// 0x3F in the file, measured on the consultation of 2026-11-11; it is not our
+/// decoding, which reads the accents of the other fields). Only the whole value
+/// is repaired: another `?` of the source is left as it came (ADR 0008).
+fn product_text(value: String) -> String {
+    if value == "N?O DECLARADO" {
+        "NÃO DECLARADO".to_string()
+    } else {
+        value
+    }
+}
 fn null_if_empty(value: String) -> Value {
     if value.is_empty() {
         Value::Null
@@ -560,8 +574,10 @@ fn normalize_medicines_with(
             "process_number": null_if_empty(process),
             "authorization_type": null_if_empty(get(first, "TIPO_AUTORIZACAO")),
             // The product of a notification, as the Anvisa wrote it (ADR 0008).
-            "notified_product": null_if_empty(get(first, "DS_PRODUTO_NOTIFICADO").trim().to_string()),
-            "name": get(first, "NO_PRODUTO"),
+            "notified_product": null_if_empty(product_text(
+                get(first, "DS_PRODUTO_NOTIFICADO").trim().to_string(),
+            )),
+            "name": product_text(get(first, "NO_PRODUTO")),
             "manufacturer": get(first, "NO_RAZAO_SOCIAL_EMPRESA"),
             "manufacturer_cnpj": company_cnpj(&get(first, "NU_CNPJ_EMPRESA")),
             "regulatory_status": "Ativo",
@@ -1786,6 +1802,37 @@ mod tests {
         let registration = item(&result, "registration:012345678");
         assert!(registration.get("notified_product").is_some());
         assert!(registration["notified_product"].is_null());
+    }
+
+    #[test]
+    fn the_placeholder_with_a_lost_accent_is_published_with_its_accent() {
+        // The source writes `NÃO DECLARADO` as `N?O DECLARADO` (byte 0x3F, not a
+        // decoding artefact); the exact value is repaired, wherever it is read.
+        let line = |notification: &'static str, name: &'static str, text: &'static str| {
+            vec![
+                ("CO_SEQ_NOTIFICACAO", notification),
+                ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                ("VALIDADE_SITUACAO", "Ativo"),
+                ("NO_PRODUTO", name),
+                ("DS_PRODUTO_NOTIFICADO", text),
+            ]
+        };
+        let lost = line("1", "N?O DECLARADO", "N?O DECLARADO");
+        let padded = line("2", "  N?O DECLARADO  ", "CINA 1C");
+        // Only the whole value is repaired: a `?` in another text stays.
+        let other = line("3", "N?O DECLARADO 2", "ABC?DEF");
+        let result = medicines(&[&lost, &padded, &other], vec![], &[]);
+        assert_eq!(item(&result, "notification:1")["name"], "NÃO DECLARADO");
+        assert_eq!(
+            item(&result, "notification:1")["notified_product"],
+            "NÃO DECLARADO"
+        );
+        assert_eq!(item(&result, "notification:2")["name"], "NÃO DECLARADO");
+        assert_eq!(item(&result, "notification:3")["name"], "N?O DECLARADO 2");
+        assert_eq!(
+            item(&result, "notification:3")["notified_product"],
+            "ABC?DEF"
+        );
     }
 
     #[test]

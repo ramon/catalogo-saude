@@ -395,7 +395,8 @@ fn assert_isolation(corrupt: Option<&str>) {
         assert_eq!(group["dcb_complete"], false);
         assert_eq!(group["summary"]["sncr_suggestion"]["basis"], "no_substance");
         assert_eq!(group["brands"][0]["source_identifier"], "notification:55");
-        assert_eq!(group["brands"][0]["name"], "N?O DECLARADO");
+        // The source writes `N?O DECLARADO`; `medicines` repairs the accent.
+        assert_eq!(group["brands"][0]["name"], "NÃO DECLARADO");
         assert_eq!(group["brands"][0]["synonyms"], json!(["China", "Cina"]));
         assert_eq!(group["brands"][0]["free_entry"], true);
         // Both catalogs publish the same fields (one table in the application).

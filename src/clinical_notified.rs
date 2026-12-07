@@ -307,8 +307,8 @@ mod tests {
         assert!(project(&registered).is_none());
 
         // A notification without the text is left out and counted: its trade name
-        // (`N?O DECLARADO`) would put different products in one group.
-        let blank = notified("notification:2", "N?O DECLARADO", None, &["GLOBULO"]);
+        // (`NÃO DECLARADO`) would put different products in one group.
+        let blank = notified("notification:2", "NÃO DECLARADO", None, &["GLOBULO"]);
         let spaces = notified("notification:3", "teste", Some("   "), &[]);
         let projection = project_all(&[inside.clone(), blank, spaces]);
         assert_eq!(projection.rows.len(), 1);
