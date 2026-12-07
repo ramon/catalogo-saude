@@ -6275,6 +6275,35 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_name_that_the_dcb_does_not_have_is_matched_by_the_source_name() {
+        // `cefalexina` is not in the DCB of the fixture: the group has the substance
+        // by the name of the source and no DCB number, and the norm still applies.
+        let groups = groups_of(&[scoped(
+            "registration:a",
+            "cefalexina",
+            &[SOLD_UNDER_PRESCRIPTION],
+            false,
+            &[],
+        )]);
+        let group = group_of(&groups, "cefalexina");
+        assert_eq!(group["substances"][0]["dcb_number"], Value::Null);
+        assert_eq!(group["dcb_complete"], false);
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        is(
+            &group["audit"]["portaria_rule"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_contract(&groups);
+    }
+
+    #[test]
     fn a_group_with_the_retention_text_and_a_registration_without_it_is_unanimous() {
         let groups = groups_of(&[
             scoped("registration:a", "amoxicilina", &[RET_TEXT], false, &[]),

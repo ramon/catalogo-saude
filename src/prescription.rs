@@ -671,7 +671,8 @@ pub(crate) fn portaria_rule(
 /// rule of the Portaria 344, adjusted by the IN 360/2025 (ADR 0009, decision 5).
 ///
 /// `items` are the listed substances of the scope and `scope` the signals of its
-/// registrations. Without a listed substance the rule is the Portaria's.
+/// registrations. Without a listed substance or without registrations the rule
+/// is the Portaria's; so it is for the group without a substance.
 ///
 /// - Some registration of the scope has the norm applied: `RET` where the
 ///   Portaria has no list or resolves without a type (not the `C3` recipe of its
@@ -685,7 +686,10 @@ pub(crate) fn retention_rule(
     items: &[&Substance],
     scope: &[Signals],
 ) -> Suggestion {
-    if items.is_empty() {
+    // Nothing to apply the norm to: a scope without registrations would be read
+    // as "all exempt" (`all` of nothing), and the group without a substance has
+    // no rule to adjust.
+    if items.is_empty() || scope.is_empty() || base.basis == NO_SUBSTANCE_BASIS {
         return base;
     }
     let applying = scope
@@ -1803,5 +1807,37 @@ mod tests {
             );
             assert_eq!(types, expected, "{ingredients:?}");
         }
+    }
+
+    #[test]
+    fn the_norm_leaves_alone_a_rule_with_nothing_to_check() {
+        let list = RetentionList::embedded().unwrap();
+        let items = list.matches(["amoxicilina"], []);
+        assert_eq!(items.len(), 1);
+        let applying = [Signals::default()];
+        let no_rule = Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            "no_rule",
+            Vec::new(),
+        );
+        // No registration in the scope: an empty scope is not "all exempt".
+        assert_eq!(retention_rule(no_rule.clone(), &items, &[]), no_rule);
+        // The group without a substance keeps its basis even if names matched.
+        let no_substance = Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            NO_SUBSTANCE_BASIS,
+            Vec::new(),
+        );
+        assert_eq!(
+            retention_rule(no_substance.clone(), &items, &applying),
+            no_substance
+        );
+        // Control: the same scope with a rule of the Portaria without that basis gets RET.
+        let given = retention_rule(no_rule, &items, &applying);
+        assert_eq!(given.basis, retention::BASIS);
     }
 }
