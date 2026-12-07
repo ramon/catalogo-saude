@@ -18,12 +18,13 @@ use std::error::Error;
 /// Largest output of the catalog, in the bytes `write_batches` writes. It is
 /// counted group by group while the groups are generated, as in
 /// `clinical_medicines` (ADR 0007, decision 12), but with a value of its own: the
-/// real output is a tenth of the other catalog's. It is 4.5 times of room over the
-/// real one (see `REAL_OUTPUT_BYTES`).
+/// real output is an eighth of the other catalog's. It is 4.1 times of room over
+/// the real one (see `REAL_OUTPUT_BYTES`).
 const MAX_OUTPUT_BYTES: usize = 40_000_000;
 
-/// The real output of the catalog in 2026-11-11, in bytes (ADR 0008).
-const REAL_OUTPUT_BYTES: usize = 8_900_000;
+/// The real output of the catalog in 2026-11-11, in the bytes the cap counts
+/// (ADR 0008): 1,761 groups of 6,861 items, 9.7 MB in 2 batches.
+const REAL_OUTPUT_BYTES: usize = 9_692_170;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 

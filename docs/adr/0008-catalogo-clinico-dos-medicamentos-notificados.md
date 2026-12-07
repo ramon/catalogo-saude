@@ -39,7 +39,7 @@ Toda linha de notificado traz `DS_PRODUTO_NOTIFICADO`, o produto da notificaçã
    - **teto global de bytes na saída** (decisão 12 do 0007), próprio do catálogo novo e contado do mesmo modo, grupo a grupo depois do `render`; o valor está na decisão 11.
    Um notificado fora dos tetos derruba só o catálogo novo, e um registrado, só o `clinical_medicines`.
 10. **`notified_product` em `medicines`.** `DS_PRODUTO_NOTIFICADO` da primeira linha ativa, sem espaços nas pontas, ou `null`. Campo aditivo; é o único caminho do texto até o catálogo novo.
-11. **Teto global do catálogo novo.** A saída do `clinical_notified_medicines` tem, no máximo, **40.000.000 bytes** (os bytes que `write_batches` grava, contados como na decisão 12 do 0007), contra cerca de 8,9 MB estimados antes do campo `catalog` e dos campos novos (4,5 vezes de folga; o código confere na compilação que o teto tem pelo menos 4 vezes o tamanho real medido). O valor é próprio do catálogo: o teto de 400 MB do `clinical_medicines` seria 45 vezes o real do novo e não limitaria nada. O que passar do teto recusa o catálogo novo, sem lotes, com a mensagem da decisão 12 do 0007.
+11. **Teto global do catálogo novo.** A saída do `clinical_notified_medicines` tem, no máximo, **40.000.000 bytes** (os bytes que `write_batches` grava, contados como na decisão 12 do 0007), contra 9.692.170 bytes medidos em 2026-11-11 (4,1 vezes de folga; o código confere na compilação que o teto tem pelo menos 4 vezes o tamanho real medido). O valor é próprio do catálogo: o teto de 400 MB do `clinical_medicines` seria 45 vezes o real do novo e não limitaria nada. O que passar do teto recusa o catálogo novo, sem lotes, com a mensagem da decisão 12 do 0007.
 
 ## Consequências
 
