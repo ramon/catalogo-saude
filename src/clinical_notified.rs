@@ -7,8 +7,9 @@
 use crate::{
     clinical::{
         ClinicalRules, GroupKey, Identity, Registration, Summary, assemble,
-        check_control_characters, check_name_sizes, check_value_counts, check_value_sizes,
-        form_labels, group_registrations, project_fields, sort_registrations, split_ingredients,
+        check_control_characters, check_name_sizes, check_text_field_sizes, check_value_counts,
+        check_value_sizes, form_labels, group_registrations, project_fields, sort_registrations,
+        split_ingredients,
     },
     portaria::{PortariaClassifier, normalize_text},
 };
@@ -168,6 +169,7 @@ fn build_with_cap(
         ..NOTIFIED
     };
     check_name_sizes(notified, &identity)?;
+    check_text_field_sizes(notified, &identity)?;
     check_control_characters(notified, &identity)?;
     check_value_counts(notified, &identity)?;
     check_value_sizes(notified, &identity)?;
@@ -515,6 +517,31 @@ mod tests {
             error.starts_with("Medicamentos notificados recusados: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_reference_category_cnpj_and_identifiers_have_the_caps_of_the_other_catalog() {
+        for (field, cap) in crate::clinical::TEXT_FIELD_CAPS {
+            let with = |size: usize| {
+                let mut row = notified("notification:1", "A", Some("X"), &[]);
+                row[field] = "V".repeat(size).into();
+                row
+            };
+            assert_eq!(error_of(&[with(cap)]), None, "{field}");
+            let error = error_of(&[with(cap + 1)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos notificados recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(&format!("teto de {cap} bytes")), "{error}");
+            assert!(error.contains("ADR 0008"), "{error}");
+            let mut row = with(1);
+            row[field] = "A\u{1}B".into();
+            let error = error_of(&[row]).unwrap();
+            assert!(error.contains("caractere de controle"), "{error}");
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+        }
     }
 
     #[test]

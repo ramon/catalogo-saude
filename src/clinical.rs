@@ -326,6 +326,20 @@ const MAX_TARJAS: usize = 16;
 /// their own (ADR 0008). The largest real one is 5 (2026-11-11): 6.4 times of room.
 const MAX_SYNONYMS: usize = 32;
 
+/// Largest size of each of the other single-valued texts copied into every group
+/// (and brand) of a registration, in UTF-8 bytes: the identifiers, the CNPJ, the
+/// regulatory category and the reference. Without a cap one of them of a few MB
+/// is multiplied by the groups of the registration, up to the cap of the output
+/// (ADR 0007, ADR 0008). The largest real ones are 25, 17, 14, 28 and 104 bytes
+/// (2026-11-11): 5.1, 7.5, 4.6, 4.6 and 4.9 times of room.
+pub(crate) const TEXT_FIELD_CAPS: [(&str, usize); 5] = [
+    ("source_identifier", 128),
+    ("regulatory_identifier", 128),
+    ("manufacturer_cnpj", 64),
+    ("regulatory_category", 128),
+    ("reference", 512),
+];
+
 /// Largest value of those multivalued fields, in UTF-8 bytes. A value is copied
 /// with the registration into each group (and brand) it makes, so the count cap
 /// alone still lets a few dozen long values multiply into hundreds of megabytes
@@ -350,6 +364,15 @@ const _: () = {
     assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
     assert!(MAX_SYNONYMS >= 4 * 5 && MAX_SYNONYMS <= 8 * 5);
     assert!(MAX_VALUE_BYTES >= 4 * 93);
+    // source_identifier, regulatory_identifier, manufacturer_cnpj,
+    // regulatory_category and reference: the real maxima are 25, 17, 14, 28, 104.
+    let real = [25, 17, 14, 28, 104];
+    let mut field = 0;
+    while field < real.len() {
+        assert!(TEXT_FIELD_CAPS[field].1 >= 4 * real[field]);
+        assert!(TEXT_FIELD_CAPS[field].1 <= 8 * real[field]);
+        field += 1;
+    }
     assert!(MAX_SUBSTANCES >= 4 * 43);
     assert!(MAX_INGREDIENTS_BYTES >= 4 * 1506);
 };
@@ -840,6 +863,35 @@ fn registrations_noun(count: usize) -> &'static str {
     if count == 1 { "registro" } else { "registros" }
 }
 
+/// Refuses a registration with a reference, a regulatory category, a CNPJ or an
+/// identifier longer than its cap in [`TEXT_FIELD_CAPS`]: they are copied into
+/// every group and brand of the registration. The message names the field, the
+/// first registration and its size, and counts the others; it never prints the
+/// text.
+pub(crate) fn check_text_field_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = TEXT_FIELD_CAPS.into_iter().find_map(|(field, cap)| {
+            let size = row[field].as_str().map_or(0, str::len);
+            (size > cap).then_some((field, size, cap))
+        });
+        if let Some((field, size, cap)) = over {
+            registrations += 1;
+            first.get_or_insert((field, size, cap, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, size, cap, id)) => Err(format!(
+            "{}: {registrations} {} com um texto acima do teto do seu campo (referência, categoria, CNPJ ou identificador) ({}); o primeiro é {id}, campo {field}, com {size} bytes (teto de {cap} bytes)",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Refuses a control character (Unicode category `Cc`: the C0 and C1 controls and
 /// DEL) in the brand or the manufacturer of a registration. The JSON writer
 /// escapes it as `\u00XX`, six bytes for one, so a text under the cap of
@@ -853,11 +905,16 @@ pub(crate) fn check_control_characters(
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let in_text = identity.text_fields.iter().copied().find(|field| {
-            row[*field]
-                .as_str()
-                .is_some_and(|text| text.chars().any(char::is_control))
-        });
+        let in_text = identity
+            .text_fields
+            .iter()
+            .copied()
+            .chain(TEXT_FIELD_CAPS.iter().map(|(field, _)| *field))
+            .find(|field| {
+                row[*field]
+                    .as_str()
+                    .is_some_and(|text| text.chars().any(char::is_control))
+            });
         let in_synonyms = row["synonyms"]
             .as_array()
             .into_iter()
@@ -873,7 +930,7 @@ pub(crate) fn check_control_characters(
     }
     match first {
         Some((field, id)) => Err(format!(
-            "{}: {registrations} {} com caractere de controle em {} ou sinônimo (synonyms) ({}); o primeiro é {id}, campo {field}",
+            "{}: {registrations} {} com caractere de controle em {}, sinônimo (synonyms), referência, categoria, CNPJ ou identificador ({}); o primeiro é {id}, campo {field}",
             identity.refusal,
             registrations_noun(registrations),
             identity.text_fields_label,
@@ -1248,6 +1305,7 @@ fn build_with_cap(
         ..CLINICAL
     };
     check_name_sizes(inputs, &identity)?;
+    check_text_field_sizes(inputs, &identity)?;
     check_control_characters(inputs, &identity)?;
     check_value_counts(inputs, &identity)?;
     check_value_sizes(inputs, &identity)?;
@@ -4849,6 +4907,75 @@ mod tests {
         assert!(error.contains(" 2 registros com"), "{error}");
         assert!(error.contains("registration:a"), "{error}");
         assert!(error.contains("campo tarja"), "{error}");
+    }
+
+    #[test]
+    fn a_reference_category_cnpj_or_identifier_over_its_cap_refuses_the_catalog() {
+        for (field, cap) in TEXT_FIELD_CAPS {
+            let with_text = |id: &str, size: usize| {
+                let mut row = with_values(id, "tarja", 1);
+                row[field] = "V".repeat(size).into();
+                row
+            };
+            // Exactly the cap passes; one byte more refuses, naming the field, the
+            // first registration and the size, and never printing the text.
+            assert_eq!(
+                build_error_of(&[with_text("registration:big", cap)]),
+                None,
+                "{field}"
+            );
+            let error = build_error_of(&[with_text("registration:big", cap + 1)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains(&format!("{} bytes", cap + 1)), "{error}");
+            assert!(error.contains(&format!("teto de {cap} bytes")), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            // The identifier of the registration is printed, shortened by the log
+            // rule: when it is the long text, that is all that shows of it.
+            assert!(
+                field == "source_identifier" || !error.contains("VVVV"),
+                "{error}"
+            );
+            assert!(error.len() < 400, "{error}");
+            // The cap counts bytes (UTF-8), not characters.
+            let mut accented = with_values("registration:big", "tarja", 1);
+            accented[field] = "é".repeat(cap / 2 + 1).into();
+            assert!(build_error_of(&[accented]).is_some(), "{field}");
+        }
+        // Every registration over a cap is counted, with the first one named.
+        let big = |id: &str, field: &str| {
+            let mut row = with_values(id, "tarja", 1);
+            row[field] = "V".repeat(1_000_000).into();
+            row
+        };
+        let error = build_error_of(&[
+            big("registration:a", "reference"),
+            big("registration:b", "regulatory_category"),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo reference"), "{error}");
+    }
+
+    #[test]
+    fn a_control_character_in_a_reference_category_cnpj_or_identifier_refuses_the_catalog() {
+        for (field, _) in TEXT_FIELD_CAPS {
+            for control in ['\u{1}', '\n', '\u{1b}', '\u{7f}', '\u{9f}'] {
+                let mut row = with_values("registration:ctl", "tarja", 1);
+                row[field] = format!("A{control}B").into();
+                let error = build_error_of(&[row]).unwrap();
+                assert!(error.contains("caractere de controle"), "{error}");
+                assert!(error.contains(&format!("campo {field}")), "{error}");
+                assert!(error.contains(" 1 registro com"), "{error}");
+                assert!(!error.contains(control), "{error:?}");
+                assert!(error.len() < 400, "{error}");
+            }
+        }
     }
 
     #[test]
