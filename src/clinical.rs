@@ -345,12 +345,42 @@ const MAX_OUTPUT_BYTES: usize = 400_000_000;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
 
+/// What tells one catalog that shares the group format (ADR 0008) from the
+/// other: the name the groups carry, the prefix of their `id`, the words of its
+/// refusals and its cap of the output. The formats, the checks and the layout are
+/// the same code for both.
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    /// Prefix of the `id` of a group; no two catalogs share one.
+    pub(crate) id_prefix: &'static str,
+    /// Start of the message of a refusal, before the colon.
+    pub(crate) refusal: &'static str,
+    /// The ADR a refusal cites.
+    pub(crate) adr: &'static str,
+    /// The text fields copied into the groups whose size and control characters
+    /// are checked, and how the refusal calls them.
+    pub(crate) text_fields: &'static [&'static str],
+    pub(crate) text_fields_label: &'static str,
+    /// Largest output of the catalog, in bytes.
+    pub(crate) max_output: usize,
+}
+
+/// The `clinical_medicines` catalog.
+pub(crate) const CLINICAL: Identity = Identity {
+    id_prefix: "cm-",
+    refusal: "Medicamentos clínicos recusados",
+    adr: "ADR 0007",
+    text_fields: &["name", "manufacturer"],
+    text_fields_label: "marca (name) ou fabricante (manufacturer)",
+    max_output: MAX_OUTPUT_BYTES,
+};
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
 /// A substance of a registration, after the DCB matching.
 #[derive(Clone, Debug)]
-struct Substance {
+pub(crate) struct Substance {
     key: String,
     layer: MatchLayer,
     number: Option<String>,
@@ -389,7 +419,7 @@ fn layer_rank(layer: MatchLayer) -> u8 {
 }
 
 /// A registration in the catalog, with the derived facts used by every group.
-struct Registration<'a> {
+pub(crate) struct Registration<'a> {
     row: &'a Value,
     id: &'a str,
     explicit: Types,
@@ -648,13 +678,15 @@ fn compare_concentrations(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn group_id(key: &str) -> String {
+/// The `id` of a group: the prefix of its catalog and 16 hexadecimals of the
+/// SHA-256 of its `key`.
+pub(crate) fn group_id(prefix: &str, key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("cm-{}", &hex[..16])
+    format!("{prefix}{}", &hex[..16])
 }
 
 /// One registration inside a group, with the presentations that go to the group.
@@ -663,8 +695,10 @@ struct Member {
     presentations: Vec<usize>,
 }
 
-struct GroupBuilder {
+pub(crate) struct GroupBuilder {
     form: String,
+    /// The `name` of the group when it is not the name of its substances.
+    title: Option<String>,
     substances: BTreeMap<String, Substance>,
     source_forms: BTreeSet<String>,
     members: Vec<Member>,
@@ -751,12 +785,14 @@ fn lists_json(lists: &BTreeSet<String>) -> Value {
 /// offers of the catalog bounds the output. The message names the field, the first
 /// registration over the limit and its size, and counts the others; it never
 /// prints the text.
-fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
+pub(crate) fn check_name_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let largest = ["name", "manufacturer"]
-            .into_iter()
+        let largest = identity
+            .text_fields
+            .iter()
+            .copied()
             .map(|field| (field, row[field].as_str().map_or(0, str::len)))
             .filter(|(_, size)| *size > MAX_NAME_BYTES)
             .max_by_key(|(_, size)| *size);
@@ -767,8 +803,11 @@ fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, size, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com marca (name) ou fabricante (manufacturer) acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com {} acima do teto de {MAX_NAME_BYTES} bytes ({}); o primeiro é {id}, campo {field}, com {size} bytes",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.text_fields_label,
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -785,11 +824,14 @@ fn registrations_noun(count: usize) -> &'static str {
 /// [`MAX_NAME_BYTES`] could still grow six times in each offer; no real text has
 /// one (ADR 0007). The message names the field, the first registration and the
 /// count; it never prints the text.
-fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
+pub(crate) fn check_control_characters(
+    inputs: &[Value],
+    identity: &Identity,
+) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let field = ["name", "manufacturer"].into_iter().find(|field| {
+        let field = identity.text_fields.iter().copied().find(|field| {
             row[*field]
                 .as_str()
                 .is_some_and(|text| text.chars().any(char::is_control))
@@ -801,8 +843,11 @@ fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com caractere de controle em marca (name) ou fabricante (manufacturer) (ADR 0007); o primeiro é {id}, campo {field}",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com caractere de controle em {} ({}); o primeiro é {id}, campo {field}",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.text_fields_label,
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -813,7 +858,7 @@ fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
 /// groups of the registration and the other values are copied into each of them.
 /// The message names the field, the first registration, its count and the cap, and
 /// counts the registrations over a cap; it never prints a value.
-fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
+pub(crate) fn check_value_counts(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     const CAPS: [(&str, usize); 4] = [
         ("physical_forms", MAX_FORMS),
         ("therapeutic_classes", MAX_CLASSES),
@@ -834,8 +879,10 @@ fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, count, cap, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado ({}); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -846,7 +893,7 @@ fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
 /// tarjas). The message names the field, the first registration and the size of
 /// its longest value, and counts the registrations over the cap; it never prints
 /// a value.
-fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
+pub(crate) fn check_value_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     const FIELDS: [&str; 4] = [
         "physical_forms",
         "therapeutic_classes",
@@ -873,8 +920,10 @@ fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, size, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado ({}); o primeiro é {id}, campo {field}, com {size} bytes",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -885,7 +934,7 @@ fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
 /// substances are cloned into every group of the registration. The message names
 /// what passed the cap, the first registration and its size, and counts the
 /// registrations over a cap; it never prints a name.
-fn check_substances(inputs: &[Value]) -> Result<(), String> {
+fn check_substances(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
@@ -910,8 +959,10 @@ fn check_substances(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((over, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto (ADR 0007); o primeiro é {id}, com {over}",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto ({}); o primeiro é {id}, com {over}",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -965,10 +1016,188 @@ pub(crate) fn build(
     build_with_cap(inputs, dcb, classifier, rules, MAX_OUTPUT_BYTES)
 }
 
-/// [`build`] with the cap of the output as a parameter. The size of each group is
-/// added as the group is generated and the catalog is refused at the group that
-/// passes the cap, so the groups of a refused catalog are never all in memory and
-/// none is written.
+impl<'a> Registration<'a> {
+    /// A registration with the facts every group of it uses: the forms it
+    /// declares, the groups its presentations go to, and the dots of its doses.
+    /// The unassigned presentations are counted in `summary`.
+    pub(crate) fn new(
+        row: &'a Value,
+        substances: Vec<Substance>,
+        rules: &ClinicalRules,
+        summary: &mut Summary,
+    ) -> Self {
+        let declared_forms = string_set(&row["physical_forms"])
+            .iter()
+            .map(|form| rules.forms().canonical(form))
+            .filter(|form| !form.is_empty())
+            .collect::<BTreeSet<_>>();
+        let presentations = row["presentations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let presentation_forms = presentations
+            .iter()
+            .map(|presentation| {
+                presentation["physical_form"]
+                    .as_str()
+                    .map(|form| rules.forms().canonical(form))
+                    .filter(|form| !form.is_empty())
+            })
+            .collect::<Vec<_>>();
+        let (assigned, unassigned) = assign_presentations(&presentation_forms, &declared_forms);
+        summary.unassigned_presentations += unassigned.len();
+        Registration {
+            row,
+            id: row["source_identifier"].as_str().unwrap_or_default(),
+            explicit: string_set(&row["explicit_prescription_types"]),
+            retention: row["prescription_retention"] == true,
+            substances,
+            declared_forms,
+            assigned,
+            unassigned,
+            decimal_dots: decimal_dot_texts(
+                presentations
+                    .iter()
+                    .filter_map(|presentation| presentation["concentration"].as_str()),
+            ),
+        }
+    }
+}
+
+/// Puts the registrations in the order the groups are built in: by name and then
+/// by identifier, so no group depends on the order of the source.
+pub(crate) fn sort_registrations(registrations: &mut [Registration]) {
+    registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
+}
+
+/// What a catalog says about the group of a registration: the part of the key
+/// before the form, and the title of the group when it is not the name of its
+/// substances.
+pub(crate) struct GroupKey {
+    pub(crate) prefix: String,
+    pub(crate) title: Option<String>,
+}
+
+/// Groups the registrations (already sorted) by key and form: a registration
+/// goes to the group of each form it declares or its presentations are assigned
+/// to, or to the unknown form. The title of a group is the one of its first
+/// registration.
+pub(crate) fn group_registrations(
+    registrations: &[Registration],
+    key_of: impl Fn(&Registration) -> GroupKey,
+    rules: &ClinicalRules,
+) -> BTreeMap<String, GroupBuilder> {
+    let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
+    for (position, registration) in registrations.iter().enumerate() {
+        let mut forms = registration.declared_forms.clone();
+        forms.extend(registration.assigned.keys().cloned());
+        if forms.is_empty() {
+            forms.insert(UNKNOWN_FORM.to_string());
+        }
+        let group_key = key_of(registration);
+        for form in forms {
+            let builder = builders
+                .entry(format!("{}|{form}", group_key.prefix))
+                .or_insert_with(|| GroupBuilder {
+                    form: form.clone(),
+                    title: group_key.title.clone(),
+                    substances: BTreeMap::new(),
+                    source_forms: BTreeSet::new(),
+                    members: Vec::new(),
+                });
+            for substance in &registration.substances {
+                match builder.substances.get_mut(&substance.key) {
+                    Some(existing) => existing.merge(substance),
+                    None => {
+                        builder
+                            .substances
+                            .insert(substance.key.clone(), substance.clone());
+                    }
+                }
+            }
+            for text in string_set(&registration.row["physical_forms"]) {
+                if rules.forms().canonical(&text) == form {
+                    builder.source_forms.insert(text);
+                }
+            }
+            let presentations = registration
+                .assigned
+                .get(&form)
+                .cloned()
+                .unwrap_or_default();
+            for &presentation in &presentations {
+                if let Some(text) =
+                    registration.presentations()[presentation]["physical_form"].as_str()
+                {
+                    builder.source_forms.insert(text.to_string());
+                }
+            }
+            builder.members.push(Member {
+                registration: position,
+                presentations,
+            });
+        }
+    }
+    builders
+}
+
+/// Renders the groups of a catalog, in the order of their keys. The size of each
+/// group is added as the group is generated and the catalog is refused at the
+/// group that passes its cap, so the groups of a refused catalog are never all in
+/// memory and none is written. Two groups with the same `id` refuse the catalog.
+pub(crate) fn assemble(
+    builders: &BTreeMap<String, GroupBuilder>,
+    registrations: &[Registration],
+    form_labels: &HashMap<String, String>,
+    identity: &Identity,
+    classifier: &PortariaClassifier,
+    rules: &ClinicalRules,
+    summary: &mut Summary,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut groups = Vec::with_capacity(builders.len());
+    let mut ids = BTreeSet::new();
+    let mut output_bytes = 0usize;
+    for (key, builder) in builders {
+        let id = group_id(identity.id_prefix, key);
+        if !ids.insert(id.clone()) {
+            return Err(format!(
+                "Identificador de grupo duplicado: {id} ({})",
+                crate::log_text::log_text(key)
+            )
+            .into());
+        }
+        let facts = group_facts(
+            classifier,
+            rules.matching(),
+            key,
+            &id,
+            builder,
+            registrations,
+        );
+        if facts.has_divergence() {
+            summary.groups_with_divergence += 1;
+        }
+        let group = render(&facts, form_labels, rules.packages(), summary);
+        output_bytes = output_bytes.saturating_add(written_size(&group));
+        if output_bytes > identity.max_output {
+            return Err(format!(
+                "{}: a saída passaria do teto de {} bytes ({}); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
+                identity.refusal,
+                identity.max_output,
+                identity.adr,
+                groups.len() + 1,
+                builders.len()
+            )
+            .into());
+        }
+        groups.push(group);
+    }
+    summary.groups = groups.len();
+    summary.output_bytes = output_bytes;
+    Ok(groups)
+}
+
+/// [`build`] with the cap of the output as a parameter.
 fn build_with_cap(
     inputs: &[Value],
     dcb: &[Value],
@@ -976,11 +1205,15 @@ fn build_with_cap(
     rules: &ClinicalRules,
     max_output: usize,
 ) -> Result<Built, Box<dyn Error>> {
-    check_name_sizes(inputs)?;
-    check_control_characters(inputs)?;
-    check_value_counts(inputs)?;
-    check_value_sizes(inputs)?;
-    check_substances(inputs)?;
+    let identity = Identity {
+        max_output,
+        ..CLINICAL
+    };
+    check_name_sizes(inputs, &identity)?;
+    check_control_characters(inputs, &identity)?;
+    check_value_counts(inputs, &identity)?;
+    check_value_sizes(inputs, &identity)?;
+    check_substances(inputs, &identity)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -1032,139 +1265,42 @@ fn build_with_cap(
             continue;
         }
         summary.fully_matched_registrations += usize::from(fully_matched);
-        let declared_forms = string_set(&row["physical_forms"])
-            .iter()
-            .map(|form| rules.forms().canonical(form))
-            .filter(|form| !form.is_empty())
-            .collect::<BTreeSet<_>>();
-        let presentations = row["presentations"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let presentation_forms = presentations
-            .iter()
-            .map(|presentation| {
-                presentation["physical_form"]
-                    .as_str()
-                    .map(|form| rules.forms().canonical(form))
-                    .filter(|form| !form.is_empty())
-            })
-            .collect::<Vec<_>>();
-        let (assigned, unassigned) = assign_presentations(&presentation_forms, &declared_forms);
-        summary.unassigned_presentations += unassigned.len();
-        registrations.push(Registration {
+        registrations.push(Registration::new(
             row,
-            id: row["source_identifier"].as_str().unwrap_or_default(),
-            explicit: string_set(&row["explicit_prescription_types"]),
-            retention: row["prescription_retention"] == true,
-            substances: substances.into_values().collect(),
-            declared_forms,
-            assigned,
-            unassigned,
-            decimal_dots: decimal_dot_texts(
-                presentations
-                    .iter()
-                    .filter_map(|presentation| presentation["concentration"].as_str()),
-            ),
-        });
+            substances.into_values().collect(),
+            rules,
+            &mut summary,
+        ));
     }
-    registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
+    sort_registrations(&mut registrations);
     summary.registrations = registrations.len();
 
-    let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
-    for (position, registration) in registrations.iter().enumerate() {
-        let mut forms = registration.declared_forms.clone();
-        forms.extend(registration.assigned.keys().cloned());
-        if forms.is_empty() {
-            forms.insert(UNKNOWN_FORM.to_string());
-        }
-        let substance_key = registration
-            .substances
-            .iter()
-            .map(|substance| substance.key.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
-        for form in forms {
-            let builder = builders
-                .entry(format!("{substance_key}|{form}"))
-                .or_insert_with(|| GroupBuilder {
-                    form: form.clone(),
-                    substances: BTreeMap::new(),
-                    source_forms: BTreeSet::new(),
-                    members: Vec::new(),
-                });
-            for substance in &registration.substances {
-                match builder.substances.get_mut(&substance.key) {
-                    Some(existing) => existing.merge(substance),
-                    None => {
-                        builder
-                            .substances
-                            .insert(substance.key.clone(), substance.clone());
-                    }
-                }
-            }
-            for text in string_set(&registration.row["physical_forms"]) {
-                if rules.forms().canonical(&text) == form {
-                    builder.source_forms.insert(text);
-                }
-            }
-            let presentations = registration
-                .assigned
-                .get(&form)
-                .cloned()
-                .unwrap_or_default();
-            for &presentation in &presentations {
-                if let Some(text) =
-                    registration.presentations()[presentation]["physical_form"].as_str()
-                {
-                    builder.source_forms.insert(text.to_string());
-                }
-            }
-            builder.members.push(Member {
-                registration: position,
-                presentations,
-            });
-        }
-    }
-
-    let form_labels = form_labels(&registrations, rules.forms());
-    let mut groups = Vec::with_capacity(builders.len());
-    let mut ids = BTreeSet::new();
-    let mut output_bytes = 0usize;
-    for (key, builder) in &builders {
-        let id = group_id(key);
-        if !ids.insert(id.clone()) {
-            return Err(format!(
-                "Identificador de grupo duplicado: {id} ({})",
-                crate::log_text::log_text(key)
-            )
-            .into());
-        }
-        let facts = group_facts(
-            classifier,
-            rules.matching(),
-            key,
-            &id,
-            builder,
-            &registrations,
-        );
-        if facts.has_divergence() {
-            summary.groups_with_divergence += 1;
-        }
-        let group = render(&facts, &form_labels, rules.packages(), &mut summary);
-        output_bytes = output_bytes.saturating_add(written_size(&group));
-        if output_bytes > max_output {
-            return Err(format!(
-                "Medicamentos clínicos recusados: a saída passaria do teto de {max_output} bytes (ADR 0007); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
-                groups.len() + 1,
-                builders.len()
-            )
-            .into());
-        }
-        groups.push(group);
-    }
-    summary.groups = groups.len();
-    summary.output_bytes = output_bytes;
+    let builders = group_registrations(
+        &registrations,
+        |registration| GroupKey {
+            prefix: registration
+                .substances
+                .iter()
+                .map(|substance| substance.key.as_str())
+                .collect::<Vec<_>>()
+                .join("+"),
+            title: None,
+        },
+        rules,
+    );
+    let form_labels = form_labels(
+        registrations.iter().map(|registration| registration.row),
+        rules.forms(),
+    );
+    let groups = assemble(
+        &builders,
+        &registrations,
+        &form_labels,
+        &identity,
+        classifier,
+        rules,
+        &mut summary,
+    )?;
     Ok(Built { groups, summary })
 }
 
@@ -1541,11 +1677,13 @@ fn group_facts<'a>(
         });
     }
 
-    let name = substances
-        .iter()
-        .map(|substance| substance.display_name())
-        .collect::<Vec<_>>()
-        .join(" + ");
+    let name = builder.title.clone().unwrap_or_else(|| {
+        substances
+            .iter()
+            .map(|substance| substance.display_name())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    });
     GroupFacts {
         id,
         key,
@@ -1576,7 +1714,10 @@ fn group_facts<'a>(
 /// spelled-out text of the same words (`para`), even a less frequent one; then
 /// the most frequent text, a tie going to the order of the text. The label is
 /// always a text of the source, never an expansion. The unknown form has no text.
-fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<String, String> {
+pub(crate) fn form_labels<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+    forms: &FormRules,
+) -> HashMap<String, String> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut see = |text: &str| {
         let canonical = forms.canonical(text);
@@ -1588,11 +1729,11 @@ fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<Str
                 .or_default() += 1;
         }
     };
-    for registration in registrations {
-        for text in string_set(&registration.row["physical_forms"]) {
+    for row in rows {
+        for text in string_set(&row["physical_forms"]) {
             see(&text);
         }
-        for presentation in registration.presentations() {
+        for presentation in row["presentations"].as_array().into_iter().flatten() {
             if let Some(text) = presentation["physical_form"].as_str() {
                 see(text);
             }
@@ -3887,10 +4028,16 @@ mod tests {
 
     #[test]
     fn group_id_is_a_stable_hash_of_the_key() {
-        assert_eq!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|COMPRIMIDO"));
-        assert_ne!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|CAPSULA"));
+        assert_eq!(
+            group_id("cm-", "dcb:1|COMPRIMIDO"),
+            group_id("cm-", "dcb:1|COMPRIMIDO")
+        );
+        assert_ne!(
+            group_id("cm-", "dcb:1|COMPRIMIDO"),
+            group_id("cm-", "dcb:1|CAPSULA")
+        );
         // SHA-256 of the key, first 16 hexadecimal digits.
-        assert_eq!(group_id("a"), "cm-ca978112ca1bbdca");
+        assert_eq!(group_id("cm-", "a"), "cm-ca978112ca1bbdca");
     }
 
     #[test]
@@ -5102,12 +5249,15 @@ mod tests {
     fn group_ids_and_keys_do_not_change_with_the_layout() {
         // The id and the key of the tirzepatide group in the output of `master` d95dca8.
         assert_eq!(
-            group_id("dcb:12651|SOLUCAO INJETAVEL"),
+            group_id("cm-", "dcb:12651|SOLUCAO INJETAVEL"),
             "cm-1679be8ed55ced45"
         );
-        assert_eq!(group_id("dcb:2300|COMPRIMIDO"), "cm-3a4a2199bfafe465");
+        assert_eq!(
+            group_id("cm-", "dcb:2300|COMPRIMIDO"),
+            "cm-3a4a2199bfafe465"
+        );
         for group in groups_of(&escitalopram_rows()) {
-            assert_eq!(group["id"], group_id(group["key"].as_str().unwrap()));
+            assert_eq!(group["id"], group_id("cm-", group["key"].as_str().unwrap()));
         }
     }
 
