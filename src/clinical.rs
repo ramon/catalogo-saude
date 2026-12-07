@@ -324,6 +324,16 @@ const _: () = {
     assert!(MAX_VALUE_BYTES >= 4 * 93);
 };
 
+/// Largest output of the catalog, in the bytes `write_batches` writes. It is
+/// counted group by group while the groups are generated, so a catalog that would
+/// pass it is refused before the rest of it is built (ADR 0007). The caps of the
+/// fields bound each value, not the product of the values, the groups and the
+/// offers; this one bounds the product. The real output is 81.3 MB (2026-11-11):
+/// 4.9 times of room.
+const MAX_OUTPUT_BYTES: usize = 400_000_000;
+
+const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
@@ -678,6 +688,8 @@ pub(crate) struct Summary {
     pub(crate) unread_no_packaging: usize,
     pub(crate) unread_overflow: usize,
     pub(crate) groups_without_form_label: usize,
+    /// The bytes the groups take in the batch files, counted for the cap.
+    pub(crate) output_bytes: usize,
 }
 
 impl Summary {
@@ -696,7 +708,7 @@ impl Summary {
             String::new()
         };
         format!(
-            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência; embalagens: {} ({} ofertas sem número: {} sem número legível, {} kits, {} sem embalagem reconhecida, {} estouros); {} grupos sem form_label{conflicts}",
+            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência; embalagens: {} ({} ofertas sem número: {} sem número legível, {} kits, {} sem embalagem reconhecida, {} estouros); {} grupos sem form_label; saída de {} bytes (teto de {MAX_OUTPUT_BYTES}){conflicts}",
             self.registrations,
             self.groups,
             self.fully_matched_registrations,
@@ -708,7 +720,8 @@ impl Summary {
             self.unread_kit,
             self.unread_no_packaging,
             self.unread_overflow,
-            self.groups_without_form_label
+            self.groups_without_form_label,
+            self.output_bytes
         )
     }
 }
@@ -864,12 +877,56 @@ fn registration_id(row: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// Counts the bytes written to it, and its line breaks.
+#[derive(Default)]
+struct CountingWriter {
+    bytes: usize,
+    lines: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.bytes += buffer.len();
+        self.lines += buffer.iter().filter(|&&byte| byte == b'\n').count();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes a group takes in a batch file: the pretty JSON of the group, two
+/// spaces of indent on each of its lines (it is an element of the array of the
+/// batch), and the comma and line break that end it. A batch adds 2 more bytes of
+/// brackets, which the cap does not count. A JSON string never holds a raw line
+/// break, so the line breaks are the layout.
+fn written_size(group: &Value) -> usize {
+    let mut counter = CountingWriter::default();
+    serde_json::to_writer_pretty(&mut counter, group).expect("a counter does not fail");
+    counter.bytes + 2 * (counter.lines + 1) + 2
+}
+
 /// Builds the groups. Every input must come from [`project`].
 pub(crate) fn build(
     inputs: &[Value],
     dcb: &[Value],
     classifier: &PortariaClassifier,
     rules: &ClinicalRules,
+) -> Result<Built, Box<dyn Error>> {
+    build_with_cap(inputs, dcb, classifier, rules, MAX_OUTPUT_BYTES)
+}
+
+/// [`build`] with the cap of the output as a parameter. The size of each group is
+/// added as the group is generated and the catalog is refused at the group that
+/// passes the cap, so the groups of a refused catalog are never all in memory and
+/// none is written.
+fn build_with_cap(
+    inputs: &[Value],
+    dcb: &[Value],
+    classifier: &PortariaClassifier,
+    rules: &ClinicalRules,
+    max_output: usize,
 ) -> Result<Built, Box<dyn Error>> {
     check_name_sizes(inputs)?;
     check_control_characters(inputs)?;
@@ -1024,6 +1081,7 @@ pub(crate) fn build(
     let form_labels = form_labels(&registrations, rules.forms());
     let mut groups = Vec::with_capacity(builders.len());
     let mut ids = BTreeSet::new();
+    let mut output_bytes = 0usize;
     for (key, builder) in &builders {
         let id = group_id(key);
         if !ids.insert(id.clone()) {
@@ -1044,9 +1102,20 @@ pub(crate) fn build(
         if facts.has_divergence() {
             summary.groups_with_divergence += 1;
         }
-        groups.push(render(&facts, &form_labels, rules.packages(), &mut summary));
+        let group = render(&facts, &form_labels, rules.packages(), &mut summary);
+        output_bytes = output_bytes.saturating_add(written_size(&group));
+        if output_bytes > max_output {
+            return Err(format!(
+                "Medicamentos clínicos recusados: a saída passaria do teto de {max_output} bytes (ADR 0007); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
+                groups.len() + 1,
+                builders.len()
+            )
+            .into());
+        }
+        groups.push(group);
     }
     summary.groups = groups.len();
+    summary.output_bytes = output_bytes;
     Ok(Built { groups, summary })
 }
 
@@ -4466,6 +4535,52 @@ mod tests {
         // Every registration with a control character is counted.
         let error = build_error_of(&[row("A\u{1}", "LAB"), row("A", "L\u{2}")]).unwrap();
         assert!(error.contains(" 2 registros com"), "{error}");
+    }
+
+    #[test]
+    fn an_output_over_the_global_cap_refuses_the_catalog_while_the_groups_are_generated() {
+        let rules = load_rules(repository_root()).unwrap();
+        let inputs = escitalopram_rows()
+            .iter()
+            .filter_map(project)
+            .collect::<Vec<_>>();
+        let built = build(&inputs, &dcb(), &classifier(), &rules).unwrap();
+        let count = built.groups.len();
+        assert!(count > 1);
+        // What the batch writer writes for these groups, taken from really
+        // serializing them: "[\n" and "\n]" are the only bytes the cap does not count.
+        let written = serde_json::to_vec_pretty(&built.groups).unwrap().len() - 2;
+        assert_eq!(built.summary.output_bytes, written);
+        assert!(
+            built
+                .summary
+                .log_line()
+                .contains(&format!("saída de {written} bytes"))
+        );
+        let build_capped = |cap: usize| build_with_cap(&inputs, &dcb(), &classifier(), &rules, cap);
+        // The size itself passes.
+        assert_eq!(build_capped(written).unwrap().groups.len(), count);
+        // One byte less refuses at the last group, with the cap, the bytes reached,
+        // the group and its identifier, and no value of the source.
+        let error = build_capped(written - 1).err().unwrap().to_string();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {} bytes", written - 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("grupo {count} de {count}")),
+            "{error}"
+        );
+        assert!(error.contains(&built.groups[count - 1]["id"].as_str().unwrap().to_string()));
+        assert!(!error.contains("ESCITA"), "{error}");
+        // A cap that the first group already passes stops there, before the others
+        // are generated (the memory stays under the cap, plus one group).
+        let error = build_capped(1).err().unwrap().to_string();
+        assert!(error.contains(&format!("grupo 1 de {count}")), "{error}");
     }
 
     fn build_error_of(rows: &[Value]) -> Option<String> {
