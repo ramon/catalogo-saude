@@ -25,7 +25,7 @@ const MAX_OUTPUT_BYTES: usize = 40_000_000;
 
 /// The real output of the catalog in 2026-11-11, in the bytes the cap counts
 /// (ADR 0008): 1,761 groups of 6,861 items, 9.7 MB in 2 batches.
-const REAL_OUTPUT_BYTES: usize = 9_692_170;
+const REAL_OUTPUT_BYTES: usize = 9_723_163;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 
@@ -105,7 +105,9 @@ fn classify(row: &Value) -> Scope {
     Scope::Inside(Value::Object(out))
 }
 
-/// Compact copy of a row of the catalog, or `None` for any other.
+/// Compact copy of a row of the catalog, or `None` for any other (the tests read
+/// one row at a time; the catalog reads them all through [`project_all`]).
+#[cfg(test)]
 pub(crate) fn project(row: &Value) -> Option<Value> {
     match classify(row) {
         Scope::Inside(projected) => Some(projected),
