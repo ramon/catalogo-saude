@@ -80,7 +80,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3), para um
   valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
   bytes), para uma referência, categoria regulatória, CNPJ ou identificador
-  acima de 512, 128, 64 e 128 bytes (os maiores reais: 104, 28, 14 e 25) e
+  acima de 512, 128, 64, 128 e 128 bytes (os maiores reais: 104, 28, 14, 25 e 17) e
   para um caractere de controle em marca, fabricante, nesses campos ou em
   sinônimo (nenhum real; os sinônimos têm também teto de 32 valores e 1 KiB
   cada); depois de um
@@ -95,9 +95,12 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   a lote baixaria o pico, mas quebraria a garantia "sem lote parcial", e essa
   troca não foi feita); um catálogo com mais de 173.913 grupos ou 500.000
   marcas nos grupos (o que cabe nos 400 MB: nenhum grupo tem menos de 2.300
-  bytes, nenhuma marca menos de 800) é recusado ao agrupar, no primeiro que
-  passa, antes de gerar os grupos (os reais: 4.319 grupos e 11.925 marcas);
-  um registro com mais de 256 substâncias distintas ou
+  bytes, nenhuma marca menos de 800) é recusado ao agrupar, no primeiro limite
+  ultrapassado, antes de gerar os grupos (os reais: 4.319 grupos e 11.925
+  marcas); o mesmo vale para mais de 1.666.666 entradas de substância nos
+  grupos (cada substância é copiada em cada grupo do registro e nenhuma entrada
+  ocupa menos de 240 bytes; os reais são bem menos e uma substância que o grupo
+  já tem é fundida); um registro com mais de 256 substâncias distintas ou
   16 KiB em `active_ingredients` também recusa o catálogo (os maiores reais:
   43 e 1.506 bytes); uma quantidade de
   embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
@@ -122,7 +125,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   radiofármacos `process:`), 9,7 MB em 2 lotes. Sem substância, a sugestão de
   tipo de receita é `none` com base `no_substance`. Não depende do DCB:
   falha do DCB derruba só o `clinical_medicines`. Tem os tetos do
-  `clinical_medicines` (1 KiB, caracteres de controle, valores distintos,
+  `clinical_medicines` (1 KiB em marca e fabricante e 2 KiB no produto
+  notificado, que nomeia o grupo; caracteres de controle, valores distintos,
   referência, categoria, CNPJ e identificadores, sinônimos, grupos e marcas
   por teto da saída), com o teto global de 40 MB (4,1 vezes a saída real,
   9,72 MB), e recusa o catálogo inteiro, sem lotes parciais, ao passá-los. Os
@@ -153,14 +157,17 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado (incompatível)
 
-- **`name` de `medicines` e `NÃO DECLARADO` (ADR 0008).** A fonte escreve o
-  nome `NÃO DECLARADO` como `N?O DECLARADO` (um byte `0x3F` no arquivo, não uma
-  perda da decodificação: os acentos dos outros campos saem certos). Agora o
-  valor inteiro `N?O DECLARADO` sai `NÃO DECLARADO` em `name` (2.817 itens
-  ativos, todos notificados) e em `notified_product` (nenhum), nos lotes de
-  `medicines` e nas marcas do `clinical_notified_medicines`; a ordem das marcas
-  muda em 4 grupos. Os outros `?` da fonte ficam como vêm (`FITOTER?PICO`, na
-  categoria de 61 notificados ativos).
+- **`name` e `regulatory_category` de `medicines`: `NÃO DECLARADO` e
+  `FITOTERÁPICO` (ADR 0008).** A fonte escreve o nome `NÃO DECLARADO` como
+  `N?O DECLARADO` e a categoria `FITOTERÁPICO` como `FITOTER?PICO` (um byte
+  `0x3F` no arquivo, não uma perda da decodificação: os acentos dos outros
+  campos saem certos). Agora o valor inteiro `N?O DECLARADO` sai `NÃO
+  DECLARADO` em `name` (2.817 itens ativos, todos notificados) e em
+  `notified_product` (nenhum), e o valor inteiro `FITOTER?PICO` sai
+  `FITOTERÁPICO` em `regulatory_category` (61 itens ativos, todos notificados),
+  nos lotes de `medicines` e nas marcas do `clinical_notified_medicines`; a
+  ordem das marcas muda em 4 grupos. A saída do `clinical_medicines` não muda.
+  Nenhum outro `?` da fonte é tocado.
 - **Os grupos dos dois catálogos clínicos ganham campos (ADR 0008).** Todo
   grupo traz `catalog` (`clinical_medicines` ou `clinical_notified_medicines`,
   o nome do catálogo, para distinguir a linha numa tabela única), `free_entry`
