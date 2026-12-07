@@ -225,7 +225,7 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
 }
 
 /// Substances of a registration: `active_ingredients` split like `medicines` does.
-fn split_ingredients(text: &str) -> Vec<&str> {
+pub(crate) fn split_ingredients(text: &str) -> Vec<&str> {
     text.split([',', ';', '|', '+'])
         .map(str::trim)
         .filter(|name| !name.is_empty() && *name != "-")
@@ -249,17 +249,11 @@ fn hospital_restricted(value: &Value) -> Option<bool> {
     value.as_bool()
 }
 
-/// Compact copy of an active `medicines` row with a principal ingredient: only
-/// what the grouping needs, plus the reading of the restriction text. The
-/// published `medicines` rows are not touched.
-pub(crate) fn project(row: &Value) -> Option<Value> {
-    if row["regulatory_status"] != "Ativo" {
-        return None;
-    }
-    let ingredients = row["active_ingredients"].as_str().unwrap_or_default();
-    if split_ingredients(ingredients).is_empty() {
-        return None;
-    }
+/// The fields of a `medicines` row the grouping reads, with the reading of the
+/// restriction text, as the projection of every catalog that uses the group
+/// format (ADR 0008). `active_ingredients` is not among them: only the catalog
+/// that groups by substance reads it.
+pub(crate) fn project_fields(row: &Value) -> serde_json::Map<String, Value> {
     // The text is read from every restriction of the registration, not only
     // from those of type P; a guard test over the restriction table keeps this equal.
     let text = restriction_text_types(&string_set(&row["regulatory_restrictions"]));
@@ -279,7 +273,6 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
         "portaria_344_lists",
         "sncr_prescription_types",
         "physical_forms",
-        "active_ingredients",
         "presentations",
     ] {
         out.insert(field.into(), row[field].clone());
@@ -289,6 +282,25 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
         text.explicit.iter().copied().collect::<Vec<_>>().into(),
     );
     out.insert("prescription_retention".into(), text.retention.into());
+    out
+}
+
+/// Compact copy of an active `medicines` row with a principal ingredient: only
+/// what the grouping needs, plus the reading of the restriction text. The
+/// published `medicines` rows are not touched.
+pub(crate) fn project(row: &Value) -> Option<Value> {
+    if row["regulatory_status"] != "Ativo" {
+        return None;
+    }
+    let ingredients = row["active_ingredients"].as_str().unwrap_or_default();
+    if split_ingredients(ingredients).is_empty() {
+        return None;
+    }
+    let mut out = project_fields(row);
+    out.insert(
+        "active_ingredients".into(),
+        row["active_ingredients"].clone(),
+    );
     Some(Value::Object(out))
 }
 
@@ -430,7 +442,7 @@ fn layer_rank(layer: MatchLayer) -> u8 {
 
 /// A registration in the catalog, with the derived facts used by every group.
 pub(crate) struct Registration<'a> {
-    row: &'a Value,
+    pub(crate) row: &'a Value,
     id: &'a str,
     explicit: Types,
     retention: bool,
@@ -456,7 +468,7 @@ impl Registration<'_> {
             .unwrap_or_else(|| concentration_key(concentration))
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         self.row["name"].as_str().unwrap_or_default()
     }
 

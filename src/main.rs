@@ -1,6 +1,7 @@
 mod anvisa;
 mod biomarkers;
 mod clinical;
+mod clinical_notified;
 mod cmed;
 mod cosmetics;
 mod dcb;
