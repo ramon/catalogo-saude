@@ -30,10 +30,10 @@ const REAL_OUTPUT_BYTES: usize = 9_723_224;
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 
 /// Largest text of the notified product (`notified_product`) a registration can
-/// have, in UTF-8 bytes. It names the group and is copied into every group and
-/// brand of the registration, so it has a cap of its own: the largest real one is
-/// 352 bytes (2026-11-11), 5.8 times of room, and twice the cap of a brand name
-/// (ADR 0008, decision 11).
+/// have, in UTF-8 bytes. It is the `name` and part of the `key` of every group of
+/// the registration (one per form), so it has a cap of its own: the largest real
+/// one is 352 bytes (2026-11-11), 5.8 times of room, and twice the cap of a brand
+/// name (ADR 0008, decision 9).
 const MAX_PRODUCT_BYTES: usize = 2048;
 
 // Between 4 and 8 times of room over the largest real text, as the other caps.

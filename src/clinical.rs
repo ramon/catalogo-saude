@@ -397,11 +397,12 @@ const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_826);
 /// it is refused while it is grouped, before the memory of the groups is spent
 /// (ADR 0008). The same holds for the entries of substances in the groups (a
 /// substance is cloned into each group of its registration, and a group writes
-/// one entry per substance, at least `MIN_SUBSTANCE_BYTES`: measured 244 with a
-/// one-character name) against `max_output / MIN_SUBSTANCE_BYTES`.
+/// one entry per substance, at least `MIN_SUBSTANCE_BYTES`: measured 234 with a
+/// one-character name the DCB has, 244 with one it does not) against
+/// `max_output / MIN_SUBSTANCE_BYTES`.
 pub(crate) const MIN_GROUP_BYTES: usize = 2_300;
 pub(crate) const MIN_MEMBER_BYTES: usize = 800;
-pub(crate) const MIN_SUBSTANCE_BYTES: usize = 240;
+pub(crate) const MIN_SUBSTANCE_BYTES: usize = 230;
 
 /// What tells one catalog that shares the group format (ADR 0008) from the
 /// other: the name the groups carry, the prefix of their `id`, the words of its
@@ -5842,11 +5843,13 @@ mod tests {
     #[test]
     fn a_substance_of_a_group_never_takes_less_than_the_bound_of_the_early_refusal() {
         // The bound is exact only if no entry of a substance in a group is smaller:
-        // one-character names, every other text empty.
-        let size = |count: usize| {
-            let names = (0..count)
-                .map(|n| char::from(b'A' + n as u8).to_string())
-                .collect::<Vec<_>>();
+        // one-character names, every other text empty. An entry takes 244 bytes
+        // with a name the DCB does not have and 234 with one it has, in its
+        // smallest shape (match `exact`, a one-digit number, empty CAS and
+        // classification), which is the one the bound is rounded down from.
+        let letter = |n: usize| char::from(b'A' + n as u8).to_string();
+        let size = |count: usize, dcb: &[Value]| {
+            let names = (0..count).map(letter).collect::<Vec<_>>();
             let mut row = with_substances("registration:1", &names, &["A"]);
             for field in [
                 "name",
@@ -5859,24 +5862,38 @@ mod tests {
                 row[field] = "".into();
             }
             row["tarja"] = serde_json::json!([]);
-            build_with(&[row]).summary.output_bytes
+            let rules = load_rules(repository_root()).unwrap();
+            let inputs = [project(&row).unwrap()];
+            build(&inputs, dcb, &classifier(), &rules)
+                .unwrap()
+                .summary
+                .output_bytes
         };
-        let (one, two, nine) = (size(1), size(2), size(9));
+        let matched = (0..9)
+            .map(|n| {
+                serde_json::json!({"dcb_number": (n + 1).to_string(), "name": letter(n),
+                "cas": "", "classification": "", "portaria_344_lists": []})
+            })
+            .collect::<Vec<_>>();
+        let mut smallest = usize::MAX;
+        for (kind, dcb) in [("unmatched", Vec::new()), ("matched", matched)] {
+            let (one, two, nine) = (size(1, &dcb), size(2, &dcb), size(9, &dcb));
+            smallest = smallest.min(two - one);
+            assert!(
+                two - one >= MIN_SUBSTANCE_BYTES,
+                "{kind}: a substance takes {} bytes",
+                two - one
+            );
+            assert!(
+                (nine - one) / 8 >= MIN_SUBSTANCE_BYTES,
+                "{kind}: a substance takes {} bytes",
+                (nine - one) / 8
+            );
+        }
+        // Not by much: the bound is the smallest measured size rounded down.
         assert!(
-            two - one >= MIN_SUBSTANCE_BYTES,
-            "a substance takes {} bytes",
-            two - one
-        );
-        assert!(
-            (nine - one) / 8 >= MIN_SUBSTANCE_BYTES,
-            "a substance takes {} bytes",
-            (nine - one) / 8
-        );
-        // Not by much: the bound is the measured size rounded down.
-        assert!(
-            two - one < MIN_SUBSTANCE_BYTES + MIN_SUBSTANCE_BYTES / 10,
-            "{}",
-            two - one
+            smallest < MIN_SUBSTANCE_BYTES + MIN_SUBSTANCE_BYTES / 10,
+            "{smallest}"
         );
     }
 
