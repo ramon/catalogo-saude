@@ -559,6 +559,8 @@ fn normalize_medicines_with(
             "regulatory_identifier": number,
             "process_number": null_if_empty(process),
             "authorization_type": null_if_empty(get(first, "TIPO_AUTORIZACAO")),
+            // The product of a notification, as the Anvisa wrote it (ADR 0008).
+            "notified_product": null_if_empty(get(first, "DS_PRODUTO_NOTIFICADO").trim().to_string()),
             "name": get(first, "NO_PRODUTO"),
             "manufacturer": get(first, "NO_RAZAO_SOCIAL_EMPRESA"),
             "manufacturer_cnpj": company_cnpj(&get(first, "NU_CNPJ_EMPRESA")),
@@ -1749,6 +1751,41 @@ mod tests {
         assert_eq!(process["authorization_type"], "NOTIFICADO");
         // A product with none of the three is not published nor listed.
         assert!(result.inactive.is_empty());
+    }
+
+    #[test]
+    fn a_notified_product_publishes_the_text_of_its_first_active_line_trimmed_and_the_others_null()
+    {
+        let line = |notification: &'static str, text: &'static str, status: &'static str| {
+            vec![
+                ("CO_SEQ_NOTIFICACAO", notification),
+                ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                ("DS_PRODUTO_NOTIFICADO", text),
+                ("VALIDADE_SITUACAO", status),
+            ]
+        };
+        // The first line is inactive: the text is the one of the first active line.
+        let ended = line("1", "OLD TEXT C", "Inativo");
+        let first = line("1", "  CINA 1C  ", "Ativo");
+        let second = line("1", "OTHER TEXT", "Ativo");
+        let blank = line("2", "   ", "Ativo");
+        let empty = line("3", "", "Ativo");
+        let registered = registered("012345678", "0001");
+        let result = medicines(
+            &[&ended, &first, &second, &blank, &empty, &registered],
+            vec![],
+            &[],
+        );
+        assert_eq!(
+            item(&result, "notification:1")["notified_product"],
+            "CINA 1C"
+        );
+        assert!(item(&result, "notification:2")["notified_product"].is_null());
+        assert!(item(&result, "notification:3")["notified_product"].is_null());
+        // The key is always there: `null` for a product that is not a notification.
+        let registration = item(&result, "registration:012345678");
+        assert!(registration.get("notified_product").is_some());
+        assert!(registration["notified_product"].is_null());
     }
 
     #[test]
