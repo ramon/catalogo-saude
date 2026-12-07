@@ -197,7 +197,8 @@ fn build_with_cap(
             }
         },
         rules,
-    );
+        &identity,
+    )?;
     // The label of a form is the one `clinical_medicines` gives it; a form that
     // the registered rows do not have is read from the notified rows.
     let mut labels = form_labels(notified, rules.forms());
@@ -223,7 +224,7 @@ fn build_with_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clinical::{self, load_rules};
+    use crate::clinical::{self, MIN_GROUP_BYTES, MIN_MEMBER_BYTES, load_rules};
     use serde_json::json;
     use std::path::Path;
 
@@ -600,6 +601,101 @@ mod tests {
         );
         assert!(error.contains("ADR 0008"), "{error}");
         assert!(error.contains("nenhum lote foi gravado"), "{error}");
+    }
+
+    /// A row with every text of the brand empty: the smallest a member can be.
+    fn bare(id: &str) -> Value {
+        let mut row = notified(id, "", Some("X"), &[]);
+        for field in [
+            "regulatory_identifier",
+            "manufacturer",
+            "manufacturer_cnpj",
+            "regulatory_category",
+            "reference",
+        ] {
+            row[field] = "".into();
+        }
+        row
+    }
+
+    #[test]
+    fn a_group_and_a_member_never_take_less_than_the_bounds_the_early_refusal_uses() {
+        // The refusal before the groups are generated is exact only if no group and
+        // no member can be smaller than these bounds (they are measured with every
+        // text empty, in the format both catalogs share).
+        let empty_id = || {
+            let mut row = bare("notification:1");
+            row["source_identifier"] = "".into();
+            row
+        };
+        let one = built(&[empty_id()]).summary.output_bytes;
+        let two = built(&[empty_id(), empty_id()]).summary.output_bytes;
+        assert!(one >= MIN_GROUP_BYTES, "a group takes {one} bytes");
+        assert!(
+            two - one >= MIN_MEMBER_BYTES,
+            "a member takes {} bytes",
+            two - one
+        );
+        // Not by much: the bounds are the measured sizes rounded down.
+        assert!(one < MIN_GROUP_BYTES + MIN_GROUP_BYTES / 10, "{one}");
+        assert!(
+            two - one < MIN_MEMBER_BYTES + MIN_MEMBER_BYTES / 10,
+            "{}",
+            two - one
+        );
+    }
+
+    #[test]
+    fn more_members_or_groups_than_the_output_can_hold_are_refused_while_grouping() {
+        let run = |rows: Vec<Value>, cap: usize| {
+            build_with_cap(&projected(&rows), 0, &[], &classifier(), &rules(), cap)
+                .err()
+                .map(|error| error.to_string())
+        };
+        // Members: the cap of the output holds `cap / MIN_MEMBER_BYTES` of them in
+        // all, whatever their groups. One group of that many passes this refusal.
+        let cap = 100 * MIN_MEMBER_BYTES;
+        let members = |count: usize| {
+            (0..count)
+                .map(|number| bare(&format!("notification:{number}")))
+                .collect::<Vec<_>>()
+        };
+        // 101 members of one group: the group takes more than the cap, but the
+        // refusal that fires is the early one, at the 101st member.
+        let error = run(members(101), cap).unwrap();
+        assert!(
+            error.starts_with("Medicamentos notificados recusados: "),
+            "{error}"
+        );
+        assert!(error.contains("marcas"), "{error}");
+        assert!(error.contains("passaria de 100 marcas"), "{error}");
+        assert!(error.contains("chegou a 101"), "{error}");
+        assert!(error.contains("ADR 0008"), "{error}");
+        assert!(error.contains("nenhum lote foi gravado"), "{error}");
+        // It stops at the first member over, however many more there are.
+        let error = run(members(1_000), cap).unwrap();
+        assert!(error.contains("chegou a 101"), "{error}");
+        // Exactly the limit is not refused by it (the output cap may still be).
+        let error = run(members(100), cap).unwrap();
+        assert!(!error.contains("marcas"), "{error}");
+
+        // Groups: one member each, in as many forms-free groups as texts.
+        let cap = 10 * MIN_GROUP_BYTES;
+        let groups = |count: usize| {
+            (0..count)
+                .map(|number| {
+                    let mut row = bare(&format!("notification:{number}"));
+                    row["notified_product"] = format!("TEXT {number}").into();
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        let error = run(groups(11), cap).unwrap();
+        assert!(error.contains("grupos"), "{error}");
+        assert!(error.contains("passaria de 10 grupos"), "{error}");
+        assert!(error.contains("chegou a 11"), "{error}");
+        let error = run(groups(10), cap).unwrap();
+        assert!(!error.contains("grupos"), "{error}");
     }
 
     /// The names of the fields of an object, sorted.

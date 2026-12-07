@@ -387,6 +387,17 @@ const MAX_OUTPUT_BYTES: usize = 400_000_000;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_836);
 
+/// Fewest bytes a group and a member of a group take in a batch file, whatever
+/// the texts: the groups and the brands of the group format have these many bytes
+/// of keys and layout even with every text empty (a test measures them: 2,348 and
+/// 860, rounded down here). So a catalog of more groups than `max_output /
+/// MIN_GROUP_BYTES`, or of more members (the brands of all the groups) than
+/// `max_output / MIN_MEMBER_BYTES`, passes its cap of the output for certain, and
+/// it is refused while it is grouped, before the memory of the groups is spent
+/// (ADR 0008).
+pub(crate) const MIN_GROUP_BYTES: usize = 2_300;
+pub(crate) const MIN_MEMBER_BYTES: usize = 800;
+
 /// What tells one catalog that shares the group format (ADR 0008) from the
 /// other: the name the groups carry, the prefix of their `id`, the words of its
 /// refusals and its cap of the output. The formats, the checks and the layout are
@@ -1178,7 +1189,11 @@ pub(crate) fn group_registrations(
     registrations: &[Registration],
     key_of: impl Fn(&Registration) -> GroupKey,
     rules: &ClinicalRules,
-) -> BTreeMap<String, GroupBuilder> {
+    identity: &Identity,
+) -> Result<BTreeMap<String, GroupBuilder>, String> {
+    let max_groups = identity.max_output / MIN_GROUP_BYTES;
+    let max_members = identity.max_output / MIN_MEMBER_BYTES;
+    let mut members = 0usize;
     let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
     for (position, registration) in registrations.iter().enumerate() {
         let mut forms = registration.declared_forms.clone();
@@ -1188,15 +1203,30 @@ pub(crate) fn group_registrations(
         }
         let group_key = key_of(registration);
         for form in forms {
-            let builder = builders
-                .entry(format!("{}|{form}", group_key.prefix))
-                .or_insert_with(|| GroupBuilder {
-                    form: form.clone(),
-                    title: group_key.title.clone(),
-                    substances: BTreeMap::new(),
-                    source_forms: BTreeSet::new(),
-                    members: Vec::new(),
-                });
+            let key = format!("{}|{form}", group_key.prefix);
+            let refusal = |what: &str, reached: usize, limit: usize| {
+                format!(
+                    "{}: o catálogo passaria de {limit} {what} ({}), o máximo que o teto de {} bytes da saída comporta; ao agrupar o registro {} ele chegou a {reached}; nenhum lote foi gravado",
+                    identity.refusal,
+                    identity.adr,
+                    identity.max_output,
+                    crate::log_text::log_text(registration.id)
+                )
+            };
+            if builders.len() >= max_groups && !builders.contains_key(&key) {
+                return Err(refusal("grupos", builders.len() + 1, max_groups));
+            }
+            members += 1;
+            if members > max_members {
+                return Err(refusal("marcas nos grupos", members, max_members));
+            }
+            let builder = builders.entry(key).or_insert_with(|| GroupBuilder {
+                form: form.clone(),
+                title: group_key.title.clone(),
+                substances: BTreeMap::new(),
+                source_forms: BTreeSet::new(),
+                members: Vec::new(),
+            });
             for substance in &registration.substances {
                 match builder.substances.get_mut(&substance.key) {
                     Some(existing) => existing.merge(substance),
@@ -1230,7 +1260,7 @@ pub(crate) fn group_registrations(
             });
         }
     }
-    builders
+    Ok(builders)
 }
 
 /// Renders the groups of a catalog, in the order of their keys. The size of each
@@ -1386,7 +1416,8 @@ fn build_with_cap(
             title: None,
         },
         rules,
-    );
+        &identity,
+    )?;
     let form_labels = form_labels(
         registrations.iter().map(|registration| registration.row),
         rules.forms(),
@@ -5072,10 +5103,11 @@ mod tests {
         );
         assert!(error.contains(&built.groups[count - 1]["id"].as_str().unwrap().to_string()));
         assert!(!error.contains("ESCITA"), "{error}");
-        // A cap that the first group already passes stops there, before the others
-        // are generated (the memory stays under the cap, plus one group).
+        // A cap that many groups cannot fit is refused while they are grouped,
+        // before any of them is generated (the memory stays under the cap).
         let error = build_capped(1).err().unwrap().to_string();
-        assert!(error.contains(&format!("grupo 1 de {count}")), "{error}");
+        assert!(error.contains("passaria de 0 grupos"), "{error}");
+        assert!(!error.contains("grupo 1 de"), "{error}");
     }
 
     fn build_error_of(rows: &[Value]) -> Option<String> {
@@ -5625,7 +5657,9 @@ mod tests {
                 title: title.then(|| registration.name().to_string()),
             },
             &rules,
-        );
+            &CLINICAL,
+        )
+        .unwrap();
         let labels = form_labels(
             registrations.iter().map(|registration| registration.row),
             rules.forms(),
