@@ -5783,9 +5783,10 @@ mod tests {
     #[test]
     fn a_clinical_group_and_member_never_take_less_than_the_bounds_of_the_early_refusal() {
         // The same bounds as the notified catalog, measured here in the shape of
-        // this one (a substance, the `cm-` id): every text empty.
+        // this one (a substance, the `cm-` id): every text empty and the shortest
+        // substance and form, one character.
         let bare = || {
-            let mut row = medicine("registration:1", "", "amoxicilina", &[], &[], &[], &[], &[]);
+            let mut row = medicine("registration:1", "", "A", &["A"], &[], &[], &[], &[]);
             for field in [
                 "source_identifier",
                 "regulatory_identifier",
@@ -5796,6 +5797,7 @@ mod tests {
             ] {
                 row[field] = "".into();
             }
+            row["tarja"] = serde_json::json!([]);
             row
         };
         let one = build_with(&[bare()]).summary.output_bytes;
@@ -5804,6 +5806,13 @@ mod tests {
         assert!(
             two - one >= MIN_MEMBER_BYTES,
             "a member takes {} bytes",
+            two - one
+        );
+        // The member bound is the measured size rounded down (the group bound is
+        // the notified catalog's, which has no substance, so this group is bigger).
+        assert!(
+            two - one < MIN_MEMBER_BYTES + MIN_MEMBER_BYTES / 10,
+            "{}",
             two - one
         );
     }

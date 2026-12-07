@@ -654,10 +654,13 @@ mod tests {
     fn a_group_and_a_member_never_take_less_than_the_bounds_the_early_refusal_uses() {
         // The refusal before the groups are generated is exact only if no group and
         // no member can be smaller than these bounds (they are measured with every
-        // text empty, in the format both catalogs share).
+        // text empty and the shortest form, one character, in the format both
+        // catalogs share: a form is written in the group more than once, so a
+        // longer one only makes the group bigger).
         let empty_id = || {
             let mut row = bare("notification:1");
             row["source_identifier"] = "".into();
+            row["physical_forms"] = json!(["A"]);
             row
         };
         let one = built(&[empty_id()]).summary.output_bytes;
