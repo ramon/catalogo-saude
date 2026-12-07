@@ -70,41 +70,57 @@ fn grouping_text(row: &Value) -> &str {
     text_of_product(row).unwrap_or_else(|| row["name"].as_str().unwrap_or_default().trim())
 }
 
-/// Compact copy of an active notified `medicines` row without an active
-/// ingredient, that has a text to be grouped by: the text of the product or, for a
-/// `process:`, the trade name. An active ingredient, a notified product's missing
-/// text in a `notification:` and any other row are left out.
-pub(crate) fn project(row: &Value) -> Option<Value> {
+/// Where a row of `medicines` stands for this catalog.
+enum Scope {
+    /// In the catalog, as its compact projection.
+    Inside(Value),
+    /// An active notification without ingredient and without a text to be grouped
+    /// by: left out, and counted in the log.
+    WithoutText,
+    /// Not a row of this catalog.
+    Outside,
+}
+
+/// The one rule of the scope: an active notified `medicines` row without an
+/// active ingredient, that has a text to be grouped by (the text of the product
+/// or, for a `process:`, the trade name), is inside, as a compact copy. An active
+/// ingredient and any other row are outside; a `notification:` without the text is
+/// left out and counted.
+fn classify(row: &Value) -> Scope {
     if !is_active_notified_without_substance(row) {
-        return None;
+        return Scope::Outside;
     }
+    let identifier = row["source_identifier"].as_str().unwrap_or_default();
     let has_text = text_of_product(row).is_some()
-        || (row["source_identifier"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("process:"))
-            && !grouping_text(row).is_empty());
+        || (identifier.starts_with("process:") && !grouping_text(row).is_empty());
     if !has_text || normalize_text(grouping_text(row)).is_empty() {
-        return None;
+        return if identifier.starts_with("notification:") {
+            Scope::WithoutText
+        } else {
+            Scope::Outside
+        };
     }
     let mut out = project_fields(row);
     out.insert("notified_product".into(), row["notified_product"].clone());
-    Some(Value::Object(out))
+    Scope::Inside(Value::Object(out))
+}
+
+/// Compact copy of a row of the catalog, or `None` for any other.
+pub(crate) fn project(row: &Value) -> Option<Value> {
+    match classify(row) {
+        Scope::Inside(projected) => Some(projected),
+        Scope::WithoutText | Scope::Outside => None,
+    }
 }
 
 /// The rows of the catalog among the items of `medicines`.
 pub(crate) fn project_all(items: &[Value]) -> Projection {
     let mut projection = Projection::default();
     for row in items {
-        match project(row) {
-            Some(projected) => projection.rows.push(projected),
-            None => {
-                projection.without_text += usize::from(
-                    is_active_notified_without_substance(row)
-                        && row["source_identifier"]
-                            .as_str()
-                            .is_some_and(|id| id.starts_with("notification:")),
-                );
-            }
+        match classify(row) {
+            Scope::Inside(projected) => projection.rows.push(projected),
+            Scope::WithoutText => projection.without_text += 1,
+            Scope::Outside => {}
         }
     }
     projection
