@@ -155,7 +155,55 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - `dcb/classifications/`: legenda publicada com a contagem de registros por
   sigla.
 
+- **`RET` pela lista da IN 360/2025 (ADR 0009).** `references/in_360_2025.json`,
+  embutido no executável, traz as 131 substâncias antimicrobianas do art. 1º e
+  os 5 agonistas do GLP-1 do art. 2º da IN 360/2025, com a fonte, o trecho
+  citado e a transcrição literal de cada item na tradução oficial em inglês e
+  no texto em português (Normas Brasil e base de normas da Anvisa), e a razão
+  de cada nome que não é transcrição literal. Um arquivo inválido derruba os
+  três catálogos que o usam (`catalog_errors`), sem nunca gravar `[]` no lugar
+  de `RET`. O casamento é por palavra inteira do nome do ingrediente (sais,
+  éteres e ésteres incluídos, RDC 471/2021), pelas grafias do arquivo e pelo
+  número DCB; vale a substância isolada ou em associação e qualquer via.
+  - `medicines`: campo novo `retention_list` (`null` ou `{norm, applies,
+    exclusions, items}`). O produto de uso sob prescrição com substância da
+    lista e sem tipo passa a `RET` (228 dos 991 registros que casam; 655 para
+    883 com `RET` na consulta de 2026-11-11); o tipo explícito do texto e o
+    tipo das listas da Portaria 344 seguem vencendo, e o vazio que é da
+    Portaria (C3, adendo de A1 ou A2 sem dose, C2 e C5 sem via tópica
+    comprovada) segue vazio. Isentos de prescrição (`Venda sem Prescrição
+    Médica` como único texto de venda; 34 registros, 30 com neomicina, 24 deles
+    com bacitracina) e antimicrobianos de uso exclusivo hospitalar
+    (art. 1º, § 1º; 59 registros sem tipo) não recebem `RET`.
+  - `clinical_medicines`: a regra do escopo (`audit.portaria_rule`) passa a ser
+    a da Portaria ajustada pela IN 360/2025, e os registros sem tipo declarado
+    votam com ela. Bases novas em `sncr_suggestion.basis` (contrato com os
+    consumidores, ADR 0009 decisão 10): `in_360_2025` (`resolved`, `["RET"]`),
+    `in_360_2025_excluded` e `in_360_2025_prescription_exempt` (`none`, `[]`);
+    rótulos novos em `rules` (`IN 360/2025 art. 1º`, `art. 2º`, `art. 1º § 1º`
+    e os dois de "uso sob prescrição"). 482 dos 4.319 grupos mudam; os
+    registros com `NRA` ou `RCE` declarados em substância da lista seguem
+    como vieram e aparecem como `differs` com esperado `RET`.
+  - `clinical_notified_medicines`: sem mudança (a saída é idêntica).
+  - A saída do `clinical_medicines` passa de 82.195.826 a 82.806.758 bytes
+    contados para o teto (82.806.768 em disco, com os colchetes dos 5 lotes;
+    4,8 vezes de folga no teto de 400 MB).
+- ADR 0009; o 0003 passa a "substituído em parte por 0009". A pesquisa
+  `docs/research/sncr-prescription-types.md` ganha a norma, as fontes e as
+  decisões, e o link da IN 360/2025, que devolvia "URL inválida", é trocado
+  pelo da base de normas da Anvisa.
+
 ### Alterado (incompatível)
+
+- **`sncr_prescription_types` e `sncr_suggestion` com a IN 360/2025 (ADR 0009).**
+  Em `medicines`, `[]` deixa de ser o resultado do produto de uso sob prescrição
+  com substância da lista da IN 360/2025 e sem texto de retenção: agora é `RET`
+  (228 registros). No `clinical_medicines`, `sncr_suggestion.basis` ganha três
+  valores (`in_360_2025`, `in_360_2025_excluded`,
+  `in_360_2025_prescription_exempt`), `rules` ganha cinco rótulos e
+  `portaria_check` de um cadastro `RET` passa de `not_applicable` a `agrees`;
+  um consumidor com enumeração fechada de `basis` precisa conhecê-los.
+  `retention_list` é campo novo de `medicines` (`null` sem substância da lista).
 
 - **`name` e `regulatory_category` de `medicines`: `NÃO DECLARADO` e
   `FITOTERÁPICO` (ADR 0008).** A fonte escreve o nome `NÃO DECLARADO` como

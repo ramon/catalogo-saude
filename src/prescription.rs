@@ -1,4 +1,5 @@
 use crate::portaria::{match_key, normalize_text};
+use crate::retention::{self, Signals, Substance, Verdict};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,7 +104,53 @@ pub(crate) fn restriction_text_types(restrictions: &BTreeSet<String>) -> Restric
     }
 }
 
+/// The SNCR types of a registration (`sncr_prescription_types`).
+///
+/// Precedence (ADR 0009, decision 4): the type of the Portaria 344 lists and the
+/// type the restriction text names (`NRA`, `NRB`, `NRB2`, `RCE`) win, as before;
+/// when there is none and the IN 360/2025 applies to the registration, the type
+/// is `RET`, unless the Portaria left it empty because it is not resolved (a
+/// `C3` recipe of its own, an addendum of `A1`/`A2` that needs the dose, `C2` and
+/// `C5` without proof of a topical route).
 pub(crate) fn classify_prescriptions(
+    restrictions: &BTreeSet<String>,
+    lists: &BTreeSet<String>,
+    ingredients: &BTreeSet<String>,
+    forms: &BTreeSet<String>,
+    presentations: &[Value],
+    retention: &Verdict,
+) -> BTreeSet<&'static str> {
+    let types = portaria_and_text_types(restrictions, lists, ingredients, forms, presentations);
+    if types.is_empty()
+        && retention.applies()
+        && !portaria_left_it_unresolved(lists, forms, presentations)
+    {
+        return BTreeSet::from(["RET"]);
+    }
+    types
+}
+
+/// Whether an empty result of the Portaria means "not resolved or a recipe of its
+/// own" and not "no special recipe": the IN 360/2025 does not turn it into `RET`.
+fn portaria_left_it_unresolved(
+    lists: &BTreeSet<String>,
+    forms: &BTreeSet<String>,
+    presentations: &[Value],
+) -> bool {
+    let has_list = |code| lists.iter().any(|list| list == code);
+    if has_list("C3") || has_list("A1") || has_list("A2") {
+        return true;
+    }
+    if has_list("C2") || has_list("C5") {
+        let (topical, systemic) = routes(forms, presentations);
+        return !(topical && !systemic);
+    }
+    false
+}
+
+/// What the lists of the Portaria 344 and the restriction text say, without the
+/// IN 360/2025.
+fn portaria_and_text_types(
     restrictions: &BTreeSet<String>,
     lists: &BTreeSet<String>,
     ingredients: &BTreeSet<String>,
@@ -620,6 +667,87 @@ pub(crate) fn portaria_rule(
     }
 }
 
+/// The regulatory rule of a scope (a group, a dose or one registration): the
+/// rule of the Portaria 344, adjusted by the IN 360/2025 (ADR 0009, decision 5).
+///
+/// `items` are the listed substances of the scope and `scope` the signals of its
+/// registrations. Without a listed substance or without registrations the rule
+/// is the Portaria's; so it is for the group without a substance.
+///
+/// - Some registration of the scope has the norm applied: `RET` where the
+///   Portaria has no list or resolves without a type (not the `C3` recipe of its
+///   own); a rule with a type, or not resolved, is not changed.
+/// - None has it, and the Portaria has no list: no type, with the basis that says
+///   why (every registration sold without prescription, or exclusive hospital
+///   use). With a list the Portaria rule stays, so the bases of exclusion always
+///   come with `none` and no type.
+pub(crate) fn retention_rule(
+    base: Suggestion,
+    items: &[&Substance],
+    scope: &[Signals],
+) -> Suggestion {
+    // Nothing to apply the norm to: a scope without registrations would be read
+    // as "all exempt" (`all` of nothing), and the group without a substance has
+    // no rule to adjust.
+    if items.is_empty() || scope.is_empty() || base.basis == NO_SUBSTANCE_BASIS {
+        return base;
+    }
+    let applying = scope
+        .iter()
+        .flat_map(|signals| retention::applying_articles(items, *signals))
+        .collect::<BTreeSet<_>>();
+    if !applying.is_empty() {
+        let without_type = base.status == Status::Resolved
+            && base.types.is_empty()
+            && !base.rules.iter().any(|rule| rule == "C3");
+        if base.status != Status::None && !without_type {
+            return base;
+        }
+        let mut rules = if base.status == Status::None {
+            Vec::new()
+        } else {
+            base.rules.clone()
+        };
+        rules.extend(
+            applying
+                .iter()
+                .map(|article| retention::article_rule(*article).to_string()),
+        );
+        return Suggestion::resolved(Types::from(["RET".to_string()]), retention::BASIS, rules);
+    }
+    if base.status != Status::None {
+        return base;
+    }
+    if scope.iter().all(|signals| signals.prescription_exempt) {
+        let articles = items
+            .iter()
+            .map(|item| item.article)
+            .collect::<BTreeSet<_>>();
+        return Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            retention::BASIS_PRESCRIPTION_EXEMPT,
+            articles
+                .into_iter()
+                .map(|article| retention::prescription_use_rule(article).to_string())
+                .collect(),
+        );
+    }
+    // Hospital use (art. 1 only: the norm applies to the art. 2 whatever the use).
+    let mut rules = vec![retention::RULE_HOSPITAL_EXCLUSION.to_string()];
+    if scope.iter().any(|signals| signals.prescription_exempt) {
+        rules.push(retention::prescription_use_rule(1).to_string());
+    }
+    Suggestion::new(
+        Status::None,
+        Types::new(),
+        Types::new(),
+        retention::BASIS_EXCLUDED,
+        rules,
+    )
+}
+
 /// Compares the types of a registration, group or presentation with the
 /// Portaria rule of the same scope. It never changes the suggestion.
 pub(crate) fn check_against_portaria(types: &Types, rule: &Suggestion) -> Check {
@@ -750,22 +878,60 @@ pub(crate) fn resolve_by_registrations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retention::RetentionList;
+    use serde_json::json;
     fn classify(
         restriction: &str,
         list: &str,
         ingredient: &str,
         form: &str,
     ) -> BTreeSet<&'static str> {
+        classify_with(&[restriction], list, ingredient, form, &[])
+    }
+    /// `classify` with the whole set of restriction texts (the verdict of the IN
+    /// 360/2025 reads the destinations too; the Portaria reads the type `P` ones)
+    /// and the presentations.
+    fn classify_with(
+        restrictions: &[&str],
+        list: &str,
+        ingredient: &str,
+        form: &str,
+        presentations: &[Value],
+    ) -> BTreeSet<&'static str> {
+        let all = restrictions
+            .iter()
+            .map(|text| text.to_string())
+            .collect::<BTreeSet<_>>();
+        let prescription = all
+            .iter()
+            .filter(|text| {
+                // The texts of type P: everything that is not a destination.
+                !matches!(
+                    normalize_text(text).as_str(),
+                    "COMERCIAL"
+                        | "HOSPITALAR"
+                        | "INSTITUCIONAL"
+                        | "PROFISSIONAL EMPRESA ESPECIALIZADA"
+                )
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let ingredients = BTreeSet::from([ingredient.to_string()]);
+        let lists = if list.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([list.to_string()])
+        };
+        let verdict = RetentionList::embedded()
+            .unwrap()
+            .verdict(&ingredients, &all, presentations);
         classify_prescriptions(
-            &BTreeSet::from([restriction.into()]),
-            &if list.is_empty() {
-                BTreeSet::new()
-            } else {
-                BTreeSet::from([list.into()])
-            },
-            &BTreeSet::from([ingredient.into()]),
-            &BTreeSet::from([form.into()]),
-            &[],
+            &prescription,
+            &lists,
+            &ingredients,
+            &BTreeSet::from([form.to_string()]),
+            presentations,
+            &verdict,
         )
     }
     fn text_types(restrictions: &[&str]) -> RestrictionText {
@@ -1436,5 +1602,242 @@ mod tests {
         assert!(full.evidence_json().get("counts").is_some());
         assert!(c1().evidence_json().get("votes").is_none());
         assert!(c1().evidence_json().get("rules").is_some());
+    }
+
+    // IN 360/2025 in `medicines` (ADR 0009, decision 4).
+    const SOLD_UNDER_PRESCRIPTION: &str = "Venda sob Prescrição Médica";
+    const SOLD_WITHOUT_PRESCRIPTION: &str = "Venda sem Prescrição Médica";
+    const RETENTION_TEXT: &str = "Venda sob prescrição médica com retenção de receita";
+
+    fn ret() -> BTreeSet<&'static str> {
+        BTreeSet::from(["RET"])
+    }
+
+    fn none() -> BTreeSet<&'static str> {
+        BTreeSet::new()
+    }
+
+    #[test]
+    fn a_listed_antimicrobial_sold_under_prescription_is_ret_without_the_retention_text() {
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "", "amoxicilina", "COMPRIMIDO"),
+            ret()
+        );
+        assert_eq!(
+            classify(RETENTION_TEXT, "", "amoxicilina", "COMPRIMIDO"),
+            ret()
+        );
+        // The art. 2: a GLP-1 agonist.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "", "semaglutida", ""),
+            ret()
+        );
+        // A salt or ester that writes the base name.
+        assert_eq!(
+            classify(
+                SOLD_UNDER_PRESCRIPTION,
+                "",
+                "cloridrato de ciprofloxacino",
+                ""
+            ),
+            ret()
+        );
+        // A product without a listed substance is as before.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "", "paracetamol", ""),
+            none()
+        );
+    }
+
+    #[test]
+    fn a_registration_without_a_text_of_sale_is_ret_for_the_listed_substance() {
+        // Only the destination text: the rule is by the substance.
+        let all = ["Comercial"];
+        assert_eq!(classify_with(&all, "", "amoxicilina", "", &[]), ret());
+        assert_eq!(classify_with(&all, "", "paracetamol", "", &[]), none());
+        assert_eq!(classify_with(&[], "", "amoxicilina", "", &[]), ret());
+    }
+
+    #[test]
+    fn the_text_that_names_a_type_wins_over_the_norm() {
+        // The source says Notification A for an antimicrobial that has no list:
+        // an error of the source, but the explicit type wins (ADR 0003, decision 5).
+        assert_eq!(
+            classify(
+                "Venda Sob Prescrição Médica Sujeita a Notificação de Receita \"A\"",
+                "",
+                "amoxicilina",
+                ""
+            ),
+            BTreeSet::from(["NRA"])
+        );
+        assert_eq!(
+            classify(
+                "Venda Sob Receita de Controle Especial",
+                "",
+                "semaglutida",
+                ""
+            ),
+            BTreeSet::from(["RCE"])
+        );
+    }
+
+    #[test]
+    fn a_product_sold_without_prescription_is_not_ret() {
+        let exempt = [SOLD_WITHOUT_PRESCRIPTION, "Comercial"];
+        assert_eq!(
+            classify_with(&exempt, "", "neomicina", "POMADA", &[]),
+            none()
+        );
+        // Also for the art. 2 (no GLP-1 product is exempt today).
+        assert_eq!(classify_with(&exempt, "", "semaglutida", "", &[]), none());
+        // Mixed: the same registration is also sold under prescription.
+        let mixed = [
+            SOLD_WITHOUT_PRESCRIPTION,
+            SOLD_UNDER_PRESCRIPTION,
+            "Hospitalar",
+            "Institucional",
+        ];
+        assert_eq!(classify_with(&mixed, "", "doxiciclina", "", &[]), ret());
+        // Exempt text and the text of retention (CECLOR).
+        let with_retention = [SOLD_WITHOUT_PRESCRIPTION, RETENTION_TEXT];
+        assert_eq!(
+            classify_with(&with_retention, "", "cefaclor", "", &[]),
+            ret()
+        );
+    }
+
+    #[test]
+    fn exclusive_hospital_use_excludes_the_antimicrobials_but_not_the_retention_text() {
+        let hospital = [SOLD_UNDER_PRESCRIPTION, "Hospitalar"];
+        let flagged = [json!({"hospital_restricted": true})];
+        assert_eq!(
+            classify_with(&hospital, "", "meropenem", "", &flagged),
+            none()
+        );
+        assert_eq!(classify_with(&hospital, "", "meropenem", "", &[]), none());
+        // A retail presentation, another destination: not exclusive, so RET.
+        assert_eq!(
+            classify_with(
+                &hospital,
+                "",
+                "meropenem",
+                "",
+                &[json!({"hospital_restricted": false})]
+            ),
+            ret()
+        );
+        let commercial = [SOLD_UNDER_PRESCRIPTION, "Hospitalar", "Comercial"];
+        assert_eq!(
+            classify_with(&commercial, "", "meropenem", "", &flagged),
+            ret()
+        );
+        // The text of retention still gives RET in a hospital registration.
+        let with_text = [RETENTION_TEXT, "Hospitalar"];
+        assert_eq!(
+            classify_with(&with_text, "", "meropenem", "", &flagged),
+            ret()
+        );
+        // The hospital exclusion is of the art. 1 only.
+        assert_eq!(
+            classify_with(&hospital, "", "semaglutida", "", &flagged),
+            ret()
+        );
+    }
+
+    #[test]
+    fn the_norm_gives_ret_where_the_portaria_says_no_special_recipe() {
+        // Topical C2 (clindamycin with tretinoin gel): no SNCR type, RET by the norm.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "C2", "clindamicina", "GEL"),
+            ret()
+        );
+        // Without proof of a topical route the emptiness is "not resolved": as before.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "C2", "clindamicina", ""),
+            none()
+        );
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "C5", "clindamicina", "COMPRIMIDO"),
+            BTreeSet::from(["RCE"])
+        );
+        // A2 and A1 addenda, and the C3 recipe of its own: as before.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "A2", "amoxicilina", ""),
+            none()
+        );
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "C3", "amoxicilina", ""),
+            none()
+        );
+        // C4 resolves to "no SNCR type": the norm applies.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "C4", "amoxicilina", ""),
+            ret()
+        );
+        // A list with a type keeps it.
+        assert_eq!(
+            classify(SOLD_UNDER_PRESCRIPTION, "B1", "amoxicilina", ""),
+            BTreeSet::from(["NRB"])
+        );
+    }
+
+    #[test]
+    fn associations_with_a_listed_substance_are_ret() {
+        let list = RetentionList::embedded().unwrap();
+        let restrictions = BTreeSet::from([SOLD_UNDER_PRESCRIPTION.to_string()]);
+        for (ingredients, expected) in [
+            (&["insulina glargina", "lixisenatida"][..], ret()),
+            (&["insulina degludeca", "liraglutida"], ret()),
+            (&["lansoprazol", "claritromicina", "amoxicilina"], ret()),
+            (&["insulina glargina"], none()),
+        ] {
+            let ingredients = ingredients
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<BTreeSet<_>>();
+            let verdict = list.verdict(&ingredients, &restrictions, &[]);
+            let types = classify_prescriptions(
+                &restrictions,
+                &BTreeSet::new(),
+                &ingredients,
+                &BTreeSet::new(),
+                &[],
+                &verdict,
+            );
+            assert_eq!(types, expected, "{ingredients:?}");
+        }
+    }
+
+    #[test]
+    fn the_norm_leaves_alone_a_rule_with_nothing_to_check() {
+        let list = RetentionList::embedded().unwrap();
+        let items = list.matches(["amoxicilina"], []);
+        assert_eq!(items.len(), 1);
+        let applying = [Signals::default()];
+        let no_rule = Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            "no_rule",
+            Vec::new(),
+        );
+        // No registration in the scope: an empty scope is not "all exempt".
+        assert_eq!(retention_rule(no_rule.clone(), &items, &[]), no_rule);
+        // The group without a substance keeps its basis even if names matched.
+        let no_substance = Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            NO_SUBSTANCE_BASIS,
+            Vec::new(),
+        );
+        assert_eq!(
+            retention_rule(no_substance.clone(), &items, &applying),
+            no_substance
+        );
+        // Control: the same scope with a rule of the Portaria without that basis gets RET.
+        let given = retention_rule(no_rule, &items, &applying);
+        assert_eq!(given.basis, retention::BASIS);
     }
 }

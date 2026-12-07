@@ -1,0 +1,1680 @@
+{
+  "schema_version": 1,
+  "norm": {
+    "id": "in_360_2025",
+    "title": "Instrução Normativa - IN nº 360, de 23 de abril de 2025",
+    "published_at": "2025-04-24",
+    "in_force_from": "2025-06-23",
+    "revokes": "IN nº 244, de 21 de agosto de 2023",
+    "source": "normasbrasil-in360",
+    "rectifications": [
+      {
+        "published_at": "2025-06-02",
+        "source": "anvisalegis-in360-ret",
+        "scope": "art. 2º, § 2º (texto da tarja das embalagens); não altera as listas nem o caput dos artigos"
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "anvisa-in360-en",
+      "kind": "primary",
+      "title": "Normative Instruction – IN No. 360 of 23 April 2025 (tradução oficial da Anvisa em inglês)",
+      "url": "https://www.gov.br/anvisa/en/rules-and-regulations/arquivos/in-360-2025-e.pdf",
+      "accessed_at": "2026-12-07",
+      "sha256": "95383551e5f86fadf7feede97e048138f68432939f6e1257c79271ead7e3383c",
+      "note": "PDF de 6 páginas; o texto foi extraído com ghostscript (txtwrite) e as ligaduras foram desfeitas (ﬂ fl, ﬁ fi, ﬀ ff, ﬃ ffi, Ɵ ti, Ʃ tt, Ō ft)."
+    },
+    {
+      "id": "normasbrasil-in360",
+      "kind": "secondary",
+      "title": "Instrução Normativa IN nº 360 de 23/04/2025 — Normas Brasil",
+      "url": "https://www.normasbrasil.com.br/norma/instrucao-normativa-360-2025_477175.html",
+      "accessed_at": "2026-12-07",
+      "sha256": "3b15700f576271ffd41de819c775cd364b2209f4548f187106953f7ec75c5e3e",
+      "cites": "DOU de 24/04/2025, Seção 1"
+    },
+    {
+      "id": "anvisalegis-in360",
+      "kind": "secondary",
+      "title": "Instrução Normativa - IN nº 360, de 23/04/2025 — Normas regulatórias da Anvisa (anvisalegis)",
+      "url": "https://anvisalegis.datalegis.net/action/ActionDatalegis.php?acao=abrirTextoAto&link=S&tipo=INM&numeroAto=00000360&seqAto=000&valorAno=2025&orgao=DC/ANVISA/MS&cod_modulo=310&cod_menu=9431",
+      "accessed_at": "2026-12-07",
+      "sha256": "54cd8c1ac1d278e4711f9c0c969cc0b89776c4a8a4db46c27e5cafe69c9d9f46",
+      "cites": "DOU de 24/04/2025, Seção 1; o texto traz a retificação de 02/06/2025",
+      "note": "Texto consolidado da base de normas da Anvisa (\"não substitui a Publicação Oficial\"). As listas dos arts. 1º e 2º são idênticas às do normasbrasil-in360, item a item, inclusive os erros de grafia (capreomicin, cefefpiroma, ceftadizima)."
+    },
+    {
+      "id": "anvisalegis-in360-ret",
+      "kind": "secondary",
+      "title": "Retificação da IN nº 360/2025 — Normas regulatórias da Anvisa (anvisalegis)",
+      "url": "https://anvisalegis.datalegis.net/action/ActionDatalegis.php?acao=abrirTextoAto&link=S&tipo=INM&numeroAto=00000360&seqAto=RET&valorAno=2025&orgao=DC/ANVISA/MS&cod_modulo=310&cod_menu=9429",
+      "accessed_at": "2026-12-07",
+      "sha256": "785565aae92089f458c86c8fdd6879a0f9ac13e521f143eaf5cce15caf28c4f1",
+      "cites": "DOU nº 102, de 02/06/2025, Seção 1, pg. 146"
+    },
+    {
+      "id": "normasbrasil-rdc973",
+      "kind": "secondary",
+      "title": "Resolução RDC nº 973 de 23/04/2025 — Normas Brasil (altera a RDC 471/2021)",
+      "url": "https://www.normasbrasil.com.br/norma/resolucao-973-2025_477177.html",
+      "accessed_at": "2026-12-07",
+      "sha256": "6522b975e086bd8faa6c27a9148286895f1f11467577496a7ee0f699a9dcff9c",
+      "cites": "DOU de 24/04/2025"
+    }
+  ],
+  "derivatives": {
+    "quote": "Esta Resolução também se aplica a sais, éteres, ésteres e isômeros das substâncias listadas na Instrução Normativa específica.",
+    "label": "RDC 471/2021 art. 1º, parágrafo único (redação da RDC 973/2025)",
+    "source": "normasbrasil-rdc973"
+  },
+  "articles": [
+    {
+      "article": 1,
+      "label": "IN 360/2025 art. 1º",
+      "category": "antimicrobial",
+      "quote": "Fica definida a lista de substâncias classificadas como antimicrobianos de uso sob prescrição, isoladas ou em associação",
+      "source": "normasbrasil-in360",
+      "validity_days": 10,
+      "prescription_use": {
+        "label": "IN 360/2025 art. 1º, caput (uso sob prescrição)",
+        "quotes": {
+          "normasbrasil-in360": "antimicrobianos de uso sob prescrição, isoladas ou em associação",
+          "anvisa-in360-en": "antimicrobials for prescription use, isolated or in combination"
+        }
+      },
+      "missing_items": [
+        42
+      ],
+      "missing_items_reason": "A norma salta do item 41 (cloxacilina) para o 43 (dactinomicina), no texto em português e na tradução oficial.",
+      "hospital_exclusion": {
+        "label": "IN 360/2025 art. 1º § 1º",
+        "quote": "Esta lista não se aplica aos antimicrobianos de uso exclusivo hospitalar.",
+        "quote_en": "This list does not apply to antimicrobials for exclusive hospital use.",
+        "source": "normasbrasil-in360"
+      }
+    },
+    {
+      "article": 2,
+      "label": "IN 360/2025 art. 2º",
+      "category": "glp1_agonist",
+      "quote": "Fica definida a lista de substâncias classificadas como agonistas do receptor do peptídeo-1 semelhante ao glucagon (GLP-1), de uso sob prescrição, isoladas ou em associação",
+      "source": "normasbrasil-in360",
+      "validity_days": 90,
+      "prescription_use": {
+        "label": "IN 360/2025 art. 2º, caput (uso sob prescrição)",
+        "quotes": {
+          "normasbrasil-in360": "agonistas do receptor do peptídeo-1 semelhante ao glucagon (GLP-1), de uso sob prescrição, isoladas ou em associação",
+          "anvisa-in360-en": "glucagon-like peptide-1 (GLP-1) receptor agonists, for prescription use, alone or in combination"
+        }
+      },
+      "missing_items": [],
+      "hospital_exclusion": null
+    }
+  ],
+  "substances": [
+    {
+      "article": 1,
+      "item": 1,
+      "transcriptions": {
+        "normasbrasil-in360": "ácido clavulânico",
+        "anvisa-in360-en": "clavulanic acid"
+      },
+      "name": "ácido clavulânico",
+      "dcb_number": "136",
+      "match_names": [
+        "clavulanato"
+      ],
+      "reason": "Sal do ácido: a DCB e os registros escrevem clavulanato de potássio (DCB 137); a grafia 'clavulanato' fica em match_names (RDC 471/2021 art. 1º, parágrafo único, redação da RDC 973/2025)."
+    },
+    {
+      "article": 1,
+      "item": 2,
+      "transcriptions": {
+        "normasbrasil-in360": "ácido fusídico",
+        "anvisa-in360-en": "fusidic acid"
+      },
+      "name": "ácido fusídico",
+      "dcb_number": "217",
+      "match_names": [
+        "fusidato"
+      ],
+      "reason": "Sal do ácido: a DCB escreve fusidato de sódio (DCB 218); a grafia 'fusidato' fica em match_names (RDC 471/2021 art. 1º, parágrafo único, redação da RDC 973/2025)."
+    },
+    {
+      "article": 1,
+      "item": 3,
+      "transcriptions": {
+        "normasbrasil-in360": "ácido nalidíxico",
+        "anvisa-in360-en": "nalidixic acid"
+      },
+      "name": "ácido nalidíxico",
+      "dcb_number": "294",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 4,
+      "transcriptions": {
+        "normasbrasil-in360": "ácido oxolínico",
+        "anvisa-in360-en": "oxolinic acid"
+      },
+      "name": "ácido oxolínico",
+      "dcb_number": "312",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 5,
+      "transcriptions": {
+        "normasbrasil-in360": "ácido pipemídico",
+        "anvisa-in360-en": "pipemidic acid"
+      },
+      "name": "ácido pipemídico",
+      "dcb_number": "327",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 6,
+      "transcriptions": {
+        "normasbrasil-in360": "amicacina",
+        "anvisa-in360-en": "amikacin"
+      },
+      "name": "amicacina",
+      "dcb_number": "648",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 7,
+      "transcriptions": {
+        "normasbrasil-in360": "amoxicilina",
+        "anvisa-in360-en": "amoxicillin"
+      },
+      "name": "amoxicilina",
+      "dcb_number": "734",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 8,
+      "transcriptions": {
+        "normasbrasil-in360": "ampicilina",
+        "anvisa-in360-en": "ampicillin"
+      },
+      "name": "ampicilina",
+      "dcb_number": "738",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 9,
+      "transcriptions": {
+        "normasbrasil-in360": "axetilcefuroxima",
+        "anvisa-in360-en": "cefuroxime axetil"
+      },
+      "name": "axetilcefuroxima",
+      "dcb_number": "953",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 10,
+      "transcriptions": {
+        "normasbrasil-in360": "azitromicina",
+        "anvisa-in360-en": "azithromycin"
+      },
+      "name": "azitromicina",
+      "dcb_number": "997",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 11,
+      "transcriptions": {
+        "normasbrasil-in360": "aztreonam",
+        "anvisa-in360-en": "aztreonam"
+      },
+      "name": "aztreonam",
+      "dcb_number": "1003",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 12,
+      "transcriptions": {
+        "normasbrasil-in360": "bacitracina",
+        "anvisa-in360-en": "bacitracin"
+      },
+      "name": "bacitracina",
+      "dcb_number": "1010",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 13,
+      "transcriptions": {
+        "normasbrasil-in360": "besifloxacino",
+        "anvisa-in360-en": "besifloxacin"
+      },
+      "name": "besifloxacino",
+      "dcb_number": null,
+      "match_names": [],
+      "reason": "A DCB só tem cloridrato de besifloxacino (DCB 9716); a base não tem denominação própria, então casa pelo nome literal da norma e pelos sais que o escrevem como palavra."
+    },
+    {
+      "article": 1,
+      "item": 14,
+      "transcriptions": {
+        "normasbrasil-in360": "brodimoprima",
+        "anvisa-in360-en": "brodimoprim"
+      },
+      "name": "brodimoprima",
+      "dcb_number": "1357",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 15,
+      "transcriptions": {
+        "normasbrasil-in360": "capreomicin",
+        "anvisa-in360-en": "capreomycin"
+      },
+      "name": "capreomicina",
+      "dcb_number": "1688",
+      "match_names": [],
+      "reason": "Erro de transcrição da norma (capreomicin, na tradução oficial capreomycin); a substância é a capreomicina (DCB 1688)."
+    },
+    {
+      "article": 1,
+      "item": 16,
+      "transcriptions": {
+        "normasbrasil-in360": "carbenicilina",
+        "anvisa-in360-en": "carbenicillin"
+      },
+      "name": "carbenicilina",
+      "dcb_number": "1723",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 17,
+      "transcriptions": {
+        "normasbrasil-in360": "cefaclor",
+        "anvisa-in360-en": "cefaclor"
+      },
+      "name": "cefaclor",
+      "dcb_number": "1824",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 18,
+      "transcriptions": {
+        "normasbrasil-in360": "cefadroxil",
+        "anvisa-in360-en": "cefadroxil"
+      },
+      "name": "cefadroxila",
+      "dcb_number": "1825",
+      "match_names": [
+        "cefadroxil"
+      ],
+      "reason": "A DCB escreve cefadroxila (DCB 1825); a grafia da norma (cefadroxil) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 19,
+      "transcriptions": {
+        "normasbrasil-in360": "cefalexina",
+        "anvisa-in360-en": "cephalexin"
+      },
+      "name": "cefalexina",
+      "dcb_number": "1826",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 20,
+      "transcriptions": {
+        "normasbrasil-in360": "cefalotina",
+        "anvisa-in360-en": "cephalothin"
+      },
+      "name": "cefalotina",
+      "dcb_number": "1835",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 21,
+      "transcriptions": {
+        "normasbrasil-in360": "cefazolina",
+        "anvisa-in360-en": "cefazolin"
+      },
+      "name": "cefazolina",
+      "dcb_number": "1845",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 22,
+      "transcriptions": {
+        "normasbrasil-in360": "cefepima",
+        "anvisa-in360-en": "cefepime"
+      },
+      "name": "cefepima",
+      "dcb_number": "1855",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 23,
+      "transcriptions": {
+        "normasbrasil-in360": "cefodizima",
+        "anvisa-in360-en": "cefodizime"
+      },
+      "name": "cefodizima",
+      "dcb_number": "1870",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 24,
+      "transcriptions": {
+        "normasbrasil-in360": "cefoperazona",
+        "anvisa-in360-en": "cefoperazone"
+      },
+      "name": "cefoperazona",
+      "dcb_number": "1872",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 25,
+      "transcriptions": {
+        "normasbrasil-in360": "cefotaxima",
+        "anvisa-in360-en": "cefotaxime"
+      },
+      "name": "cefotaxima",
+      "dcb_number": "1876",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 26,
+      "transcriptions": {
+        "normasbrasil-in360": "cefoxitina",
+        "anvisa-in360-en": "cefoxitin"
+      },
+      "name": "cefoxitina",
+      "dcb_number": "1882",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 27,
+      "transcriptions": {
+        "normasbrasil-in360": "cefpodoxima",
+        "anvisa-in360-en": "cefpodoxime"
+      },
+      "name": "cefpodoxima",
+      "dcb_number": "1888",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 28,
+      "transcriptions": {
+        "normasbrasil-in360": "cefefpiroma",
+        "anvisa-in360-en": "cefpirome"
+      },
+      "name": "cefpiroma",
+      "dcb_number": "1886",
+      "match_names": [],
+      "reason": "Erro de transcrição da norma (cefefpiroma, na tradução oficial cefpirome); a substância é a cefpiroma (DCB 1886)."
+    },
+    {
+      "article": 1,
+      "item": 29,
+      "transcriptions": {
+        "normasbrasil-in360": "cefprozil",
+        "anvisa-in360-en": "cefprozil"
+      },
+      "name": "cefprozila",
+      "dcb_number": "1889",
+      "match_names": [
+        "cefprozil"
+      ],
+      "reason": "A DCB escreve cefprozila (DCB 1889); a grafia da norma (cefprozil) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 30,
+      "transcriptions": {
+        "normasbrasil-in360": "ceftadizima",
+        "anvisa-in360-en": "ceftadizime"
+      },
+      "name": "ceftazidima",
+      "dcb_number": "1897",
+      "match_names": [
+        "ceftadizima"
+      ],
+      "reason": "As duas versões oficiais escrevem ceftadizima (pt) e ceftadizime (en), grafia inexistente na DCB e na DCI; a substância é a ceftazidima (DCB 1897, DCI ceftazidime). A grafia da norma fica em match_names. Inferência aprovada pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 31,
+      "transcriptions": {
+        "normasbrasil-in360": "ceftarolina fosamila",
+        "anvisa-in360-en": "ceftaroline fosamil"
+      },
+      "name": "ceftarolina fosamila",
+      "dcb_number": "9949",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 32,
+      "transcriptions": {
+        "normasbrasil-in360": "ceftobiprol",
+        "anvisa-in360-en": "ceftobiprole"
+      },
+      "name": "ceftobiprol",
+      "dcb_number": "9658",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 33,
+      "transcriptions": {
+        "normasbrasil-in360": "ceftriaxona",
+        "anvisa-in360-en": "ceftriaxone"
+      },
+      "name": "ceftriaxona",
+      "dcb_number": "1909",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 34,
+      "transcriptions": {
+        "normasbrasil-in360": "cefuroxima",
+        "anvisa-in360-en": "cefuroxime"
+      },
+      "name": "cefuroxima",
+      "dcb_number": "1913",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 35,
+      "transcriptions": {
+        "normasbrasil-in360": "ciprofloxacina",
+        "anvisa-in360-en": "ciprofloxacin"
+      },
+      "name": "ciprofloxacino",
+      "dcb_number": "2137",
+      "match_names": [
+        "ciprofloxacina"
+      ],
+      "reason": "A DCB escreve ciprofloxacino (DCB 2137); a grafia da norma (ciprofloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 36,
+      "transcriptions": {
+        "normasbrasil-in360": "claritromicina",
+        "anvisa-in360-en": "clarithromycin"
+      },
+      "name": "claritromicina",
+      "dcb_number": "2200",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 37,
+      "transcriptions": {
+        "normasbrasil-in360": "clindamicina",
+        "anvisa-in360-en": "clindamycin"
+      },
+      "name": "clindamicina",
+      "dcb_number": "2229",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 38,
+      "transcriptions": {
+        "normasbrasil-in360": "clofazimina",
+        "anvisa-in360-en": "clofazimine"
+      },
+      "name": "clofazimina",
+      "dcb_number": "2268",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 39,
+      "transcriptions": {
+        "normasbrasil-in360": "clorfenesina",
+        "anvisa-in360-en": "chlorphenesin"
+      },
+      "name": "clorfenesina",
+      "dcb_number": "2444",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 40,
+      "transcriptions": {
+        "normasbrasil-in360": "cloranfenicol",
+        "anvisa-in360-en": "chloramphenicol"
+      },
+      "name": "cloranfenicol",
+      "dcb_number": "2336",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 41,
+      "transcriptions": {
+        "normasbrasil-in360": "cloxacilina",
+        "anvisa-in360-en": "cloxacillin"
+      },
+      "name": "cloxacilina",
+      "dcb_number": "2532",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 43,
+      "transcriptions": {
+        "normasbrasil-in360": "dactinomicina",
+        "anvisa-in360-en": "dactinomycin"
+      },
+      "name": "dactinomicina",
+      "dcb_number": "2660",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 44,
+      "transcriptions": {
+        "normasbrasil-in360": "daptomicina",
+        "anvisa-in360-en": "daptomycin"
+      },
+      "name": "daptomicina",
+      "dcb_number": "2687",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 45,
+      "transcriptions": {
+        "normasbrasil-in360": "dapsona",
+        "anvisa-in360-en": "dapsone"
+      },
+      "name": "dapsona",
+      "dcb_number": "2686",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 46,
+      "transcriptions": {
+        "normasbrasil-in360": "delamanide",
+        "anvisa-in360-en": "delamanid"
+      },
+      "name": "delamanide",
+      "dcb_number": "11713",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 47,
+      "transcriptions": {
+        "normasbrasil-in360": "dicloxacilina",
+        "anvisa-in360-en": "dicloxacillin"
+      },
+      "name": "dicloxacilina",
+      "dcb_number": "2944",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 48,
+      "transcriptions": {
+        "normasbrasil-in360": "difenilsulfona",
+        "anvisa-in360-en": "diphenyl sulfone"
+      },
+      "name": "difenilsulfona",
+      "dcb_number": null,
+      "match_names": [],
+      "reason": "Sem denominação na DCB de 2026-12-04; casa só pelo nome literal da norma (diphenyl sulfone na tradução oficial). Aprovado pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 49,
+      "transcriptions": {
+        "normasbrasil-in360": "diidroestreptomicina",
+        "anvisa-in360-en": "dihydrostreptomycin"
+      },
+      "name": "di-hidroestreptomicina",
+      "dcb_number": "3026",
+      "match_names": [],
+      "reason": "A DCB escreve di-hidroestreptomicina (DCB 3026); a norma escreve diidroestreptomicina. A match_key une as duas grafias (ADR 0004)."
+    },
+    {
+      "article": 1,
+      "item": 50,
+      "transcriptions": {
+        "normasbrasil-in360": "diritromicina",
+        "anvisa-in360-en": "dirithromycin"
+      },
+      "name": "diritromicina",
+      "dcb_number": "3136",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 51,
+      "transcriptions": {
+        "normasbrasil-in360": "doripenem",
+        "anvisa-in360-en": "doripenem"
+      },
+      "name": "doripeném",
+      "dcb_number": "3197",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 52,
+      "transcriptions": {
+        "normasbrasil-in360": "doxiciclina",
+        "anvisa-in360-en": "doxycycline"
+      },
+      "name": "doxiciclina",
+      "dcb_number": "3217",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 53,
+      "transcriptions": {
+        "normasbrasil-in360": "eritromicina",
+        "anvisa-in360-en": "erythromycin"
+      },
+      "name": "eritromicina",
+      "dcb_number": "3490",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 54,
+      "transcriptions": {
+        "normasbrasil-in360": "ertapenem",
+        "anvisa-in360-en": "ertapenem"
+      },
+      "name": "ertapeném",
+      "dcb_number": "3506",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 55,
+      "transcriptions": {
+        "normasbrasil-in360": "espectinomicina",
+        "anvisa-in360-en": "spectinomycin"
+      },
+      "name": "espectinomicina",
+      "dcb_number": "3538",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 56,
+      "transcriptions": {
+        "normasbrasil-in360": "espiramicina",
+        "anvisa-in360-en": "spiramycin"
+      },
+      "name": "espiramicina",
+      "dcb_number": "3546",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 57,
+      "transcriptions": {
+        "normasbrasil-in360": "estreptomicina",
+        "anvisa-in360-en": "streptomycin"
+      },
+      "name": "estreptomicina",
+      "dcb_number": "3619",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 58,
+      "transcriptions": {
+        "normasbrasil-in360": "etambutol",
+        "anvisa-in360-en": "ethambutol"
+      },
+      "name": "etambutol",
+      "dcb_number": "3641",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 59,
+      "transcriptions": {
+        "normasbrasil-in360": "etionamida",
+        "anvisa-in360-en": "ethionamide"
+      },
+      "name": "etionamida",
+      "dcb_number": "3704",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 60,
+      "transcriptions": {
+        "normasbrasil-in360": "fosfomicina",
+        "anvisa-in360-en": "fosfomycin"
+      },
+      "name": "fosfomicina",
+      "dcb_number": "4289",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 61,
+      "transcriptions": {
+        "normasbrasil-in360": "ftalilsulfatiazol",
+        "anvisa-in360-en": "phthalylsulfathiazole"
+      },
+      "name": "ftalilsulfatiazol",
+      "dcb_number": "4324",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 62,
+      "transcriptions": {
+        "normasbrasil-in360": "gatifloxacina",
+        "anvisa-in360-en": "gatifloxacin"
+      },
+      "name": "gatifloxacino",
+      "dcb_number": "4407",
+      "match_names": [
+        "gatifloxacina"
+      ],
+      "reason": "A DCB escreve gatifloxacino (DCB 4407); a grafia da norma (gatifloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 63,
+      "transcriptions": {
+        "normasbrasil-in360": "gemifloxacino",
+        "anvisa-in360-en": "gemifloxacin"
+      },
+      "name": "gemifloxacino",
+      "dcb_number": "4416",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 64,
+      "transcriptions": {
+        "normasbrasil-in360": "gentamicina",
+        "anvisa-in360-en": "gentamicin"
+      },
+      "name": "gentamicina",
+      "dcb_number": "4422",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 65,
+      "transcriptions": {
+        "normasbrasil-in360": "gramicidina",
+        "anvisa-in360-en": "gramicidin"
+      },
+      "name": "gramicidina",
+      "dcb_number": "4532",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 66,
+      "transcriptions": {
+        "normasbrasil-in360": "imipenem",
+        "anvisa-in360-en": "imipenem"
+      },
+      "name": "imipeném",
+      "dcb_number": "4834",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 67,
+      "transcriptions": {
+        "normasbrasil-in360": "isoniazida",
+        "anvisa-in360-en": "isoniazid"
+      },
+      "name": "isoniazida",
+      "dcb_number": "5092",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 68,
+      "transcriptions": {
+        "normasbrasil-in360": "levofloxacina",
+        "anvisa-in360-en": "levofloxacin"
+      },
+      "name": "levofloxacino",
+      "dcb_number": "5257",
+      "match_names": [
+        "levofloxacina"
+      ],
+      "reason": "A DCB escreve levofloxacino (DCB 5257); a grafia da norma (levofloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 69,
+      "transcriptions": {
+        "normasbrasil-in360": "linezolida",
+        "anvisa-in360-en": "linezolid"
+      },
+      "name": "linezolida",
+      "dcb_number": "5328",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 70,
+      "transcriptions": {
+        "normasbrasil-in360": "limeciclina",
+        "anvisa-in360-en": "lymecycline"
+      },
+      "name": "limeciclina",
+      "dcb_number": "5322",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 71,
+      "transcriptions": {
+        "normasbrasil-in360": "lincomicina",
+        "anvisa-in360-en": "lincomycin"
+      },
+      "name": "lincomicina",
+      "dcb_number": "5324",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 72,
+      "transcriptions": {
+        "normasbrasil-in360": "lomefloxacina",
+        "anvisa-in360-en": "lomefloxacin"
+      },
+      "name": "lomefloxacino",
+      "dcb_number": "5392",
+      "match_names": [
+        "lomefloxacina"
+      ],
+      "reason": "A DCB escreve lomefloxacino (DCB 5392); a grafia da norma (lomefloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 73,
+      "transcriptions": {
+        "normasbrasil-in360": "loracarbef",
+        "anvisa-in360-en": "loracarbef"
+      },
+      "name": "loracarbefe",
+      "dcb_number": "5413",
+      "match_names": [
+        "loracarbef"
+      ],
+      "reason": "A DCB escreve loracarbefe (DCB 5413); a grafia da norma (loracarbef) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 74,
+      "transcriptions": {
+        "normasbrasil-in360": "mandelamina",
+        "anvisa-in360-en": "mandelamine"
+      },
+      "name": "mandelato de metenamina",
+      "dcb_number": "5766",
+      "match_names": [
+        "mandelamina"
+      ],
+      "reason": "Mandelamina é o nome usual do mandelato de metenamina (DCB 5766); a DCB não tem 'mandelamina'. A metenamina isolada não casa. Inferência aprovada pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 75,
+      "transcriptions": {
+        "normasbrasil-in360": "meropenem",
+        "anvisa-in360-en": "meropenem"
+      },
+      "name": "meropeném",
+      "dcb_number": "5688",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 76,
+      "transcriptions": {
+        "normasbrasil-in360": "metampicilina",
+        "anvisa-in360-en": "metampicillin"
+      },
+      "name": "metampicilina",
+      "dcb_number": "5727",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 77,
+      "transcriptions": {
+        "normasbrasil-in360": "metronidazol",
+        "anvisa-in360-en": "metronidazole"
+      },
+      "name": "metronidazol",
+      "dcb_number": "5902",
+      "match_names": [
+        "benzoilmetronidazol"
+      ],
+      "reason": "Éster fundido no nome: a DCB tem benzoilmetronidazol (DCB 1166) e os registros o escrevem assim; a grafia fica em match_names (RDC 471/2021 art. 1º, parágrafo único, redação da RDC 973/2025)."
+    },
+    {
+      "article": 1,
+      "item": 78,
+      "transcriptions": {
+        "normasbrasil-in360": "minociclina",
+        "anvisa-in360-en": "minocycline"
+      },
+      "name": "minociclina",
+      "dcb_number": "5976",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 79,
+      "transcriptions": {
+        "normasbrasil-in360": "miocamicina",
+        "anvisa-in360-en": "myocamicin"
+      },
+      "name": "acetato de midecamicina",
+      "dcb_number": "5941",
+      "match_names": [
+        "miocamicina"
+      ],
+      "reason": "Miocamicina (myocamicin na tradução oficial) não está na DCB; o acetato de midecamicina (DCB 5941) tem o CAS 55881-07-7, que é o da miocamicina. Inferência por CAS aprovada pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 80,
+      "transcriptions": {
+        "normasbrasil-in360": "mitomicina",
+        "anvisa-in360-en": "mitomycin"
+      },
+      "name": "mitomicina",
+      "dcb_number": "6015",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 81,
+      "transcriptions": {
+        "normasbrasil-in360": "moxifloxacino",
+        "anvisa-in360-en": "moxifloxacin"
+      },
+      "name": "moxifloxacino",
+      "dcb_number": "6139",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 82,
+      "transcriptions": {
+        "normasbrasil-in360": "mupirocina",
+        "anvisa-in360-en": "mupirocin"
+      },
+      "name": "mupirocina",
+      "dcb_number": "6150",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 83,
+      "transcriptions": {
+        "normasbrasil-in360": "neomicina",
+        "anvisa-in360-en": "neomycin"
+      },
+      "name": "neomicina",
+      "dcb_number": "6282",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 84,
+      "transcriptions": {
+        "normasbrasil-in360": "netilmicina",
+        "anvisa-in360-en": "netilmicin"
+      },
+      "name": "netilmicina",
+      "dcb_number": "6304",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 85,
+      "transcriptions": {
+        "normasbrasil-in360": "nitrofural",
+        "anvisa-in360-en": "nitrofural"
+      },
+      "name": "nitrofural",
+      "dcb_number": "6437",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 86,
+      "transcriptions": {
+        "normasbrasil-in360": "nitrofurantoína",
+        "anvisa-in360-en": "nitrofurantoin"
+      },
+      "name": "nitrofurantoína",
+      "dcb_number": "6438",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 87,
+      "transcriptions": {
+        "normasbrasil-in360": "nitroxolina",
+        "anvisa-in360-en": "nitroxoline"
+      },
+      "name": "nitroxolina",
+      "dcb_number": "6447",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 88,
+      "transcriptions": {
+        "normasbrasil-in360": "norfloxacina",
+        "anvisa-in360-en": "norfloxacin"
+      },
+      "name": "norfloxacino",
+      "dcb_number": "6497",
+      "match_names": [
+        "norfloxacina"
+      ],
+      "reason": "A DCB escreve norfloxacino (DCB 6497); a grafia da norma (norfloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 89,
+      "transcriptions": {
+        "normasbrasil-in360": "ofloxacina",
+        "anvisa-in360-en": "ofloxacin"
+      },
+      "name": "ofloxacino",
+      "dcb_number": "6574",
+      "match_names": [
+        "ofloxacina"
+      ],
+      "reason": "A DCB escreve ofloxacino (DCB 6574); a grafia da norma (ofloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 90,
+      "transcriptions": {
+        "normasbrasil-in360": "oxacilina",
+        "anvisa-in360-en": "oxacillin"
+      },
+      "name": "oxacilina",
+      "dcb_number": "6662",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 91,
+      "transcriptions": {
+        "normasbrasil-in360": "oxitetraciclina",
+        "anvisa-in360-en": "oxytetracycline"
+      },
+      "name": "oxitetraciclina",
+      "dcb_number": "6764",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 92,
+      "transcriptions": {
+        "normasbrasil-in360": "pefloxacina",
+        "anvisa-in360-en": "pefloxacin"
+      },
+      "name": "pefloxacino",
+      "dcb_number": "6875",
+      "match_names": [
+        "pefloxacina"
+      ],
+      "reason": "A DCB escreve pefloxacino (DCB 6875); a grafia da norma (pefloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 93,
+      "transcriptions": {
+        "normasbrasil-in360": "penicilina G",
+        "anvisa-in360-en": "penicillin G"
+      },
+      "name": "benzilpenicilina",
+      "dcb_number": "1143",
+      "match_names": [
+        "penicilina g"
+      ],
+      "reason": "Penicilina G é o nome usual da benzilpenicilina (DCB 1143); a DCB não tem 'penicilina G'. Inferência aprovada pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 94,
+      "transcriptions": {
+        "normasbrasil-in360": "penicilina V",
+        "anvisa-in360-en": "penicillin V"
+      },
+      "name": "fenoximetilpenicilina",
+      "dcb_number": "3992",
+      "match_names": [
+        "penicilina v"
+      ],
+      "reason": "Penicilina V é o nome usual da fenoximetilpenicilina (DCB 3992); a DCB não tem 'penicilina V'. Inferência aprovada pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 95,
+      "transcriptions": {
+        "normasbrasil-in360": "piperacilina",
+        "anvisa-in360-en": "piperacillin"
+      },
+      "name": "piperacilina",
+      "dcb_number": "7095",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 96,
+      "transcriptions": {
+        "normasbrasil-in360": "pirazinamida",
+        "anvisa-in360-en": "pyrazinamide"
+      },
+      "name": "pirazinamida",
+      "dcb_number": "7141",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 97,
+      "transcriptions": {
+        "normasbrasil-in360": "polimixina B",
+        "anvisa-in360-en": "polymyxin B"
+      },
+      "name": "polimixina B",
+      "dcb_number": "7268",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 98,
+      "transcriptions": {
+        "normasbrasil-in360": "pristinamicina",
+        "anvisa-in360-en": "pristinamycin"
+      },
+      "name": "pristinamicina",
+      "dcb_number": "7376",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 99,
+      "transcriptions": {
+        "normasbrasil-in360": "protionamida",
+        "anvisa-in360-en": "protionamide"
+      },
+      "name": "protionamida",
+      "dcb_number": "7497",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 100,
+      "transcriptions": {
+        "normasbrasil-in360": "retapamulina",
+        "anvisa-in360-en": "retapamulin"
+      },
+      "name": "retapamulina",
+      "dcb_number": "9636",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 101,
+      "transcriptions": {
+        "normasbrasil-in360": "rifabutina",
+        "anvisa-in360-en": "rifabutin"
+      },
+      "name": "rifabutina",
+      "dcb_number": "7711",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 102,
+      "transcriptions": {
+        "normasbrasil-in360": "rifamicina",
+        "anvisa-in360-en": "rifamycin"
+      },
+      "name": "rifamicina",
+      "dcb_number": "7715",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 103,
+      "transcriptions": {
+        "normasbrasil-in360": "rifampicina",
+        "anvisa-in360-en": "rifampicin"
+      },
+      "name": "rifampicina",
+      "dcb_number": "7719",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 104,
+      "transcriptions": {
+        "normasbrasil-in360": "rifapentina",
+        "anvisa-in360-en": "rifapentine"
+      },
+      "name": "rifapentina",
+      "dcb_number": "7720",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 105,
+      "transcriptions": {
+        "normasbrasil-in360": "rosoxacina",
+        "anvisa-in360-en": "rosoxacin"
+      },
+      "name": "rosoxacino",
+      "dcb_number": "7814",
+      "match_names": [
+        "rosoxacina"
+      ],
+      "reason": "A DCB escreve rosoxacino (DCB 7814); a grafia da norma (rosoxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 106,
+      "transcriptions": {
+        "normasbrasil-in360": "roxitromicina",
+        "anvisa-in360-en": "roxithromycin"
+      },
+      "name": "roxitromicina",
+      "dcb_number": "7831",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 107,
+      "transcriptions": {
+        "normasbrasil-in360": "sulbactam",
+        "anvisa-in360-en": "sulbactam"
+      },
+      "name": "sulbactam",
+      "dcb_number": "8091",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 108,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfacetamida",
+        "anvisa-in360-en": "sulfacetamide"
+      },
+      "name": "sulfacetamida",
+      "dcb_number": "8107",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 109,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfadiazina",
+        "anvisa-in360-en": "sulfadiazine"
+      },
+      "name": "sulfadiazina",
+      "dcb_number": "8116",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 110,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfadoxina",
+        "anvisa-in360-en": "sulfadoxine"
+      },
+      "name": "sulfadoxina",
+      "dcb_number": "8122",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 111,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfaguanidina",
+        "anvisa-in360-en": "sulfaguanidine"
+      },
+      "name": "sulfaguanidina",
+      "dcb_number": "8126",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 112,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfamerazina",
+        "anvisa-in360-en": "sulfamerazine"
+      },
+      "name": "sulfamerazina",
+      "dcb_number": "8130",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 113,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfanilamida",
+        "anvisa-in360-en": "sulfanilamide"
+      },
+      "name": "sulfanilamida",
+      "dcb_number": "8141",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 114,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfametizol",
+        "anvisa-in360-en": "sulfamethizole"
+      },
+      "name": "sulfametizol",
+      "dcb_number": "8132",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 115,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfametoxazol",
+        "anvisa-in360-en": "sulfamethoxazole"
+      },
+      "name": "sulfametoxazol",
+      "dcb_number": "8134",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 116,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfametoxipiridazina",
+        "anvisa-in360-en": "sulfamethoxypyridazine"
+      },
+      "name": "sulfametoxipiridazina",
+      "dcb_number": "8136",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 117,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfametoxipirimidina",
+        "anvisa-in360-en": "sulfamethoxypyrimidine"
+      },
+      "name": "sulfametoxipirimidina",
+      "dcb_number": null,
+      "match_names": [],
+      "reason": "Sem denominação na DCB de 2026-12-04; as candidatas (sulfametoxidiazina 8135, sulfametomidina 8133) são ambíguas, então casa só pelo nome literal da norma. Aprovado pelo humano em 2026-12-07."
+    },
+    {
+      "article": 1,
+      "item": 118,
+      "transcriptions": {
+        "normasbrasil-in360": "sulfatiazol",
+        "anvisa-in360-en": "sulfathiazole"
+      },
+      "name": "sulfatiazol",
+      "dcb_number": "8153",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 119,
+      "transcriptions": {
+        "normasbrasil-in360": "sultamicilina",
+        "anvisa-in360-en": "sultamicillin"
+      },
+      "name": "sultamicilina",
+      "dcb_number": "8213",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 120,
+      "transcriptions": {
+        "normasbrasil-in360": "tazobactam",
+        "anvisa-in360-en": "tazobactam"
+      },
+      "name": "tazobactam",
+      "dcb_number": "8320",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 121,
+      "transcriptions": {
+        "normasbrasil-in360": "tedizolida",
+        "anvisa-in360-en": "tedizolid"
+      },
+      "name": "tedizolida",
+      "dcb_number": null,
+      "match_names": [],
+      "reason": "A DCB só tem fosfato de tedizolida (DCB 11172); a base não tem denominação própria, então casa pelo nome literal da norma e pelos sais que o escrevem como palavra."
+    },
+    {
+      "article": 1,
+      "item": 122,
+      "transcriptions": {
+        "normasbrasil-in360": "teicoplanina",
+        "anvisa-in360-en": "teicoplanin"
+      },
+      "name": "teicoplanina",
+      "dcb_number": "8349",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 123,
+      "transcriptions": {
+        "normasbrasil-in360": "telitromicina",
+        "anvisa-in360-en": "telithromycin"
+      },
+      "name": "telitromicina",
+      "dcb_number": "8354",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 124,
+      "transcriptions": {
+        "normasbrasil-in360": "tetraciclina",
+        "anvisa-in360-en": "tetracycline"
+      },
+      "name": "tetraciclina",
+      "dcb_number": "8464",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 125,
+      "transcriptions": {
+        "normasbrasil-in360": "tianfenicol",
+        "anvisa-in360-en": "thiamphenicol"
+      },
+      "name": "tianfenicol",
+      "dcb_number": "8522",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 126,
+      "transcriptions": {
+        "normasbrasil-in360": "ticarcilina",
+        "anvisa-in360-en": "ticarcillin"
+      },
+      "name": "ticarcilina",
+      "dcb_number": "8547",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 127,
+      "transcriptions": {
+        "normasbrasil-in360": "tigeciclina",
+        "anvisa-in360-en": "tigecycline"
+      },
+      "name": "tigeciclina",
+      "dcb_number": "9535",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 128,
+      "transcriptions": {
+        "normasbrasil-in360": "tirotricina",
+        "anvisa-in360-en": "thyrothricin"
+      },
+      "name": "tirotricina",
+      "dcb_number": "8694",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 129,
+      "transcriptions": {
+        "normasbrasil-in360": "tobramicina",
+        "anvisa-in360-en": "tobramycin"
+      },
+      "name": "tobramicina",
+      "dcb_number": "8709",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 130,
+      "transcriptions": {
+        "normasbrasil-in360": "trimetoprima",
+        "anvisa-in360-en": "trimethoprim"
+      },
+      "name": "trimetoprima",
+      "dcb_number": "8921",
+      "match_names": []
+    },
+    {
+      "article": 1,
+      "item": 131,
+      "transcriptions": {
+        "normasbrasil-in360": "trovafloxacina",
+        "anvisa-in360-en": "trovafloxacin"
+      },
+      "name": "trovafloxacino",
+      "dcb_number": "8987",
+      "match_names": [
+        "trovafloxacina"
+      ],
+      "reason": "A DCB escreve trovafloxacino (DCB 8987); a grafia da norma (trovafloxacina) fica em match_names."
+    },
+    {
+      "article": 1,
+      "item": 132,
+      "transcriptions": {
+        "normasbrasil-in360": "vancomicina",
+        "anvisa-in360-en": "vancomycin"
+      },
+      "name": "vancomicina",
+      "dcb_number": "9088",
+      "match_names": []
+    },
+    {
+      "article": 2,
+      "item": 1,
+      "transcriptions": {
+        "normasbrasil-in360": "semaglutida",
+        "anvisa-in360-en": "semaglutide"
+      },
+      "name": "semaglutida",
+      "dcb_number": "11578",
+      "match_names": []
+    },
+    {
+      "article": 2,
+      "item": 2,
+      "transcriptions": {
+        "normasbrasil-in360": "liraglutida",
+        "anvisa-in360-en": "liraglutide"
+      },
+      "name": "liraglutida",
+      "dcb_number": "9666",
+      "match_names": []
+    },
+    {
+      "article": 2,
+      "item": 3,
+      "transcriptions": {
+        "normasbrasil-in360": "dulaglutida",
+        "anvisa-in360-en": "dulaglutide"
+      },
+      "name": "dulaglutida",
+      "dcb_number": "10927",
+      "match_names": []
+    },
+    {
+      "article": 2,
+      "item": 4,
+      "transcriptions": {
+        "normasbrasil-in360": "tirzepatida",
+        "anvisa-in360-en": "tirzepatide"
+      },
+      "name": "tirzepatida",
+      "dcb_number": "12651",
+      "match_names": []
+    },
+    {
+      "article": 2,
+      "item": 5,
+      "transcriptions": {
+        "normasbrasil-in360": "lixisenatida",
+        "anvisa-in360-en": "lixisenatide"
+      },
+      "name": "lixisenatida",
+      "dcb_number": "10643",
+      "match_names": []
+    }
+  ]
+}
