@@ -314,6 +314,15 @@ const MAX_TARJAS: usize = 16;
 /// (ADR 0007). The largest real value is 93 bytes (2026-11-11): 11 times of room.
 const MAX_VALUE_BYTES: usize = 1024;
 
+/// Largest number of distinct substances (names of `active_ingredients`) a
+/// registration can have, and largest size of that text, in UTF-8 bytes. The
+/// substances are cloned into every group of the registration before the groups
+/// are rendered, so without a cap a text of a few MB makes the memory grow by the
+/// number of groups, outside the cap of the output (ADR 0007). The largest real
+/// ones are 43 substances and 1,506 bytes (2026-11-11): 5.9 and 10.9 times of room.
+const MAX_SUBSTANCES: usize = 256;
+const MAX_INGREDIENTS_BYTES: usize = 16 * 1024;
+
 // The caps of count keep 4 to 8 times of room over the largest real values (8, 4,
 // 9 and 3); the cap of size, at least 4 times over the largest real one.
 const _: () = {
@@ -322,6 +331,8 @@ const _: () = {
     assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
     assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
     assert!(MAX_VALUE_BYTES >= 4 * 93);
+    assert!(MAX_SUBSTANCES >= 4 * 43);
+    assert!(MAX_INGREDIENTS_BYTES >= 4 * 1506);
 };
 
 /// Largest output of the catalog, in the bytes `write_batches` writes. It is
@@ -869,6 +880,43 @@ fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
     }
 }
 
+/// Refuses a registration with more distinct substances than [`MAX_SUBSTANCES`] or
+/// an `active_ingredients` text longer than [`MAX_INGREDIENTS_BYTES`]: the
+/// substances are cloned into every group of the registration. The message names
+/// what passed the cap, the first registration and its size, and counts the
+/// registrations over a cap; it never prints a name.
+fn check_substances(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let text = row["active_ingredients"].as_str().unwrap_or_default();
+        let over = if text.len() > MAX_INGREDIENTS_BYTES {
+            Some(format!(
+                "{} bytes em active_ingredients (teto de {MAX_INGREDIENTS_BYTES})",
+                text.len()
+            ))
+        } else {
+            let count = split_ingredients(text)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len();
+            (count > MAX_SUBSTANCES)
+                .then(|| format!("{count} substâncias distintas (teto de {MAX_SUBSTANCES})"))
+        };
+        if let Some(over) = over {
+            registrations += 1;
+            first.get_or_insert((over, registration_id(row)));
+        }
+    }
+    match first {
+        Some((over, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto (ADR 0007); o primeiro é {id}, com {over}",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The identifier of a registration, as safe text for the log.
 fn registration_id(row: &Value) -> String {
     row["source_identifier"]
@@ -932,6 +980,7 @@ fn build_with_cap(
     check_control_characters(inputs)?;
     check_value_counts(inputs)?;
     check_value_sizes(inputs)?;
+    check_substances(inputs)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -4410,6 +4459,109 @@ mod tests {
             assert!(!error.contains(&format!("{field}-0")), "{error}");
             assert!(error.len() < 400, "{error}");
         }
+    }
+
+    /// A registration whose `active_ingredients` is the given text.
+    fn with_ingredients(id: &str, ingredients: &str) -> Value {
+        let mut row = with_values(id, "tarja", 1);
+        row["active_ingredients"] = ingredients.into();
+        row
+    }
+
+    #[test]
+    fn a_registration_with_more_distinct_substances_than_the_cap_refuses_the_catalog() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|number| format!("SUBSTANCIA {number}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        // Exactly the cap passes; one more refuses, naming the registration, the
+        // count and the cap, and never printing a name.
+        assert_eq!(
+            build_error_of(&[with_ingredients("registration:big", &names(MAX_SUBSTANCES))]),
+            None
+        );
+        let error = build_error_of(&[with_ingredients(
+            "registration:big",
+            &names(MAX_SUBSTANCES + 1),
+        )])
+        .unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(error.contains(" 1 registro com"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
+        assert!(
+            error.contains(&format!("{} substâncias distintas", MAX_SUBSTANCES + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {MAX_SUBSTANCES}")),
+            "{error}"
+        );
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(!error.contains("SUBSTANCIA 0"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        // The same name repeated many times is one substance.
+        let repeated = vec!["SUBSTANCIA"; 4 * MAX_SUBSTANCES].join(", ");
+        assert_eq!(
+            build_error_of(&[with_ingredients("registration:same", &repeated)]),
+            None
+        );
+    }
+
+    #[test]
+    fn active_ingredients_over_sixteen_kib_refuse_the_catalog() {
+        // One substance with a long name: exactly 16 KiB passes, one byte more refuses.
+        assert_eq!(
+            build_error_of(&[with_ingredients(
+                "registration:long",
+                &"S".repeat(MAX_INGREDIENTS_BYTES)
+            )]),
+            None
+        );
+        let error = build_error_of(&[with_ingredients(
+            "registration:long",
+            &"S".repeat(MAX_INGREDIENTS_BYTES + 1),
+        )])
+        .unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(error.contains("registration:long"), "{error}");
+        assert!(
+            error.contains(&format!("{} bytes", MAX_INGREDIENTS_BYTES + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {MAX_INGREDIENTS_BYTES}")),
+            "{error}"
+        );
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(!error.contains("SSSS"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        // Bytes, not characters: 8 KiB of two-byte letters is 16 KiB.
+        assert_eq!(
+            build_error_of(&[with_ingredients(
+                "registration:accent",
+                &"é".repeat(MAX_INGREDIENTS_BYTES / 2)
+            )]),
+            None
+        );
+        assert!(
+            build_error_of(&[with_ingredients(
+                "registration:accent",
+                &"é".repeat(MAX_INGREDIENTS_BYTES / 2 + 1)
+            )])
+            .is_some()
+        );
+        // The same name repeated is one substance, but it still has the bytes.
+        let repeated = vec!["SUBSTANCIA"; MAX_INGREDIENTS_BYTES / 4].join(", ");
+        assert!(repeated.len() > MAX_INGREDIENTS_BYTES);
+        assert!(build_error_of(&[with_ingredients("registration:rep", &repeated)]).is_some());
     }
 
     #[test]
