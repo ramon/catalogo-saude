@@ -660,9 +660,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| {
                 format!("Medicamentos indisponíveis para os medicamentos notificados: {error}")
             })?;
-            if inputs.notified.rows.is_empty() {
-                return Err("Nenhum medicamento notificado ativo para agrupar".into());
-            }
             let classifier = PortariaClassifier::new(lists);
             let phase_started = Instant::now();
             let built = clinical_notified::build(

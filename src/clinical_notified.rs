@@ -160,6 +160,9 @@ fn build_with_cap(
     rules: &ClinicalRules,
     max_output: usize,
 ) -> Result<Built, Box<dyn Error>> {
+    if notified.is_empty() {
+        return Err("Nenhum medicamento notificado ativo para agrupar".into());
+    }
     let identity = Identity {
         max_output,
         ..NOTIFIED
@@ -464,6 +467,38 @@ mod tests {
                 .unwrap()
                 .contains("campo manufacturer")
         );
+    }
+
+    #[test]
+    fn a_catalog_without_rows_is_an_error_of_its_own() {
+        let error = build(&[], 0, &[], &classifier(), &rules())
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "Nenhum medicamento notificado ativo para agrupar");
+    }
+
+    #[test]
+    fn a_registered_row_over_the_caps_does_not_refuse_the_notified_catalog() {
+        // The caps run over the rows of each catalog; the registered rows only
+        // give the labels of the forms.
+        let registered = [json!({
+            "source_identifier": "registration:big",
+            "name": "N".repeat(1025),
+            "manufacturer": "A\u{1}B",
+            "physical_forms": ["Glóbulo"],
+            "presentations": [],
+        })];
+        let rows = projected(&[notified(
+            "notification:1",
+            "A",
+            Some("CINA 1C"),
+            &["GLOBULO"],
+        )]);
+        let groups = build(&rows, 0, &registered, &classifier(), &rules())
+            .unwrap()
+            .groups;
+        assert_eq!(groups[0]["form_label"], "Glóbulo");
     }
 
     #[test]

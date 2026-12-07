@@ -358,11 +358,11 @@ const _: () = {
 /// counted group by group while the groups are generated, so a catalog that would
 /// pass it is refused before the rest of it is built (ADR 0007). The caps of the
 /// fields bound each value, not the product of the values, the groups and the
-/// offers; this one bounds the product. The real output is 81.3 MB (2026-11-11):
-/// 4.9 times of room.
+/// offers; this one bounds the product. The real output is 82.2 MB (2026-11-11,
+/// with the fields of ADR 0008; 81.3 MB without them): 4.9 times of room.
 const MAX_OUTPUT_BYTES: usize = 400_000_000;
 
-const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
+const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_836);
 
 /// What tells one catalog that shares the group format (ADR 0008) from the
 /// other: the name the groups carry, the prefix of their `id`, the words of its
