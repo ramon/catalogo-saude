@@ -385,7 +385,7 @@ const _: () = {
 /// with the fields of ADR 0008; 81.3 MB without them): 4.9 times of room.
 const MAX_OUTPUT_BYTES: usize = 400_000_000;
 
-const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_836);
+const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_826);
 
 /// Fewest bytes a group and a member of a group take in a batch file, whatever
 /// the texts: the groups and the brands of the group format have these many bytes
@@ -5775,6 +5775,34 @@ mod tests {
             serde_json::json!(["RCE"])
         );
         assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+    }
+
+    #[test]
+    fn a_clinical_group_and_member_never_take_less_than_the_bounds_of_the_early_refusal() {
+        // The same bounds as the notified catalog, measured here in the shape of
+        // this one (a substance, the `cm-` id): every text empty.
+        let bare = || {
+            let mut row = medicine("registration:1", "", "amoxicilina", &[], &[], &[], &[], &[]);
+            for field in [
+                "source_identifier",
+                "regulatory_identifier",
+                "manufacturer",
+                "manufacturer_cnpj",
+                "regulatory_category",
+                "reference",
+            ] {
+                row[field] = "".into();
+            }
+            row
+        };
+        let one = build_with(&[bare()]).summary.output_bytes;
+        let two = build_with(&[bare(), bare()]).summary.output_bytes;
+        assert!(one >= MIN_GROUP_BYTES, "a group takes {one} bytes");
+        assert!(
+            two - one >= MIN_MEMBER_BYTES,
+            "a member takes {} bytes",
+            two - one
+        );
     }
 
     #[test]

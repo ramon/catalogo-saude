@@ -573,7 +573,8 @@ fn normalize_medicines_with(
             "regulatory_identifier": number,
             "process_number": null_if_empty(process),
             "authorization_type": null_if_empty(get(first, "TIPO_AUTORIZACAO")),
-            // The product of a notification, as the Anvisa wrote it (ADR 0008).
+            // The product of a notification, as the source has it (ADR 0008); only the
+            // broken placeholder is repaired.
             "notified_product": null_if_empty(product_text(
                 get(first, "DS_PRODUTO_NOTIFICADO").trim().to_string(),
             )),
