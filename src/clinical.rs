@@ -389,14 +389,19 @@ const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_826);
 
 /// Fewest bytes a group and a member of a group take in a batch file, whatever
 /// the texts: the groups and the brands of the group format have these many bytes
-/// of keys and layout even with every text empty (a test measures them: 2,348 and
-/// 860, rounded down here). So a catalog of more groups than `max_output /
+/// of keys and layout even with every text empty and the shortest form, one
+/// character (a test measures them: 2,338 and 857 at the least, rounded down
+/// here). So a catalog of more groups than `max_output /
 /// MIN_GROUP_BYTES`, or of more members (the brands of all the groups) than
 /// `max_output / MIN_MEMBER_BYTES`, passes its cap of the output for certain, and
 /// it is refused while it is grouped, before the memory of the groups is spent
-/// (ADR 0008).
+/// (ADR 0008). The same holds for the entries of substances in the groups (a
+/// substance is cloned into each group of its registration, and a group writes
+/// one entry per substance, at least `MIN_SUBSTANCE_BYTES`: measured 244 with a
+/// one-character name) against `max_output / MIN_SUBSTANCE_BYTES`.
 pub(crate) const MIN_GROUP_BYTES: usize = 2_300;
 pub(crate) const MIN_MEMBER_BYTES: usize = 800;
+pub(crate) const MIN_SUBSTANCE_BYTES: usize = 240;
 
 /// What tells one catalog that shares the group format (ADR 0008) from the
 /// other: the name the groups carry, the prefix of their `id`, the words of its
@@ -1196,7 +1201,9 @@ pub(crate) fn group_registrations(
 ) -> Result<BTreeMap<String, GroupBuilder>, String> {
     let max_groups = identity.max_output / MIN_GROUP_BYTES;
     let max_members = identity.max_output / MIN_MEMBER_BYTES;
+    let max_substances = identity.max_output / MIN_SUBSTANCE_BYTES;
     let mut members = 0usize;
+    let mut substance_entries = 0usize;
     let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
     for (position, registration) in registrations.iter().enumerate() {
         let mut forms = registration.declared_forms.clone();
@@ -1234,6 +1241,16 @@ pub(crate) fn group_registrations(
                 match builder.substances.get_mut(&substance.key) {
                     Some(existing) => existing.merge(substance),
                     None => {
+                        // Counted before the clone: a registration of many
+                        // substances in many forms multiplies them by its groups.
+                        substance_entries += 1;
+                        if substance_entries > max_substances {
+                            return Err(refusal(
+                                "entradas de substância nos grupos",
+                                substance_entries,
+                                max_substances,
+                            ));
+                        }
                         builder
                             .substances
                             .insert(substance.key.clone(), substance.clone());
@@ -5815,6 +5832,100 @@ mod tests {
             "{}",
             two - one
         );
+    }
+
+    /// A registration of the given forms whose substances are the given names.
+    fn with_substances(id: &str, names: &[String], forms: &[&str]) -> Value {
+        medicine(id, "A", &names.join(", "), forms, &[], &[], &[], &[])
+    }
+
+    #[test]
+    fn a_substance_of_a_group_never_takes_less_than_the_bound_of_the_early_refusal() {
+        // The bound is exact only if no entry of a substance in a group is smaller:
+        // one-character names, every other text empty.
+        let size = |count: usize| {
+            let names = (0..count)
+                .map(|n| char::from(b'A' + n as u8).to_string())
+                .collect::<Vec<_>>();
+            let mut row = with_substances("registration:1", &names, &["A"]);
+            for field in [
+                "name",
+                "source_identifier",
+                "regulatory_identifier",
+                "manufacturer",
+                "manufacturer_cnpj",
+                "regulatory_category",
+            ] {
+                row[field] = "".into();
+            }
+            row["tarja"] = serde_json::json!([]);
+            build_with(&[row]).summary.output_bytes
+        };
+        let (one, two, nine) = (size(1), size(2), size(9));
+        assert!(
+            two - one >= MIN_SUBSTANCE_BYTES,
+            "a substance takes {} bytes",
+            two - one
+        );
+        assert!(
+            (nine - one) / 8 >= MIN_SUBSTANCE_BYTES,
+            "a substance takes {} bytes",
+            (nine - one) / 8
+        );
+        // Not by much: the bound is the measured size rounded down.
+        assert!(
+            two - one < MIN_SUBSTANCE_BYTES + MIN_SUBSTANCE_BYTES / 10,
+            "{}",
+            two - one
+        );
+    }
+
+    #[test]
+    fn more_substances_in_the_groups_than_the_output_can_hold_are_refused_while_grouping() {
+        let cap = 100 * MIN_SUBSTANCE_BYTES;
+        let run = |rows: &[Value]| {
+            let rules = load_rules(repository_root()).unwrap();
+            let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+            build_with_cap(&inputs, &dcb(), &classifier(), &rules, cap)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let names = |count: usize| {
+            (0..count)
+                .map(|n| format!("SUBSTANCIA {n}"))
+                .collect::<Vec<_>>()
+        };
+        // 101 entries in one group: one over what the cap holds, and the refusal
+        // that fires is the early one (the group alone passes the other two).
+        let error = run(&[with_substances("registration:a", &names(101), &["A"])]).unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(
+            error.contains("passaria de 100 entradas de substância nos grupos"),
+            "{error}"
+        );
+        assert!(error.contains("chegou a 101"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(error.contains("nenhum lote foi gravado"), "{error}");
+        // The entries are counted per group: 51 substances in each of 2 forms are
+        // 102 entries, although the registration has only 51 substances.
+        let error = run(&[with_substances("registration:a", &names(51), &["A", "B"])]).unwrap();
+        assert!(error.contains("chegou a 101"), "{error}");
+        // Exactly the limit is not refused by it (the output cap may still be).
+        let error = run(&[with_substances("registration:a", &names(100), &["A"])]).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
+        let error = run(&[with_substances("registration:a", &names(50), &["A", "B"])]).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
+        // A substance that a group already has is merged, not a new entry: many
+        // registrations of the same substances in one group are under the limit.
+        let same = (0..20)
+            .map(|n| with_substances(&format!("registration:{n}"), &names(100), &["A"]))
+            .collect::<Vec<_>>();
+        let error = run(&same).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
     }
 
     #[test]
