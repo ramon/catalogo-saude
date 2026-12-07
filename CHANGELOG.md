@@ -186,7 +186,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     como vieram e aparecem como `differs` com esperado `RET`.
   - `clinical_notified_medicines`: sem mudança (a saída é idêntica).
   - A saída do `clinical_medicines` passa de 82.195.826 a 82.806.758 bytes
-    (4,8 vezes de folga no teto de 400 MB).
+    contados para o teto (82.806.768 em disco, com os colchetes dos 5 lotes;
+    4,8 vezes de folga no teto de 400 MB).
 - ADR 0009; o 0003 passa a "substituído em parte por 0009". A pesquisa
   `docs/research/sncr-prescription-types.md` ganha a norma, as fontes e as
   decisões, e o link da IN 360/2025, que devolvia "URL inválida", é trocado
