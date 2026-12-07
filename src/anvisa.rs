@@ -2,6 +2,7 @@ use crate::cmed::PmcList;
 use crate::log_text::{log_list, log_text};
 use crate::portaria::PortariaClassifier;
 use crate::prescription::classify_prescriptions;
+use crate::retention::RetentionList;
 use crate::source_limits::{
     BlockLimits, ByteBudget, CSV_FIELD_COST, CSV_ROW_COST, CsvLimits, HTML_PARSE_LIMIT,
     LimitExceeded, PORTARIA_BLOCKS, check_header, csv_limits, parse_html, scan_csv,
@@ -401,6 +402,7 @@ fn normalize_medicines_with(
     );
     let mappings = load_anvisa_mappings(root)?;
     let portaria_classifier = PortariaClassifier::new(portaria_lists);
+    let retention_list = RetentionList::embedded()?;
     let description_expander = PresentationDescriptionExpander::load(root)?;
     let mut by_product: BTreeMap<String, ProductRows> = BTreeMap::new();
     let mut unidentified = 0usize;
@@ -570,12 +572,16 @@ fn normalize_medicines_with(
         }
         let portaria_344_lists =
             portaria_classifier.classify(&prescription_restrictions, &ingredients);
+        // The verdict of the IN 360/2025 reads every restriction text (the
+        // destinations are not of type P) and the presentations.
+        let retention = retention_list.verdict(&ingredients, &restrictions, &presentations);
         let sncr_prescription_types = classify_prescriptions(
             &prescription_restrictions,
             &portaria_344_lists,
             &ingredients,
             &forms,
             &presentations,
+            &retention,
         );
         let process = get(first, "NU_PROCESSO");
         let product_type = match get(first, "CO_TIPO_PRODUTO").as_str() {
@@ -606,6 +612,7 @@ fn normalize_medicines_with(
             "regulatory_restriction_types": restriction_types,
             "portaria_344_lists": portaria_344_lists,
             "sncr_prescription_types": sncr_prescription_types,
+            "retention_list": retention.to_json(),
             "tarja": tarjas,
             "fractional_dispensing": get(first, "ST_DISPENSA_FRACIONADA")
                 .split([',', ';', '+'])
@@ -2160,6 +2167,83 @@ mod tests {
         assert_eq!(by("444444444")["portaria_344_lists"], json!(["B1"]));
         assert_eq!(by("444444444")["sncr_prescription_types"], json!(["NRB"]));
         assert_eq!(by("222222222")["sncr_prescription_types"], json!([]));
+    }
+
+    #[test]
+    fn the_item_publishes_the_verdict_of_the_in_360_and_ret_follows_it() {
+        let line = |reg: &'static str,
+                    restrictions: &'static str,
+                    substance: &'static str|
+         -> Vec<(&'static str, &'static str)> {
+            vec![
+                ("NU_PROCESSO", reg),
+                ("NU_REGISTRO_PRODUTO", reg),
+                ("VALIDADE_SITUACAO", "Ativo"),
+                ("NO_PRODUTO", "Example"),
+                ("CO_RESTRICAO", restrictions),
+                ("SUBSTANCIAS_MEDICAMENTOS", substance),
+            ]
+        };
+        // 536 sold under prescription, 535 sold without, 542 commercial, 543 hospital.
+        let rows = [
+            line(
+                "100000001",
+                "536, 542",
+                "amoxicilina, amoxicilina tri-hidratada",
+            ),
+            line(
+                "100000002",
+                "535, 542",
+                "sulfato de neomicina, bacitracina zíncica",
+            ),
+            line("100000003", "536, 543", "meropenem"),
+            line("100000004", "536, 542", "paracetamol"),
+            line("100000005", "542", "semaglutida"),
+            line("100000006", "536, 543", "semaglutida"),
+        ];
+        let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut hospital = pmc_row("1000000030001", "1 G INJ");
+        hospital.hospital_restricted = Some(true);
+        let mut hospital_glp1 = pmc_row("1000000060001", "1 MG INJ");
+        hospital_glp1.hospital_restricted = Some(true);
+        let result = medicines(&refs, vec![hospital, hospital_glp1], &[]);
+        let by = |id: &str| item(&result, &format!("registration:{id}"));
+
+        assert_eq!(by("100000001")["sncr_prescription_types"], json!(["RET"]));
+        assert_eq!(
+            by("100000001")["retention_list"],
+            json!({
+                "norm": "in_360_2025",
+                "applies": true,
+                "exclusions": [],
+                "items": [{"article": 1, "item": 7, "name": "amoxicilina"}],
+            })
+        );
+        // Sold without prescription: the listed antimicrobials are not RET.
+        assert_eq!(by("100000002")["sncr_prescription_types"], json!([]));
+        assert_eq!(by("100000002")["retention_list"]["applies"], false);
+        assert_eq!(
+            by("100000002")["retention_list"]["exclusions"],
+            json!(["prescription_exempt"])
+        );
+        // Exclusive hospital use (the only presentation is of hospital use).
+        assert_eq!(by("100000003")["sncr_prescription_types"], json!([]));
+        assert_eq!(
+            by("100000003")["retention_list"]["exclusions"],
+            json!(["hospital_only"])
+        );
+        // No listed substance: null, as before.
+        assert_eq!(by("100000004")["retention_list"], Value::Null);
+        assert_eq!(by("100000004")["sncr_prescription_types"], json!([]));
+        // No restriction of sale at all: RET by the substance.
+        assert_eq!(by("100000005")["sncr_prescription_types"], json!(["RET"]));
+        // The hospital exclusion does not reach the GLP-1 article.
+        assert_eq!(by("100000006")["sncr_prescription_types"], json!(["RET"]));
+        assert_eq!(
+            by("100000006")["retention_list"]["exclusions"],
+            json!(["hospital_only"])
+        );
+        assert_eq!(by("100000006")["retention_list"]["applies"], true);
     }
 
     #[test]
