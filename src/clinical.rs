@@ -308,7 +308,7 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
 /// bytes. Both are copied into every offer of the group, so an unbounded text
 /// would be multiplied by the offers of the registration (ADR 0007). The largest
 /// real ones are 173 and 118 bytes (2026-11-11).
-const MAX_NAME_BYTES: usize = 1024;
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
 
 /// Largest number of distinct values a registration can have in each multivalued
 /// field the grouping reads: the forms (`physical_forms`, `CO_FORMA_FISICA`) make a
@@ -415,8 +415,9 @@ pub(crate) struct Identity {
     /// The ADR a refusal cites.
     pub(crate) adr: &'static str,
     /// The text fields copied into the groups whose size and control characters
-    /// are checked, and how the refusal calls them.
-    pub(crate) text_fields: &'static [&'static str],
+    /// are checked, each with its cap in UTF-8 bytes, and how the refusal calls
+    /// them.
+    pub(crate) text_fields: &'static [(&'static str, usize)],
     pub(crate) text_fields_label: &'static str,
     /// Largest output of the catalog, in bytes.
     pub(crate) max_output: usize,
@@ -429,7 +430,7 @@ pub(crate) const CLINICAL: Identity = Identity {
     id_digits: 16,
     refusal: "Medicamentos clínicos recusados",
     adr: "ADR 0007",
-    text_fields: &["name", "manufacturer"],
+    text_fields: &[("name", MAX_NAME_BYTES), ("manufacturer", MAX_NAME_BYTES)],
     text_fields_label: "marca (name) ou fabricante (manufacturer)",
     max_output: MAX_OUTPUT_BYTES,
 };
@@ -839,11 +840,13 @@ fn lists_json(lists: &BTreeSet<String>) -> Value {
     Value::from(lists.iter().cloned().collect::<Vec<_>>())
 }
 
-/// Refuses the catalog when a brand name or a manufacturer is longer than
-/// [`MAX_NAME_BYTES`]: they are copied into every offer, so their size times the
-/// offers of the catalog bounds the output. The message names the field, the first
-/// registration over the limit and its size, and counts the others; it never
-/// prints the text.
+/// Refuses the catalog when a brand name, a manufacturer or, in the notified
+/// catalog, the text of the product is longer than the cap of its field (the
+/// `text_fields` of the identity; [`MAX_NAME_BYTES`] for a brand and a
+/// manufacturer): they are copied into every offer, so their size times the
+/// offers of the catalog bounds the output. The message names the field, the
+/// first registration over the limit, its size and the cap, and counts the
+/// others; it never prints the text.
 pub(crate) fn check_name_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
@@ -852,17 +855,17 @@ pub(crate) fn check_name_sizes(inputs: &[Value], identity: &Identity) -> Result<
             .text_fields
             .iter()
             .copied()
-            .map(|field| (field, row[field].as_str().map_or(0, str::len)))
-            .filter(|(_, size)| *size > MAX_NAME_BYTES)
-            .max_by_key(|(_, size)| *size);
-        if let Some((field, size)) = largest {
+            .map(|(field, cap)| (field, cap, row[field].as_str().map_or(0, str::len)))
+            .filter(|(_, cap, size)| size > cap)
+            .max_by_key(|(_, _, size)| *size);
+        if let Some((field, cap, size)) = largest {
             registrations += 1;
-            first.get_or_insert((field, size, registration_id(row)));
+            first.get_or_insert((field, cap, size, registration_id(row)));
         }
     }
     match first {
-        Some((field, size, id)) => Err(format!(
-            "{}: {registrations} {} com {} acima do teto de {MAX_NAME_BYTES} bytes ({}); o primeiro é {id}, campo {field}, com {size} bytes",
+        Some((field, cap, size, id)) => Err(format!(
+            "{}: {registrations} {} com {} acima do teto do seu campo ({}); o primeiro é {id}, campo {field}, com {size} bytes (teto de {cap} bytes)",
             identity.refusal,
             registrations_noun(registrations),
             identity.text_fields_label,
@@ -922,8 +925,8 @@ pub(crate) fn check_control_characters(
         let in_text = identity
             .text_fields
             .iter()
-            .copied()
-            .chain(TEXT_FIELD_CAPS.iter().map(|(field, _)| *field))
+            .chain(TEXT_FIELD_CAPS.iter())
+            .map(|(field, _)| *field)
             .find(|field| {
                 row[*field]
                     .as_str()

@@ -6,7 +6,7 @@
 
 use crate::{
     clinical::{
-        ClinicalRules, GroupKey, Identity, Registration, Summary, assemble,
+        ClinicalRules, GroupKey, Identity, MAX_NAME_BYTES, Registration, Summary, assemble,
         check_control_characters, check_name_sizes, check_text_field_sizes, check_value_counts,
         check_value_sizes, form_labels, group_registrations, project_fields, sort_registrations,
         split_ingredients,
@@ -29,6 +29,16 @@ const REAL_OUTPUT_BYTES: usize = 9_723_163;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 
+/// Largest text of the notified product (`notified_product`) a registration can
+/// have, in UTF-8 bytes. It names the group and is copied into every group and
+/// brand of the registration, so it has a cap of its own: the largest real one is
+/// 352 bytes (2026-11-11), 5.8 times of room, and twice the cap of a brand name
+/// (ADR 0008, decision 11).
+const MAX_PRODUCT_BYTES: usize = 2048;
+
+// Between 4 and 8 times of room over the largest real text, as the other caps.
+const _: () = assert!(MAX_PRODUCT_BYTES >= 4 * 352 && MAX_PRODUCT_BYTES <= 8 * 352);
+
 /// The `clinical_notified_medicines` catalog.
 pub(crate) const NOTIFIED: Identity = Identity {
     catalog: "clinical_notified_medicines",
@@ -38,7 +48,11 @@ pub(crate) const NOTIFIED: Identity = Identity {
     id_digits: 32,
     refusal: "Medicamentos notificados recusados",
     adr: "ADR 0008",
-    text_fields: &["name", "manufacturer", "notified_product"],
+    text_fields: &[
+        ("name", MAX_NAME_BYTES),
+        ("manufacturer", MAX_NAME_BYTES),
+        ("notified_product", MAX_PRODUCT_BYTES),
+    ],
     text_fields_label: "marca (name), fabricante (manufacturer) ou produto notificado (notified_product)",
     max_output: MAX_OUTPUT_BYTES,
 };
@@ -460,37 +474,37 @@ mod tests {
     }
 
     #[test]
-    fn a_text_of_the_product_over_one_kib_refuses_the_catalog() {
+    fn a_text_of_the_product_over_two_kib_refuses_the_catalog() {
         let row = |text: String| {
             let mut row = notified("notification:1", "A", None, &["GLOBULO"]);
             row["notified_product"] = text.into();
             row
         };
-        assert_eq!(error_of(&[row("V".repeat(1024))]), None);
-        let error = error_of(&[row("V".repeat(1025))]).unwrap();
+        // The text that names the group has a cap of its own, twice the one of the
+        // brand and the manufacturer.
+        assert_eq!(error_of(&[row("V".repeat(2048))]), None);
+        let error = error_of(&[row("V".repeat(2049))]).unwrap();
         assert!(
             error.starts_with("Medicamentos notificados recusados: "),
             "{error}"
         );
         assert!(error.contains("campo notified_product"), "{error}");
         assert!(error.contains("notification:1"), "{error}");
-        assert!(error.contains("1025 bytes"), "{error}");
+        assert!(error.contains("2049 bytes"), "{error}");
+        assert!(error.contains("teto de 2048 bytes"), "{error}");
         assert!(error.contains("ADR 0008"), "{error}");
         assert!(!error.contains("VVVV"), "{error}");
-        // The brand and the manufacturer have the same cap.
-        let mut long_name = notified("notification:1", &"N".repeat(1025), Some("X"), &[]);
-        assert!(
-            error_of(&[long_name.clone()])
-                .unwrap()
-                .contains("campo name")
-        );
-        long_name["name"] = "N".into();
-        long_name["manufacturer"] = "M".repeat(1025).into();
-        assert!(
-            error_of(&[long_name])
-                .unwrap()
-                .contains("campo manufacturer")
-        );
+        // The brand and the manufacturer keep 1 KiB.
+        for field in ["name", "manufacturer"] {
+            let mut long = notified("notification:1", "A", Some("X"), &[]);
+            long[field] = "N".repeat(1024).into();
+            assert_eq!(error_of(&[long.clone()]), None, "{field}");
+            long[field] = "N".repeat(1025).into();
+            let error = error_of(&[long]).unwrap();
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains("1025 bytes"), "{error}");
+            assert!(error.contains("teto de 1024 bytes"), "{error}");
+        }
     }
 
     #[test]
