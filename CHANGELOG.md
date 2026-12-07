@@ -97,10 +97,10 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   marcas nos grupos (o que cabe nos 400 MB: nenhum grupo tem menos de 2.300
   bytes, nenhuma marca menos de 800) é recusado ao agrupar, no primeiro limite
   ultrapassado, antes de gerar os grupos (os reais: 4.319 grupos e 11.925
-  marcas); o mesmo vale para mais de 1.666.666 entradas de substância nos
+  marcas); o mesmo vale para mais de 1.739.130 entradas de substância nos
   grupos (cada substância é copiada em cada grupo do registro e nenhuma entrada
-  ocupa menos de 240 bytes; os reais são bem menos e uma substância que o grupo
-  já tem é fundida); um registro com mais de 256 substâncias distintas ou
+  ocupa menos de 230 bytes; os reais são 7.738 nos 4.319 grupos, e uma
+  substância que o grupo já tem é fundida); um registro com mais de 256 substâncias distintas ou
   16 KiB em `active_ingredients` também recusa o catálogo (os maiores reais:
   43 e 1.506 bytes); uma quantidade de
   embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
