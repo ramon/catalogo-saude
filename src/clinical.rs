@@ -6432,6 +6432,55 @@ mod tests {
     }
 
     #[test]
+    fn the_retention_text_of_a_hospital_registration_wins_the_vote_of_an_excluded_group() {
+        // The rule of the scope is the exclusion (every registration is hospital
+        // only), but the text of one registration says RET and the vote follows it;
+        // the hospital brand without a declared type keeps the exclusion.
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "meropenem",
+                &[RET_TEXT, "Hospitalar"],
+                true,
+                &[],
+            ),
+            scoped(
+                "registration:b",
+                "meropenem",
+                &[SOLD_UNDER_PRESCRIPTION, "Hospitalar"],
+                true,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "meropenem");
+        is(
+            &group["audit"]["portaria_rule"],
+            "none",
+            &[],
+            "in_360_2025_excluded",
+        );
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "registrations_unanimous",
+        );
+        is(
+            &brand_of(group, "registration:a")["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "registration",
+        );
+        is(
+            &brand_of(group, "registration:b")["sncr_suggestion"],
+            "none",
+            &[],
+            "in_360_2025_excluded",
+        );
+        assert_contract(&groups);
+    }
+
+    #[test]
     fn a_hospital_brand_in_a_group_with_a_commercial_one_follows_the_group() {
         let groups = groups_of(&[
             scoped(
