@@ -84,8 +84,13 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   `1,23.456MG` e `1.5.25MG` é `1,5.25MG`; nenhuma dose real muda); a saída do
   catálogo `clinical_medicines` tem no máximo 400 MB (a real tem 81,3 MB),
   contados grupo a grupo durante a geração, e acima disso o catálogo é
-  recusado, sem lotes parciais e com mensagem no log (pior caso medido de um
-  catálogo aceito: 1,6 GiB de pico, contra 680 MiB da lista real); uma quantidade de
+  recusado, sem lotes parciais e com mensagem no log (o teto limita os bytes de
+  saída, não a memória; o maior pico medido é 2,13 GiB com o catálogo aceito e
+  pelo menos 2,9 GiB até a recusa, contra 680 MiB da lista real; gravar lote
+  a lote baixaria o pico, mas quebraria a garantia "sem lote parcial", e essa
+  troca não foi feita); um registro com mais de 256 substâncias distintas ou
+  16 KiB em `active_ingredients` também recusa o catálogo (os maiores reais:
+  43 e 1.506 bytes); uma quantidade de
   embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
   `form_token_replacements` que não seja booleano é recusado. Em `doses[].packages[].offers[]`,
   o campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê
