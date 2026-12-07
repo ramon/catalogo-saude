@@ -120,6 +120,19 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado (incompatível)
 
+- **`clinical_medicines` muda de formato do grupo (schema 2, ADR 0007).** Quem
+  lê o grupo do master `d95dca8` precisa trocar os campos: `presentations[]`
+  → `doses[]`; `presentations[].items[]` → `doses[].packages[].offers[]` (a
+  oferta perde `maximum_price` e ganha `pmc`, com 26 alíquotas em centavos
+  inteiros); `registrations[]` → `brands[]`; `sncr_suggestion` →
+  `summary.sncr_suggestion` (decisão) e `audit.sncr_suggestion` (regras e
+  votos); `portaria_rule` → `audit.portaria_rule`; `divergences` →
+  `audit.divergences`; `form_label` passa do texto em caixa de título sem
+  acento (`Solucao Injetavel`) ao texto original (`Solução Injetável`). `id`,
+  `key`, `name`, `form`, `substances` e `portaria_344_lists` não mudam. A
+  tabela campo a campo está no README ("Migração do formato") e no ADR 0007.
+  O grupo ainda não saiu em versão publicada, então a mudança não tem versão
+  própria: entra na versão em que o catálogo for publicado.
 - **`medicines` (e, por consequência, `clinical_medicines`) muda de formato**
   (ADR 0006). Próxima versão sugerida: 0.8.0 (SemVer 0.x: a quebra vai no
   minor); a versão é definida na preparação da release.
