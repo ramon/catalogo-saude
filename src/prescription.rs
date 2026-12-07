@@ -528,6 +528,10 @@ fn dose_component(row: &DoseRow, dose: &DoseEvidence) -> Component {
     }
 }
 
+/// Basis of the rule of a group that has no substance, so no list to apply: the
+/// type of prescription is left to the physician (ADR 0008).
+pub(crate) const NO_SUBSTANCE_BASIS: &str = "no_substance";
+
 /// The type the Portaria 344 gives to the group, by list and, when an addendum
 /// depends on it, by dose and form. It never reads the restriction text.
 pub(crate) fn portaria_rule(

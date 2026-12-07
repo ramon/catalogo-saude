@@ -4,8 +4,8 @@ use crate::{
     package::{PackageRules, Reading, Unread, read},
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
-        DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
-        resolve_by_registrations, restriction_text_types, types_json,
+        DoseEvidence, NO_SUBSTANCE_BASIS, Status, Suggestion, Types, check_against_portaria,
+        portaria_rule, resolve_by_registrations, restriction_text_types, types_json,
     },
     substance_match::{MatchLayer, MatchRules, SubstanceIndex},
 };
@@ -225,7 +225,7 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
 }
 
 /// Substances of a registration: `active_ingredients` split like `medicines` does.
-fn split_ingredients(text: &str) -> Vec<&str> {
+pub(crate) fn split_ingredients(text: &str) -> Vec<&str> {
     text.split([',', ';', '|', '+'])
         .map(str::trim)
         .filter(|name| !name.is_empty() && *name != "-")
@@ -249,17 +249,11 @@ fn hospital_restricted(value: &Value) -> Option<bool> {
     value.as_bool()
 }
 
-/// Compact copy of an active `medicines` row with a principal ingredient: only
-/// what the grouping needs, plus the reading of the restriction text. The
-/// published `medicines` rows are not touched.
-pub(crate) fn project(row: &Value) -> Option<Value> {
-    if row["regulatory_status"] != "Ativo" {
-        return None;
-    }
-    let ingredients = row["active_ingredients"].as_str().unwrap_or_default();
-    if split_ingredients(ingredients).is_empty() {
-        return None;
-    }
+/// The fields of a `medicines` row the grouping reads, with the reading of the
+/// restriction text, as the projection of every catalog that uses the group
+/// format (ADR 0008). `active_ingredients` is not among them: only the catalog
+/// that groups by substance reads it.
+pub(crate) fn project_fields(row: &Value) -> serde_json::Map<String, Value> {
     // The text is read from every restriction of the registration, not only
     // from those of type P; a guard test over the restriction table keeps this equal.
     let text = restriction_text_types(&string_set(&row["regulatory_restrictions"]));
@@ -275,10 +269,10 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
         "tarja",
         "therapeutic_classes",
         "regulatory_restrictions",
+        "synonyms",
         "portaria_344_lists",
         "sncr_prescription_types",
         "physical_forms",
-        "active_ingredients",
         "presentations",
     ] {
         out.insert(field.into(), row[field].clone());
@@ -288,6 +282,25 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
         text.explicit.iter().copied().collect::<Vec<_>>().into(),
     );
     out.insert("prescription_retention".into(), text.retention.into());
+    out
+}
+
+/// Compact copy of an active `medicines` row with a principal ingredient: only
+/// what the grouping needs, plus the reading of the restriction text. The
+/// published `medicines` rows are not touched.
+pub(crate) fn project(row: &Value) -> Option<Value> {
+    if row["regulatory_status"] != "Ativo" {
+        return None;
+    }
+    let ingredients = row["active_ingredients"].as_str().unwrap_or_default();
+    if split_ingredients(ingredients).is_empty() {
+        return None;
+    }
+    let mut out = project_fields(row);
+    out.insert(
+        "active_ingredients".into(),
+        row["active_ingredients"].clone(),
+    );
     Some(Value::Object(out))
 }
 
@@ -295,7 +308,7 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
 /// bytes. Both are copied into every offer of the group, so an unbounded text
 /// would be multiplied by the offers of the registration (ADR 0007). The largest
 /// real ones are 173 and 118 bytes (2026-11-11).
-const MAX_NAME_BYTES: usize = 1024;
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
 
 /// Largest number of distinct values a registration can have in each multivalued
 /// field the grouping reads: the forms (`physical_forms`, `CO_FORMA_FISICA`) make a
@@ -307,6 +320,25 @@ const MAX_FORMS: usize = 32;
 const MAX_CLASSES: usize = 16;
 const MAX_RESTRICTIONS: usize = 48;
 const MAX_TARJAS: usize = 16;
+
+/// Largest number of distinct synonyms a registration can have. They are copied
+/// into every group of the registration, one per form, so they need a cap of
+/// their own (ADR 0008). The largest real one is 5 (2026-11-11): 6.4 times of room.
+const MAX_SYNONYMS: usize = 32;
+
+/// Largest size of each of the other single-valued texts copied into every group
+/// (and brand) of a registration, in UTF-8 bytes: the identifiers, the CNPJ, the
+/// regulatory category and the reference. Without a cap one of them of a few MB
+/// is multiplied by the groups of the registration, up to the cap of the output
+/// (ADR 0007, ADR 0008). The largest real ones are 25, 17, 14, 28 and 104 bytes
+/// (2026-11-11): 5.1, 7.5, 4.6, 4.6 and 4.9 times of room.
+pub(crate) const TEXT_FIELD_CAPS: [(&str, usize); 5] = [
+    ("source_identifier", 128),
+    ("regulatory_identifier", 128),
+    ("manufacturer_cnpj", 64),
+    ("regulatory_category", 128),
+    ("reference", 512),
+];
 
 /// Largest value of those multivalued fields, in UTF-8 bytes. A value is copied
 /// with the registration into each group (and brand) it makes, so the count cap
@@ -330,7 +362,17 @@ const _: () = {
     assert!(MAX_CLASSES >= 4 * 4 && MAX_CLASSES <= 8 * 4);
     assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
     assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
+    assert!(MAX_SYNONYMS >= 4 * 5 && MAX_SYNONYMS <= 8 * 5);
     assert!(MAX_VALUE_BYTES >= 4 * 93);
+    // source_identifier, regulatory_identifier, manufacturer_cnpj,
+    // regulatory_category and reference: the real maxima are 25, 17, 14, 28, 104.
+    let real = [25, 17, 14, 28, 104];
+    let mut field = 0;
+    while field < real.len() {
+        assert!(TEXT_FIELD_CAPS[field].1 >= 4 * real[field]);
+        assert!(TEXT_FIELD_CAPS[field].1 <= 8 * real[field]);
+        field += 1;
+    }
     assert!(MAX_SUBSTANCES >= 4 * 43);
     assert!(MAX_INGREDIENTS_BYTES >= 4 * 1506);
 };
@@ -339,18 +381,72 @@ const _: () = {
 /// counted group by group while the groups are generated, so a catalog that would
 /// pass it is refused before the rest of it is built (ADR 0007). The caps of the
 /// fields bound each value, not the product of the values, the groups and the
-/// offers; this one bounds the product. The real output is 81.3 MB (2026-11-11):
-/// 4.9 times of room.
+/// offers; this one bounds the product. The real output is 82.2 MB (2026-11-11,
+/// with the fields of ADR 0008; 81.3 MB without them): 4.9 times of room.
 const MAX_OUTPUT_BYTES: usize = 400_000_000;
 
-const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
+const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 82_195_826);
+
+/// Fewest bytes a group and a member of a group take in a batch file, whatever
+/// the texts: the groups and the brands of the group format have these many bytes
+/// of keys and layout even with every text empty and the shortest form, one
+/// character (a test measures them: 2,338 and 857 at the least, rounded down
+/// here). So a catalog of more groups than `max_output /
+/// MIN_GROUP_BYTES`, or of more members (the brands of all the groups) than
+/// `max_output / MIN_MEMBER_BYTES`, passes its cap of the output for certain, and
+/// it is refused while it is grouped, before the memory of the groups is spent
+/// (ADR 0008). The same holds for the entries of substances in the groups (a
+/// substance is cloned into each group of its registration, and a group writes
+/// one entry per substance, at least `MIN_SUBSTANCE_BYTES`: measured 234 with a
+/// one-character name the DCB has, 244 with one it does not) against
+/// `max_output / MIN_SUBSTANCE_BYTES`.
+pub(crate) const MIN_GROUP_BYTES: usize = 2_300;
+pub(crate) const MIN_MEMBER_BYTES: usize = 800;
+pub(crate) const MIN_SUBSTANCE_BYTES: usize = 230;
+
+/// What tells one catalog that shares the group format (ADR 0008) from the
+/// other: the name the groups carry, the prefix of their `id`, the words of its
+/// refusals and its cap of the output. The formats, the checks and the layout are
+/// the same code for both.
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    /// The `--catalog` value; it is published in each group as `catalog`.
+    pub(crate) catalog: &'static str,
+    /// Prefix of the `id` of a group; no two catalogs share one.
+    pub(crate) id_prefix: &'static str,
+    /// Hexadecimals of the SHA-256 of the `key` in the `id` of a group.
+    pub(crate) id_digits: usize,
+    /// Start of the message of a refusal, before the colon.
+    pub(crate) refusal: &'static str,
+    /// The ADR a refusal cites.
+    pub(crate) adr: &'static str,
+    /// The text fields copied into the groups whose size and control characters
+    /// are checked, each with its cap in UTF-8 bytes, and how the refusal calls
+    /// them.
+    pub(crate) text_fields: &'static [(&'static str, usize)],
+    pub(crate) text_fields_label: &'static str,
+    /// Largest output of the catalog, in bytes.
+    pub(crate) max_output: usize,
+}
+
+/// The `clinical_medicines` catalog.
+pub(crate) const CLINICAL: Identity = Identity {
+    catalog: "clinical_medicines",
+    id_prefix: "cm-",
+    id_digits: 16,
+    refusal: "Medicamentos clínicos recusados",
+    adr: "ADR 0007",
+    text_fields: &[("name", MAX_NAME_BYTES), ("manufacturer", MAX_NAME_BYTES)],
+    text_fields_label: "marca (name) ou fabricante (manufacturer)",
+    max_output: MAX_OUTPUT_BYTES,
+};
 
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
 /// A substance of a registration, after the DCB matching.
 #[derive(Clone, Debug)]
-struct Substance {
+pub(crate) struct Substance {
     key: String,
     layer: MatchLayer,
     number: Option<String>,
@@ -389,8 +485,8 @@ fn layer_rank(layer: MatchLayer) -> u8 {
 }
 
 /// A registration in the catalog, with the derived facts used by every group.
-struct Registration<'a> {
-    row: &'a Value,
+pub(crate) struct Registration<'a> {
+    pub(crate) row: &'a Value,
     id: &'a str,
     explicit: Types,
     retention: bool,
@@ -416,7 +512,7 @@ impl Registration<'_> {
             .unwrap_or_else(|| concentration_key(concentration))
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         self.row["name"].as_str().unwrap_or_default()
     }
 
@@ -648,13 +744,15 @@ fn compare_concentrations(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn group_id(key: &str) -> String {
+/// The `id` of a group: the prefix of its catalog and the first `digits`
+/// hexadecimals of the SHA-256 of its `key`.
+pub(crate) fn group_id(prefix: &str, digits: usize, key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("cm-{}", &hex[..16])
+    format!("{prefix}{}", &hex[..digits])
 }
 
 /// One registration inside a group, with the presentations that go to the group.
@@ -663,8 +761,10 @@ struct Member {
     presentations: Vec<usize>,
 }
 
-struct GroupBuilder {
+pub(crate) struct GroupBuilder {
     form: String,
+    /// The `name` of the group when it is not the name of its substances.
+    title: Option<String>,
     substances: BTreeMap<String, Substance>,
     source_forms: BTreeSet<String>,
     members: Vec<Member>,
@@ -746,29 +846,36 @@ fn lists_json(lists: &BTreeSet<String>) -> Value {
     Value::from(lists.iter().cloned().collect::<Vec<_>>())
 }
 
-/// Refuses the catalog when a brand name or a manufacturer is longer than
-/// [`MAX_NAME_BYTES`]: they are copied into every offer, so their size times the
-/// offers of the catalog bounds the output. The message names the field, the first
-/// registration over the limit and its size, and counts the others; it never
-/// prints the text.
-fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
+/// Refuses the catalog when a brand name, a manufacturer or, in the notified
+/// catalog, the text of the product is longer than the cap of its field (the
+/// `text_fields` of the identity; [`MAX_NAME_BYTES`] for a brand and a
+/// manufacturer): they are copied into every offer, so their size times the
+/// offers of the catalog bounds the output. The message names the field, the
+/// first registration over the limit, its size and the cap, and counts the
+/// others; it never prints the text.
+pub(crate) fn check_name_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let largest = ["name", "manufacturer"]
-            .into_iter()
-            .map(|field| (field, row[field].as_str().map_or(0, str::len)))
-            .filter(|(_, size)| *size > MAX_NAME_BYTES)
-            .max_by_key(|(_, size)| *size);
-        if let Some((field, size)) = largest {
+        let largest = identity
+            .text_fields
+            .iter()
+            .copied()
+            .map(|(field, cap)| (field, cap, row[field].as_str().map_or(0, str::len)))
+            .filter(|(_, cap, size)| size > cap)
+            .max_by_key(|(_, _, size)| *size);
+        if let Some((field, cap, size)) = largest {
             registrations += 1;
-            first.get_or_insert((field, size, registration_id(row)));
+            first.get_or_insert((field, cap, size, registration_id(row)));
         }
     }
     match first {
-        Some((field, size, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com marca (name) ou fabricante (manufacturer) acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
-            registrations_noun(registrations)
+        Some((field, cap, size, id)) => Err(format!(
+            "{}: {registrations} {} com {} acima do teto do seu campo ({}); o primeiro é {id}, campo {field}, com {size} bytes (teto de {cap} bytes)",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.text_fields_label,
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -779,21 +886,66 @@ fn registrations_noun(count: usize) -> &'static str {
     if count == 1 { "registro" } else { "registros" }
 }
 
+/// Refuses a registration with a reference, a regulatory category, a CNPJ or an
+/// identifier longer than its cap in [`TEXT_FIELD_CAPS`]: they are copied into
+/// every group and brand of the registration. The message names the field, the
+/// first registration and its size, and counts the others; it never prints the
+/// text.
+pub(crate) fn check_text_field_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = TEXT_FIELD_CAPS.into_iter().find_map(|(field, cap)| {
+            let size = row[field].as_str().map_or(0, str::len);
+            (size > cap).then_some((field, size, cap))
+        });
+        if let Some((field, size, cap)) = over {
+            registrations += 1;
+            first.get_or_insert((field, size, cap, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, size, cap, id)) => Err(format!(
+            "{}: {registrations} {} com um texto acima do teto do seu campo (referência, categoria, CNPJ ou identificador) ({}); o primeiro é {id}, campo {field}, com {size} bytes (teto de {cap} bytes)",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Refuses a control character (Unicode category `Cc`: the C0 and C1 controls and
 /// DEL) in the brand or the manufacturer of a registration. The JSON writer
 /// escapes it as `\u00XX`, six bytes for one, so a text under the cap of
 /// [`MAX_NAME_BYTES`] could still grow six times in each offer; no real text has
 /// one (ADR 0007). The message names the field, the first registration and the
 /// count; it never prints the text.
-fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
+pub(crate) fn check_control_characters(
+    inputs: &[Value],
+    identity: &Identity,
+) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let field = ["name", "manufacturer"].into_iter().find(|field| {
-            row[*field]
-                .as_str()
-                .is_some_and(|text| text.chars().any(char::is_control))
-        });
+        let in_text = identity
+            .text_fields
+            .iter()
+            .chain(TEXT_FIELD_CAPS.iter())
+            .map(|(field, _)| *field)
+            .find(|field| {
+                row[*field]
+                    .as_str()
+                    .is_some_and(|text| text.chars().any(char::is_control))
+            });
+        let in_synonyms = row["synonyms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|text| text.chars().any(char::is_control))
+            .then_some("synonyms");
+        let field = in_text.or(in_synonyms);
         if let Some(field) = field {
             registrations += 1;
             first.get_or_insert((field, registration_id(row)));
@@ -801,8 +953,11 @@ fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com caractere de controle em marca (name) ou fabricante (manufacturer) (ADR 0007); o primeiro é {id}, campo {field}",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com caractere de controle em {}, sinônimo (synonyms), referência, categoria, CNPJ ou identificador ({}); o primeiro é {id}, campo {field}",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.text_fields_label,
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -813,12 +968,13 @@ fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
 /// groups of the registration and the other values are copied into each of them.
 /// The message names the field, the first registration, its count and the cap, and
 /// counts the registrations over a cap; it never prints a value.
-fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
-    const CAPS: [(&str, usize); 4] = [
+pub(crate) fn check_value_counts(inputs: &[Value], identity: &Identity) -> Result<(), String> {
+    const CAPS: [(&str, usize); 5] = [
         ("physical_forms", MAX_FORMS),
         ("therapeutic_classes", MAX_CLASSES),
         ("regulatory_restrictions", MAX_RESTRICTIONS),
         ("tarja", MAX_TARJAS),
+        ("synonyms", MAX_SYNONYMS),
     ];
     let mut first = None;
     let mut registrations = 0;
@@ -834,8 +990,10 @@ fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, count, cap, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado ({}); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -846,12 +1004,13 @@ fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
 /// tarjas). The message names the field, the first registration and the size of
 /// its longest value, and counts the registrations over the cap; it never prints
 /// a value.
-fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
-    const FIELDS: [&str; 4] = [
+pub(crate) fn check_value_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
+    const FIELDS: [&str; 5] = [
         "physical_forms",
         "therapeutic_classes",
         "regulatory_restrictions",
         "tarja",
+        "synonyms",
     ];
     let mut first = None;
     let mut registrations = 0;
@@ -873,8 +1032,10 @@ fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((field, size, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado ({}); o primeiro é {id}, campo {field}, com {size} bytes",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -885,7 +1046,7 @@ fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
 /// substances are cloned into every group of the registration. The message names
 /// what passed the cap, the first registration and its size, and counts the
 /// registrations over a cap; it never prints a name.
-fn check_substances(inputs: &[Value]) -> Result<(), String> {
+fn check_substances(inputs: &[Value], identity: &Identity) -> Result<(), String> {
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
@@ -910,8 +1071,10 @@ fn check_substances(inputs: &[Value]) -> Result<(), String> {
     }
     match first {
         Some((over, id)) => Err(format!(
-            "Medicamentos clínicos recusados: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto (ADR 0007); o primeiro é {id}, com {over}",
-            registrations_noun(registrations)
+            "{}: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto ({}); o primeiro é {id}, com {over}",
+            identity.refusal,
+            registrations_noun(registrations),
+            identity.adr
         )),
         None => Ok(()),
     }
@@ -965,10 +1128,225 @@ pub(crate) fn build(
     build_with_cap(inputs, dcb, classifier, rules, MAX_OUTPUT_BYTES)
 }
 
-/// [`build`] with the cap of the output as a parameter. The size of each group is
-/// added as the group is generated and the catalog is refused at the group that
-/// passes the cap, so the groups of a refused catalog are never all in memory and
-/// none is written.
+impl<'a> Registration<'a> {
+    /// A registration with the facts every group of it uses: the forms it
+    /// declares, the groups its presentations go to, and the dots of its doses.
+    /// The unassigned presentations are counted in `summary`.
+    pub(crate) fn new(
+        row: &'a Value,
+        substances: Vec<Substance>,
+        rules: &ClinicalRules,
+        summary: &mut Summary,
+    ) -> Self {
+        let declared_forms = string_set(&row["physical_forms"])
+            .iter()
+            .map(|form| rules.forms().canonical(form))
+            .filter(|form| !form.is_empty())
+            .collect::<BTreeSet<_>>();
+        let presentations = row["presentations"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let presentation_forms = presentations
+            .iter()
+            .map(|presentation| {
+                presentation["physical_form"]
+                    .as_str()
+                    .map(|form| rules.forms().canonical(form))
+                    .filter(|form| !form.is_empty())
+            })
+            .collect::<Vec<_>>();
+        let (assigned, unassigned) = assign_presentations(&presentation_forms, &declared_forms);
+        summary.unassigned_presentations += unassigned.len();
+        Registration {
+            row,
+            id: row["source_identifier"].as_str().unwrap_or_default(),
+            explicit: string_set(&row["explicit_prescription_types"]),
+            retention: row["prescription_retention"] == true,
+            substances,
+            declared_forms,
+            assigned,
+            unassigned,
+            decimal_dots: decimal_dot_texts(
+                presentations
+                    .iter()
+                    .filter_map(|presentation| presentation["concentration"].as_str()),
+            ),
+        }
+    }
+}
+
+/// Puts the registrations in the order the groups are built in: by name and then
+/// by identifier, so no group depends on the order of the source.
+pub(crate) fn sort_registrations(registrations: &mut [Registration]) {
+    registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
+}
+
+/// What a catalog says about the group of a registration: the part of the key
+/// before the form, and the title of the group when it is not the name of its
+/// substances.
+pub(crate) struct GroupKey {
+    pub(crate) prefix: String,
+    pub(crate) title: Option<String>,
+}
+
+/// Groups the registrations (already sorted) by key and form: a registration
+/// goes to the group of each form it declares or its presentations are assigned
+/// to, or to the unknown form. The title of a group is the one of its first
+/// registration.
+pub(crate) fn group_registrations(
+    registrations: &[Registration],
+    key_of: impl Fn(&Registration) -> GroupKey,
+    rules: &ClinicalRules,
+    identity: &Identity,
+) -> Result<BTreeMap<String, GroupBuilder>, String> {
+    let max_groups = identity.max_output / MIN_GROUP_BYTES;
+    let max_members = identity.max_output / MIN_MEMBER_BYTES;
+    let max_substances = identity.max_output / MIN_SUBSTANCE_BYTES;
+    let mut members = 0usize;
+    let mut substance_entries = 0usize;
+    let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
+    for (position, registration) in registrations.iter().enumerate() {
+        let mut forms = registration.declared_forms.clone();
+        forms.extend(registration.assigned.keys().cloned());
+        if forms.is_empty() {
+            forms.insert(UNKNOWN_FORM.to_string());
+        }
+        let group_key = key_of(registration);
+        for form in forms {
+            let key = format!("{}|{form}", group_key.prefix);
+            let refusal = |what: &str, reached: usize, limit: usize| {
+                format!(
+                    "{}: o catálogo passaria de {limit} {what} ({}), o máximo que o teto de {} bytes da saída comporta; ao agrupar o registro {} ele chegou a {reached}; nenhum lote foi gravado",
+                    identity.refusal,
+                    identity.adr,
+                    identity.max_output,
+                    crate::log_text::log_text(registration.id)
+                )
+            };
+            if builders.len() >= max_groups && !builders.contains_key(&key) {
+                return Err(refusal("grupos", builders.len() + 1, max_groups));
+            }
+            members += 1;
+            if members > max_members {
+                return Err(refusal("marcas nos grupos", members, max_members));
+            }
+            let builder = builders.entry(key).or_insert_with(|| GroupBuilder {
+                form: form.clone(),
+                title: group_key.title.clone(),
+                substances: BTreeMap::new(),
+                source_forms: BTreeSet::new(),
+                members: Vec::new(),
+            });
+            for substance in &registration.substances {
+                match builder.substances.get_mut(&substance.key) {
+                    Some(existing) => existing.merge(substance),
+                    None => {
+                        // Counted before the clone: a registration of many
+                        // substances in many forms multiplies them by its groups.
+                        substance_entries += 1;
+                        if substance_entries > max_substances {
+                            return Err(refusal(
+                                "entradas de substância nos grupos",
+                                substance_entries,
+                                max_substances,
+                            ));
+                        }
+                        builder
+                            .substances
+                            .insert(substance.key.clone(), substance.clone());
+                    }
+                }
+            }
+            for text in string_set(&registration.row["physical_forms"]) {
+                if rules.forms().canonical(&text) == form {
+                    builder.source_forms.insert(text);
+                }
+            }
+            let presentations = registration
+                .assigned
+                .get(&form)
+                .cloned()
+                .unwrap_or_default();
+            for &presentation in &presentations {
+                if let Some(text) =
+                    registration.presentations()[presentation]["physical_form"].as_str()
+                {
+                    builder.source_forms.insert(text.to_string());
+                }
+            }
+            builder.members.push(Member {
+                registration: position,
+                presentations,
+            });
+        }
+    }
+    Ok(builders)
+}
+
+/// Renders the groups of a catalog, in the order of their keys. The size of each
+/// group is added as the group is generated and the catalog is refused at the
+/// group that passes its cap, so the groups of a refused catalog are never all in
+/// memory and none is written. Two groups with the same `id` refuse the catalog.
+pub(crate) fn assemble(
+    builders: &BTreeMap<String, GroupBuilder>,
+    registrations: &[Registration],
+    form_labels: &HashMap<String, String>,
+    identity: &Identity,
+    classifier: &PortariaClassifier,
+    rules: &ClinicalRules,
+    summary: &mut Summary,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut groups = Vec::with_capacity(builders.len());
+    let mut ids = BTreeSet::new();
+    let mut output_bytes = 0usize;
+    for (key, builder) in builders {
+        let id = group_id(identity.id_prefix, identity.id_digits, key);
+        if !ids.insert(id.clone()) {
+            return Err(format!(
+                "Identificador de grupo duplicado: {id} ({})",
+                crate::log_text::log_text(key)
+            )
+            .into());
+        }
+        let facts = group_facts(
+            classifier,
+            rules.matching(),
+            key,
+            &id,
+            builder,
+            registrations,
+        );
+        if facts.has_divergence() {
+            summary.groups_with_divergence += 1;
+        }
+        let group = render(
+            &facts,
+            form_labels,
+            identity.catalog,
+            rules.packages(),
+            summary,
+        );
+        output_bytes = output_bytes.saturating_add(written_size(&group));
+        if output_bytes > identity.max_output {
+            return Err(format!(
+                "{}: a saída passaria do teto de {} bytes ({}); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
+                identity.refusal,
+                identity.max_output,
+                identity.adr,
+                groups.len() + 1,
+                builders.len()
+            )
+            .into());
+        }
+        groups.push(group);
+    }
+    summary.groups = groups.len();
+    summary.output_bytes = output_bytes;
+    Ok(groups)
+}
+
+/// [`build`] with the cap of the output as a parameter.
 fn build_with_cap(
     inputs: &[Value],
     dcb: &[Value],
@@ -976,11 +1354,16 @@ fn build_with_cap(
     rules: &ClinicalRules,
     max_output: usize,
 ) -> Result<Built, Box<dyn Error>> {
-    check_name_sizes(inputs)?;
-    check_control_characters(inputs)?;
-    check_value_counts(inputs)?;
-    check_value_sizes(inputs)?;
-    check_substances(inputs)?;
+    let identity = Identity {
+        max_output,
+        ..CLINICAL
+    };
+    check_name_sizes(inputs, &identity)?;
+    check_text_field_sizes(inputs, &identity)?;
+    check_control_characters(inputs, &identity)?;
+    check_value_counts(inputs, &identity)?;
+    check_value_sizes(inputs, &identity)?;
+    check_substances(inputs, &identity)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -1032,139 +1415,43 @@ fn build_with_cap(
             continue;
         }
         summary.fully_matched_registrations += usize::from(fully_matched);
-        let declared_forms = string_set(&row["physical_forms"])
-            .iter()
-            .map(|form| rules.forms().canonical(form))
-            .filter(|form| !form.is_empty())
-            .collect::<BTreeSet<_>>();
-        let presentations = row["presentations"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let presentation_forms = presentations
-            .iter()
-            .map(|presentation| {
-                presentation["physical_form"]
-                    .as_str()
-                    .map(|form| rules.forms().canonical(form))
-                    .filter(|form| !form.is_empty())
-            })
-            .collect::<Vec<_>>();
-        let (assigned, unassigned) = assign_presentations(&presentation_forms, &declared_forms);
-        summary.unassigned_presentations += unassigned.len();
-        registrations.push(Registration {
+        registrations.push(Registration::new(
             row,
-            id: row["source_identifier"].as_str().unwrap_or_default(),
-            explicit: string_set(&row["explicit_prescription_types"]),
-            retention: row["prescription_retention"] == true,
-            substances: substances.into_values().collect(),
-            declared_forms,
-            assigned,
-            unassigned,
-            decimal_dots: decimal_dot_texts(
-                presentations
-                    .iter()
-                    .filter_map(|presentation| presentation["concentration"].as_str()),
-            ),
-        });
+            substances.into_values().collect(),
+            rules,
+            &mut summary,
+        ));
     }
-    registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
+    sort_registrations(&mut registrations);
     summary.registrations = registrations.len();
 
-    let mut builders: BTreeMap<String, GroupBuilder> = BTreeMap::new();
-    for (position, registration) in registrations.iter().enumerate() {
-        let mut forms = registration.declared_forms.clone();
-        forms.extend(registration.assigned.keys().cloned());
-        if forms.is_empty() {
-            forms.insert(UNKNOWN_FORM.to_string());
-        }
-        let substance_key = registration
-            .substances
-            .iter()
-            .map(|substance| substance.key.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
-        for form in forms {
-            let builder = builders
-                .entry(format!("{substance_key}|{form}"))
-                .or_insert_with(|| GroupBuilder {
-                    form: form.clone(),
-                    substances: BTreeMap::new(),
-                    source_forms: BTreeSet::new(),
-                    members: Vec::new(),
-                });
-            for substance in &registration.substances {
-                match builder.substances.get_mut(&substance.key) {
-                    Some(existing) => existing.merge(substance),
-                    None => {
-                        builder
-                            .substances
-                            .insert(substance.key.clone(), substance.clone());
-                    }
-                }
-            }
-            for text in string_set(&registration.row["physical_forms"]) {
-                if rules.forms().canonical(&text) == form {
-                    builder.source_forms.insert(text);
-                }
-            }
-            let presentations = registration
-                .assigned
-                .get(&form)
-                .cloned()
-                .unwrap_or_default();
-            for &presentation in &presentations {
-                if let Some(text) =
-                    registration.presentations()[presentation]["physical_form"].as_str()
-                {
-                    builder.source_forms.insert(text.to_string());
-                }
-            }
-            builder.members.push(Member {
-                registration: position,
-                presentations,
-            });
-        }
-    }
-
-    let form_labels = form_labels(&registrations, rules.forms());
-    let mut groups = Vec::with_capacity(builders.len());
-    let mut ids = BTreeSet::new();
-    let mut output_bytes = 0usize;
-    for (key, builder) in &builders {
-        let id = group_id(key);
-        if !ids.insert(id.clone()) {
-            return Err(format!(
-                "Identificador de grupo duplicado: {id} ({})",
-                crate::log_text::log_text(key)
-            )
-            .into());
-        }
-        let facts = group_facts(
-            classifier,
-            rules.matching(),
-            key,
-            &id,
-            builder,
-            &registrations,
-        );
-        if facts.has_divergence() {
-            summary.groups_with_divergence += 1;
-        }
-        let group = render(&facts, &form_labels, rules.packages(), &mut summary);
-        output_bytes = output_bytes.saturating_add(written_size(&group));
-        if output_bytes > max_output {
-            return Err(format!(
-                "Medicamentos clínicos recusados: a saída passaria do teto de {max_output} bytes (ADR 0007); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
-                groups.len() + 1,
-                builders.len()
-            )
-            .into());
-        }
-        groups.push(group);
-    }
-    summary.groups = groups.len();
-    summary.output_bytes = output_bytes;
+    let builders = group_registrations(
+        &registrations,
+        |registration| GroupKey {
+            prefix: registration
+                .substances
+                .iter()
+                .map(|substance| substance.key.as_str())
+                .collect::<Vec<_>>()
+                .join("+"),
+            title: None,
+        },
+        rules,
+        &identity,
+    )?;
+    let form_labels = form_labels(
+        registrations.iter().map(|registration| registration.row),
+        rules.forms(),
+    );
+    let groups = assemble(
+        &builders,
+        &registrations,
+        &form_labels,
+        &identity,
+        classifier,
+        rules,
+        &mut summary,
+    )?;
     Ok(Built { groups, summary })
 }
 
@@ -1305,9 +1592,11 @@ fn group_facts<'a>(
         }
         substances_json.push(json);
     }
-    let dcb_complete = substances
-        .iter()
-        .all(|substance| substance.number.is_some());
+    // A group without a substance has none to be complete.
+    let dcb_complete = !substances.is_empty()
+        && substances
+            .iter()
+            .all(|substance| substance.number.is_some());
     let forms = BTreeSet::from([builder.form.clone()]);
     // The grouping keeps a hydrate and its salt apart (distinct DCB numbers),
     // but the dose addenda speak of preparations of a substance, so for the
@@ -1322,7 +1611,11 @@ fn group_facts<'a>(
         form: &builder.form,
         dose_mg,
     };
-    let base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    let mut base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    if substances.is_empty() {
+        // Nothing to check against the Portaria 344: `no_rule` would claim a check.
+        base_rule.basis = NO_SUBSTANCE_BASIS;
+    }
     let has_no_list = base_rule.status == Status::None;
     let dose_group = base_rule.dose_dependent;
 
@@ -1541,11 +1834,13 @@ fn group_facts<'a>(
         });
     }
 
-    let name = substances
-        .iter()
-        .map(|substance| substance.display_name())
-        .collect::<Vec<_>>()
-        .join(" + ");
+    let name = builder.title.clone().unwrap_or_else(|| {
+        substances
+            .iter()
+            .map(|substance| substance.display_name())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    });
     GroupFacts {
         id,
         key,
@@ -1576,9 +1871,19 @@ fn group_facts<'a>(
 /// spelled-out text of the same words (`para`), even a less frequent one; then
 /// the most frequent text, a tie going to the order of the text. The label is
 /// always a text of the source, never an expansion. The unknown form has no text.
-fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<String, String> {
+pub(crate) fn form_labels<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+    forms: &FormRules,
+) -> HashMap<String, String> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut see = |text: &str| {
+        // The label is published in every group of the form. The forms of a
+        // registration are checked by the caps, but the text of a presentation
+        // and the rows of the other catalog are not: a text over the cap of a
+        // value, or with a control character, is never a candidate.
+        if text.len() > MAX_VALUE_BYTES || text.chars().any(char::is_control) {
+            return;
+        }
         let canonical = forms.canonical(text);
         if !canonical.is_empty() && canonical != UNKNOWN_FORM {
             *counts
@@ -1588,11 +1893,11 @@ fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<Str
                 .or_default() += 1;
         }
     };
-    for registration in registrations {
-        for text in string_set(&registration.row["physical_forms"]) {
+    for row in rows {
+        for text in string_set(&row["physical_forms"]) {
             see(&text);
         }
-        for presentation in registration.presentations() {
+        for presentation in row["presentations"].as_array().into_iter().flatten() {
             if let Some(text) = presentation["physical_form"].as_str() {
                 see(text);
             }
@@ -1689,6 +1994,7 @@ struct BrandDose {
 fn render(
     facts: &GroupFacts,
     form_labels: &HashMap<String, String>,
+    catalog: &str,
     package_rules: &PackageRules,
     summary: &mut Summary,
 ) -> Value {
@@ -1835,6 +2141,9 @@ fn render(
             "tarja": row["tarja"],
             "therapeutic_classes": row["therapeutic_classes"],
             "regulatory_restrictions": row["regulatory_restrictions"],
+            "synonyms": row["synonyms"],
+            // No dose in the group: the physician gives the dose and the package.
+            "free_entry": doses.is_empty(),
             "sncr_suggestion": member.suggestion.decision_json(),
             "doses": doses
                 .iter()
@@ -1888,6 +2197,7 @@ fn render(
     }
     serde_json::json!({
         "id": facts.id,
+        "catalog": catalog,
         "key": facts.key,
         "name": facts.name,
         "form": builder.form,
@@ -1896,6 +2206,8 @@ fn render(
         "dcb_complete": facts.dcb_complete,
         "substances": facts.substances,
         "portaria_344_lists": lists_json(&facts.lists),
+        // No offer in the group: the physician gives the dose and the package.
+        "free_entry": facts.keys.is_empty(),
         "summary": {
             "manufacturers": manufacturers,
             "doses": facts.keys.iter().map(|key| facts.aggregates[key].display.clone()).collect::<Vec<_>>(),
@@ -2321,6 +2633,9 @@ mod tests {
                 }
                 let mut legacy = brand.as_object().unwrap().clone();
                 legacy.remove("doses");
+                // Fields of the format of ADR 0008, absent from the layout read here.
+                legacy.remove("free_entry");
+                legacy.remove("synonyms");
                 legacy.insert(
                     "sncr_suggestion".into(),
                     merged(&brand["sncr_suggestion"], &evidence_of(audited)),
@@ -3887,10 +4202,21 @@ mod tests {
 
     #[test]
     fn group_id_is_a_stable_hash_of_the_key() {
-        assert_eq!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|COMPRIMIDO"));
-        assert_ne!(group_id("dcb:1|COMPRIMIDO"), group_id("dcb:1|CAPSULA"));
+        assert_eq!(
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO"),
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO")
+        );
+        assert_ne!(
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO"),
+            group_id("cm-", 16, "dcb:1|CAPSULA")
+        );
         // SHA-256 of the key, first 16 hexadecimal digits.
-        assert_eq!(group_id("a"), "cm-ca978112ca1bbdca");
+        assert_eq!(group_id("cm-", 16, "a"), "cm-ca978112ca1bbdca");
+        // The notified catalog takes 32 digits: the same hash, a longer prefix of it.
+        assert_eq!(
+            group_id("cn-", 32, "a"),
+            "cn-ca978112ca1bbdcafac231b39a23dc4d"
+        );
     }
 
     #[test]
@@ -4644,6 +4970,75 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_category_cnpj_or_identifier_over_its_cap_refuses_the_catalog() {
+        for (field, cap) in TEXT_FIELD_CAPS {
+            let with_text = |id: &str, size: usize| {
+                let mut row = with_values(id, "tarja", 1);
+                row[field] = "V".repeat(size).into();
+                row
+            };
+            // Exactly the cap passes; one byte more refuses, naming the field, the
+            // first registration and the size, and never printing the text.
+            assert_eq!(
+                build_error_of(&[with_text("registration:big", cap)]),
+                None,
+                "{field}"
+            );
+            let error = build_error_of(&[with_text("registration:big", cap + 1)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains(&format!("{} bytes", cap + 1)), "{error}");
+            assert!(error.contains(&format!("teto de {cap} bytes")), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            // The identifier of the registration is printed, shortened by the log
+            // rule: when it is the long text, that is all that shows of it.
+            assert!(
+                field == "source_identifier" || !error.contains("VVVV"),
+                "{error}"
+            );
+            assert!(error.len() < 400, "{error}");
+            // The cap counts bytes (UTF-8), not characters.
+            let mut accented = with_values("registration:big", "tarja", 1);
+            accented[field] = "é".repeat(cap / 2 + 1).into();
+            assert!(build_error_of(&[accented]).is_some(), "{field}");
+        }
+        // Every registration over a cap is counted, with the first one named.
+        let big = |id: &str, field: &str| {
+            let mut row = with_values(id, "tarja", 1);
+            row[field] = "V".repeat(1_000_000).into();
+            row
+        };
+        let error = build_error_of(&[
+            big("registration:a", "reference"),
+            big("registration:b", "regulatory_category"),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo reference"), "{error}");
+    }
+
+    #[test]
+    fn a_control_character_in_a_reference_category_cnpj_or_identifier_refuses_the_catalog() {
+        for (field, _) in TEXT_FIELD_CAPS {
+            for control in ['\u{1}', '\n', '\u{1b}', '\u{7f}', '\u{9f}'] {
+                let mut row = with_values("registration:ctl", "tarja", 1);
+                row[field] = format!("A{control}B").into();
+                let error = build_error_of(&[row]).unwrap();
+                assert!(error.contains("caractere de controle"), "{error}");
+                assert!(error.contains(&format!("campo {field}")), "{error}");
+                assert!(error.contains(" 1 registro com"), "{error}");
+                assert!(!error.contains(control), "{error:?}");
+                assert!(error.len() < 400, "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn a_control_character_in_the_brand_or_the_manufacturer_refuses_the_catalog() {
         let row = |name: &str, manufacturer: &str| {
             amoxicillin(
@@ -4729,10 +5124,11 @@ mod tests {
         );
         assert!(error.contains(&built.groups[count - 1]["id"].as_str().unwrap().to_string()));
         assert!(!error.contains("ESCITA"), "{error}");
-        // A cap that the first group already passes stops there, before the others
-        // are generated (the memory stays under the cap, plus one group).
+        // A cap that many groups cannot fit is refused while they are grouped,
+        // before any of them is generated (the memory stays under the cap).
         let error = build_capped(1).err().unwrap().to_string();
-        assert!(error.contains(&format!("grupo 1 de {count}")), "{error}");
+        assert!(error.contains("passaria de 0 grupos"), "{error}");
+        assert!(!error.contains("grupo 1 de"), "{error}");
     }
 
     fn build_error_of(rows: &[Value]) -> Option<String> {
@@ -4996,6 +5392,31 @@ mod tests {
     }
 
     #[test]
+    fn form_label_ignores_a_text_over_the_value_cap_or_with_a_control_character() {
+        // The presentations are not checked by the caps of the registration, so a
+        // text of a presentation must not become the label of every group of the
+        // form: the mixed-case rule would pick it over `COMPRIMIDO`.
+        let padded = format!("Comprimido{}", " ".repeat(MAX_VALUE_BYTES));
+        let controlled = "Comprimido\u{7}";
+        let at_cap = format!(
+            "Comprimido{}",
+            " ".repeat(MAX_VALUE_BYTES - "Comprimido".len())
+        );
+        for (text, label) in [
+            (padded.as_str(), "COMPRIMIDO"),
+            (controlled, "COMPRIMIDO"),
+            (at_cap.as_str(), at_cap.as_str()),
+        ] {
+            let groups = groups_of(&forms_rows(&["COMPRIMIDO", text]));
+            let found = groups
+                .iter()
+                .find(|group| group["form"] == "COMPRIMIDO")
+                .unwrap_or_else(|| panic!("no COMPRIMIDO group for {text:?}"));
+            assert_eq!(found["form_label"], label, "{text:?}");
+        }
+    }
+
+    #[test]
     fn form_label_is_the_uppercase_text_when_there_is_no_other_and_null_for_unknown_form() {
         let mut row = amoxicillin(
             "registration:a",
@@ -5102,12 +5523,18 @@ mod tests {
     fn group_ids_and_keys_do_not_change_with_the_layout() {
         // The id and the key of the tirzepatide group in the output of `master` d95dca8.
         assert_eq!(
-            group_id("dcb:12651|SOLUCAO INJETAVEL"),
+            group_id("cm-", 16, "dcb:12651|SOLUCAO INJETAVEL"),
             "cm-1679be8ed55ced45"
         );
-        assert_eq!(group_id("dcb:2300|COMPRIMIDO"), "cm-3a4a2199bfafe465");
+        assert_eq!(
+            group_id("cm-", 16, "dcb:2300|COMPRIMIDO"),
+            "cm-3a4a2199bfafe465"
+        );
         for group in groups_of(&escitalopram_rows()) {
-            assert_eq!(group["id"], group_id(group["key"].as_str().unwrap()));
+            assert_eq!(
+                group["id"],
+                group_id("cm-", 16, group["key"].as_str().unwrap())
+            );
         }
     }
 
@@ -5162,5 +5589,408 @@ mod tests {
             .count();
         assert!(published > 0);
         assert_eq!(built.summary.groups_with_divergence, published);
+    }
+
+    // The group format shared with the notified catalog (ADR 0008).
+
+    #[test]
+    fn every_group_names_its_catalog() {
+        for group in groups_of(&escitalopram_rows()) {
+            assert_eq!(group["catalog"], "clinical_medicines");
+            assert!(group["id"].as_str().unwrap().starts_with("cm-"));
+        }
+    }
+
+    #[test]
+    fn a_group_and_a_brand_without_an_offer_are_free_entry() {
+        let mut with_synonyms = amoxicillin(
+            "registration:c",
+            "C",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        );
+        with_synonyms["synonyms"] = serde_json::json!(["Amoxil", "Amox"]);
+        let groups = groups_of(&[
+            with_synonyms,
+            // Declares the form of the group and has no presentation.
+            medicine(
+                "registration:d",
+                "D",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            // The only registration of its group, and without an offer.
+            medicine(
+                "registration:e",
+                "E",
+                "paracetamol",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+        ]);
+        let offered = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(offered["free_entry"], false);
+        let brands = offered["brands"].as_array().unwrap();
+        assert_eq!(brands[0]["name"], "C");
+        assert_eq!(brands[0]["free_entry"], false);
+        assert_eq!(brands[1]["name"], "D");
+        assert_eq!(brands[1]["free_entry"], true);
+        assert_eq!(brands[1]["doses"], serde_json::json!([]));
+        // The synonyms are copied as `medicines` publishes them.
+        assert_eq!(brands[0]["synonyms"], serde_json::json!(["Amoxil", "Amox"]));
+        let bare = group(&groups, "dcb:2900|COMPRIMIDO");
+        assert_eq!(bare["free_entry"], true);
+        assert_eq!(bare["doses"], serde_json::json!([]));
+        assert_eq!(bare["brands"][0]["free_entry"], true);
+    }
+
+    /// The groups the notified catalog builds, with the pieces of this module and
+    /// no substance: the text of the product is the title and the key.
+    fn untitled_groups_of(rows: &[Value], title: bool) -> Vec<Value> {
+        let rules = load_rules(repository_root()).unwrap();
+        // The projection of this catalog needs an ingredient; the rows have none.
+        let inputs = rows
+            .iter()
+            .filter_map(project)
+            .map(|mut row| {
+                row["active_ingredients"] = "".into();
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut summary = Summary::default();
+        let mut registrations = inputs
+            .iter()
+            .map(|row| Registration::new(row, Vec::new(), &rules, &mut summary))
+            .collect::<Vec<_>>();
+        sort_registrations(&mut registrations);
+        let builders = group_registrations(
+            &registrations,
+            |registration| GroupKey {
+                prefix: format!("texto:{}", registration.name()),
+                title: title.then(|| registration.name().to_string()),
+            },
+            &rules,
+            &CLINICAL,
+        )
+        .unwrap();
+        let labels = form_labels(
+            registrations.iter().map(|registration| registration.row),
+            rules.forms(),
+        );
+        assemble(
+            &builders,
+            &registrations,
+            &labels,
+            &CLINICAL,
+            &classifier(),
+            &rules,
+            &mut summary,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_group_without_substance_is_titled_and_its_suggestion_has_the_no_substance_basis() {
+        let rows = [medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        )];
+        let groups = untitled_groups_of(&rows, true);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group["name"], "CINA 1C");
+        assert_eq!(group["dcb_complete"], false);
+        assert_eq!(group["substances"], serde_json::json!([]));
+        let none = serde_json::json!({
+            "status": "none", "types": [], "candidate_types": [], "basis": "no_substance"
+        });
+        assert_eq!(group["summary"]["sncr_suggestion"], none);
+        assert_eq!(group["brands"][0]["sncr_suggestion"], none);
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+        assert_eq!(
+            group["audit"]["portaria_rule"]["rules"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            group["audit"]["sncr_suggestion"]["counts"],
+            counts_json(1, 0, 1, 0)
+        );
+        // Without a title the name is the one of the substances: empty here.
+        assert_eq!(untitled_groups_of(&rows, false)[0]["name"], "");
+    }
+
+    #[test]
+    fn a_group_without_substance_keeps_the_vote_of_a_declared_type() {
+        let rows = [medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[RCE_TEXT],
+            &[],
+            &[],
+            &[],
+        )];
+        let group = &untitled_groups_of(&rows, true)[0];
+        let suggestion = &group["summary"]["sncr_suggestion"];
+        assert_eq!(suggestion["status"], "resolved");
+        assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
+        assert_eq!(suggestion["basis"], "registrations_unanimous");
+        assert_eq!(
+            group["brands"][0]["sncr_suggestion"]["basis"],
+            "registration"
+        );
+        // The rule of the Portaria has nothing to check, with a vote or not: the
+        // basis of the rule is `no_substance`, not the one of the vote.
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+    }
+
+    #[test]
+    fn a_group_of_a_declared_and_an_undeclared_registration_votes_and_keeps_the_rule_basis() {
+        let declared = medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[RCE_TEXT],
+            &[],
+            &[],
+            &[],
+        );
+        let undeclared = medicine(
+            "notification:2",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let groups = untitled_groups_of(&[declared, undeclared], true);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        let basis = |brand: usize| group["brands"][brand]["sncr_suggestion"]["basis"].clone();
+        // Each brand says what it has: the declared one its registration, the other
+        // the missing substance.
+        assert_eq!(basis(0), "registration");
+        assert_eq!(basis(1), "no_substance");
+        // The group follows the vote of the declared registration.
+        assert_eq!(group["summary"]["sncr_suggestion"]["status"], "resolved");
+        assert_eq!(
+            group["summary"]["sncr_suggestion"]["types"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+    }
+
+    #[test]
+    fn a_clinical_group_and_member_never_take_less_than_the_bounds_of_the_early_refusal() {
+        // The same bounds as the notified catalog, measured here in the shape of
+        // this one (a substance, the `cm-` id): every text empty and the shortest
+        // substance and form, one character.
+        let bare = || {
+            let mut row = medicine("registration:1", "", "A", &["A"], &[], &[], &[], &[]);
+            for field in [
+                "source_identifier",
+                "regulatory_identifier",
+                "manufacturer",
+                "manufacturer_cnpj",
+                "regulatory_category",
+                "reference",
+            ] {
+                row[field] = "".into();
+            }
+            row["tarja"] = serde_json::json!([]);
+            row
+        };
+        let one = build_with(&[bare()]).summary.output_bytes;
+        let two = build_with(&[bare(), bare()]).summary.output_bytes;
+        assert!(one >= MIN_GROUP_BYTES, "a group takes {one} bytes");
+        assert!(
+            two - one >= MIN_MEMBER_BYTES,
+            "a member takes {} bytes",
+            two - one
+        );
+        // The member bound is the measured size rounded down (the group bound is
+        // the notified catalog's, which has no substance, so this group is bigger).
+        assert!(
+            two - one < MIN_MEMBER_BYTES + MIN_MEMBER_BYTES / 10,
+            "{}",
+            two - one
+        );
+    }
+
+    /// A registration of the given forms whose substances are the given names.
+    fn with_substances(id: &str, names: &[String], forms: &[&str]) -> Value {
+        medicine(id, "A", &names.join(", "), forms, &[], &[], &[], &[])
+    }
+
+    #[test]
+    fn a_substance_of_a_group_never_takes_less_than_the_bound_of_the_early_refusal() {
+        // The bound is exact only if no entry of a substance in a group is smaller:
+        // one-character names, every other text empty. An entry takes 244 bytes
+        // with a name the DCB does not have and 234 with one it has, in its
+        // smallest shape (match `exact`, a one-digit number, empty CAS and
+        // classification), which is the one the bound is rounded down from.
+        let letter = |n: usize| char::from(b'A' + n as u8).to_string();
+        let size = |count: usize, dcb: &[Value]| {
+            let names = (0..count).map(letter).collect::<Vec<_>>();
+            let mut row = with_substances("registration:1", &names, &["A"]);
+            for field in [
+                "name",
+                "source_identifier",
+                "regulatory_identifier",
+                "manufacturer",
+                "manufacturer_cnpj",
+                "regulatory_category",
+            ] {
+                row[field] = "".into();
+            }
+            row["tarja"] = serde_json::json!([]);
+            let rules = load_rules(repository_root()).unwrap();
+            let inputs = [project(&row).unwrap()];
+            build(&inputs, dcb, &classifier(), &rules)
+                .unwrap()
+                .summary
+                .output_bytes
+        };
+        let matched = (0..9)
+            .map(|n| {
+                serde_json::json!({"dcb_number": (n + 1).to_string(), "name": letter(n),
+                "cas": "", "classification": "", "portaria_344_lists": []})
+            })
+            .collect::<Vec<_>>();
+        let mut smallest = usize::MAX;
+        for (kind, dcb) in [("unmatched", Vec::new()), ("matched", matched)] {
+            let (one, two, nine) = (size(1, &dcb), size(2, &dcb), size(9, &dcb));
+            smallest = smallest.min(two - one);
+            assert!(
+                two - one >= MIN_SUBSTANCE_BYTES,
+                "{kind}: a substance takes {} bytes",
+                two - one
+            );
+            assert!(
+                (nine - one) / 8 >= MIN_SUBSTANCE_BYTES,
+                "{kind}: a substance takes {} bytes",
+                (nine - one) / 8
+            );
+        }
+        // Not by much: the bound is the smallest measured size rounded down.
+        assert!(
+            smallest < MIN_SUBSTANCE_BYTES + MIN_SUBSTANCE_BYTES / 10,
+            "{smallest}"
+        );
+    }
+
+    #[test]
+    fn more_substances_in_the_groups_than_the_output_can_hold_are_refused_while_grouping() {
+        let cap = 100 * MIN_SUBSTANCE_BYTES;
+        let run = |rows: &[Value]| {
+            let rules = load_rules(repository_root()).unwrap();
+            let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+            build_with_cap(&inputs, &dcb(), &classifier(), &rules, cap)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let names = |count: usize| {
+            (0..count)
+                .map(|n| format!("SUBSTANCIA {n}"))
+                .collect::<Vec<_>>()
+        };
+        // 101 entries in one group: one over what the cap holds, and the refusal
+        // that fires is the early one (the group alone passes the other two).
+        let error = run(&[with_substances("registration:a", &names(101), &["A"])]).unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(
+            error.contains("passaria de 100 entradas de substância nos grupos"),
+            "{error}"
+        );
+        assert!(error.contains("chegou a 101"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(error.contains("nenhum lote foi gravado"), "{error}");
+        // The entries are counted per group: 51 substances in each of 2 forms are
+        // 102 entries, although the registration has only 51 substances.
+        let error = run(&[with_substances("registration:a", &names(51), &["A", "B"])]).unwrap();
+        assert!(error.contains("chegou a 101"), "{error}");
+        // Exactly the limit is not refused by it (the output cap may still be).
+        let error = run(&[with_substances("registration:a", &names(100), &["A"])]).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
+        let error = run(&[with_substances("registration:a", &names(50), &["A", "B"])]).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
+        // A substance that a group already has is merged, not a new entry: many
+        // registrations of the same substances in one group are under the limit.
+        let same = (0..20)
+            .map(|n| with_substances(&format!("registration:{n}"), &names(100), &["A"]))
+            .collect::<Vec<_>>();
+        let error = run(&same).unwrap();
+        assert!(!error.contains("entradas de substância"), "{error}");
+    }
+
+    #[test]
+    fn a_group_with_a_substance_and_no_list_keeps_the_no_rule_basis() {
+        let groups = groups_of(&[amoxicillin(
+            "registration:a",
+            "A",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        )]);
+        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(group["summary"]["sncr_suggestion"]["basis"], "no_rule");
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_rule");
+    }
+
+    #[test]
+    fn synonyms_are_capped_in_count_and_size_and_refuse_a_control_character() {
+        let with_synonyms = |synonyms: Vec<String>| {
+            let mut row = amoxicillin(
+                "registration:syn",
+                "A",
+                "LAB",
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            );
+            row["synonyms"] = synonyms.into();
+            row
+        };
+        let many = |count: usize| (0..count).map(|n| format!("S{n}")).collect::<Vec<_>>();
+        assert_eq!(build_error_of(&[with_synonyms(many(MAX_SYNONYMS))]), None);
+        let error = build_error_of(&[with_synonyms(many(MAX_SYNONYMS + 1))]).unwrap();
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(
+            error.contains(&format!("teto de {MAX_SYNONYMS}")),
+            "{error}"
+        );
+        let at_limit = "V".repeat(MAX_VALUE_BYTES);
+        assert_eq!(build_error_of(&[with_synonyms(vec![at_limit])]), None);
+        let error =
+            build_error_of(&[with_synonyms(vec!["V".repeat(MAX_VALUE_BYTES + 1)])]).unwrap();
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(error.contains("1025 bytes"), "{error}");
+        assert!(!error.contains("VVVV"), "{error}");
+        let error = build_error_of(&[with_synonyms(vec!["A\u{1}B".into()])]).unwrap();
+        assert!(error.contains("caractere de controle"), "{error}");
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(error.contains("registration:syn"), "{error}");
+        assert!(!error.contains('\u{1}'), "{error:?}");
     }
 }

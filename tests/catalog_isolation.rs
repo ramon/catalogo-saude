@@ -170,6 +170,16 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
                         ("VALIDADE_SITUACAO", "Ativo"),
                         ("SUBSTANCIAS_MEDICAMENTOS", "morfina"),
                     ],
+                    // A notified product: no ingredient, the text of the product and synonyms.
+                    &[
+                        ("NU_PROCESSO", "4"),
+                        ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                        ("CO_SEQ_NOTIFICACAO", "55"),
+                        ("NO_PRODUTO", "N?O DECLARADO"),
+                        ("DS_PRODUTO_NOTIFICADO", "CINA 1C"),
+                        ("SINONIMOS", "Cina, China"),
+                        ("VALIDADE_SITUACAO", "Ativo"),
+                    ],
                     &[
                         ("NU_PROCESSO", "3"),
                         ("NU_REGISTRO_PRODUTO", "987654321"),
@@ -249,6 +259,16 @@ fn manifest_of(fixture: &Fixture, logs: &str) -> Value {
     read_json(&path)
 }
 
+/// The names of the fields of an object.
+fn object_keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {value}"))
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
 fn position(logs: &str, text: &str) -> usize {
     logs.find(text)
         .unwrap_or_else(|| panic!("`{text}` not logged: {logs}"))
@@ -275,8 +295,18 @@ fn assert_isolation(corrupt: Option<&str>) {
         assert!(error.contains("etapa medicines falhou"), "{error}");
         assert!(manifest["counts"].get("clinical_medicines").is_none());
         assert!(!fixture.0.join("clinical-medicines").exists());
+        let error = manifest["catalog_errors"]["clinical_notified_medicines"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(error.contains("etapa medicines falhou"), "{error}");
+        assert!(
+            manifest["counts"]
+                .get("clinical_notified_medicines")
+                .is_none()
+        );
+        assert!(!fixture.0.join("clinical-notified-medicines").exists());
     } else {
-        assert_eq!(manifest["counts"]["medicines"], 1);
+        assert_eq!(manifest["counts"]["medicines"], 2);
         assert_eq!(manifest["counts"]["medicines_inactive"], 1);
         // The medicines read the consultation and the PMC list, and nothing else.
         for source in manifest["sources"].as_object().unwrap().keys() {
@@ -288,8 +318,18 @@ fn assert_isolation(corrupt: Option<&str>) {
             }
         }
         let medicines = read_json(&fixture.0.join("medicines/ativo/batch-000001.json"));
-        assert_eq!(medicines[0]["source_identifier"], "registration:123456789");
-        assert_eq!(medicines[0]["presentations"][0]["pmc"]["icms_18"], 1234);
+        let item_of = |id: &str| {
+            medicines
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["source_identifier"] == id)
+                .unwrap_or_else(|| panic!("{id} not in {medicines}"))
+        };
+        let registered = item_of("registration:123456789");
+        assert_eq!(registered["presentations"][0]["pmc"]["icms_18"], 1234);
+        assert!(registered["notified_product"].is_null());
+        assert_eq!(item_of("notification:55")["notified_product"], "CINA 1C");
         // The inactive product is only an index entry.
         assert_eq!(
             read_json(&fixture.0.join("medicines/inactive.json")),
@@ -306,6 +346,12 @@ fn assert_isolation(corrupt: Option<&str>) {
         let groups = read_json(&fixture.0.join("clinical-medicines/batch-000001.json"));
         let group = &groups[0];
         assert_eq!(groups.as_array().unwrap().len(), 1);
+        // The group says which catalog it comes from, and has an offer to pick from.
+        assert_eq!(group["catalog"], "clinical_medicines");
+        assert!(group["id"].as_str().unwrap().starts_with("cm-"));
+        assert_eq!(group["free_entry"], false);
+        assert_eq!(group["brands"][0]["free_entry"], false);
+        assert_eq!(group["brands"][0]["synonyms"], json!([]));
         // The presentation of the PMC list reaches the clinical group with its prices.
         let item = &group["doses"][0]["packages"][0]["offers"][0];
         assert_eq!(item["registration"], "registration:123456789");
@@ -324,6 +370,50 @@ fn assert_isolation(corrupt: Option<&str>) {
         let evidence = &group["audit"]["sncr_suggestion"];
         assert_eq!(evidence["counts"]["without_type"], 1);
         assert_eq!(evidence["counts"]["portaria_fallback"], 1);
+        // The notified catalog has the notified product, by its text, as a free entry.
+        assert!(
+            manifest["catalog_errors"]
+                .get("clinical_notified_medicines")
+                .is_none(),
+            "{logs}"
+        );
+        assert_eq!(manifest["counts"]["clinical_notified_medicines"], 1);
+        let notified = read_json(
+            &fixture
+                .0
+                .join("clinical-notified-medicines/batch-000001.json"),
+        );
+        assert_eq!(notified.as_array().unwrap().len(), 1);
+        let group = &notified[0];
+        assert_eq!(group["catalog"], "clinical_notified_medicines");
+        assert!(group["id"].as_str().unwrap().starts_with("cn-"));
+        assert_eq!(group["key"], "notificado:CINA 1C|NAO INFORMADA");
+        assert_eq!(group["name"], "CINA 1C");
+        assert_eq!(group["free_entry"], true);
+        assert_eq!(group["doses"], json!([]));
+        assert_eq!(group["substances"], json!([]));
+        assert_eq!(group["dcb_complete"], false);
+        assert_eq!(group["summary"]["sncr_suggestion"]["basis"], "no_substance");
+        assert_eq!(group["brands"][0]["source_identifier"], "notification:55");
+        // The source writes `N?O DECLARADO`; `medicines` repairs the accent.
+        assert_eq!(group["brands"][0]["name"], "NÃO DECLARADO");
+        assert_eq!(group["brands"][0]["synonyms"], json!(["China", "Cina"]));
+        assert_eq!(group["brands"][0]["free_entry"], true);
+        // Both catalogs publish the same fields (one table in the application).
+        let clinical = &groups[0];
+        assert_eq!(object_keys(clinical), object_keys(group));
+        assert_eq!(
+            object_keys(&clinical["brands"][0]),
+            object_keys(&group["brands"][0])
+        );
+        assert_eq!(
+            object_keys(&clinical["summary"]),
+            object_keys(&group["summary"])
+        );
+        assert_eq!(
+            object_keys(&clinical["audit"]),
+            object_keys(&group["audit"])
+        );
     }
     assert!(manifest["catalog_errors"].get("dcb").is_none(), "{logs}");
     assert_eq!(manifest["counts"]["dcb"], 2);
@@ -364,15 +454,18 @@ fn assert_isolation(corrupt: Option<&str>) {
         .collect();
     assert_eq!(
         stages,
-        (1..=9).map(|stage| (stage, 9)).collect::<Vec<_>>(),
+        (1..=10).map(|stage| (stage, 10)).collect::<Vec<_>>(),
         "Stages must run in order of their dependencies"
     );
     assert!(
-        position(&logs, "[1/9] Portaria 344") < position(&logs, "[2/9] Medicamentos")
-            && position(&logs, "[2/9] Medicamentos") < position(&logs, "[3/9] Denominações")
-            && position(&logs, "[3/9] Denominações")
-                < position(&logs, "[4/9] Medicamentos clínicos")
-            && position(&logs, "[4/9] Medicamentos clínicos") < position(&logs, "[5/9] Cosméticos")
+        position(&logs, "[1/10] Portaria 344") < position(&logs, "[2/10] Medicamentos")
+            && position(&logs, "[2/10] Medicamentos") < position(&logs, "[3/10] Denominações")
+            && position(&logs, "[3/10] Denominações")
+                < position(&logs, "[4/10] Medicamentos clínicos")
+            && position(&logs, "[4/10] Medicamentos clínicos")
+                < position(&logs, "[5/10] Medicamentos notificados")
+            && position(&logs, "[5/10] Medicamentos notificados")
+                < position(&logs, "[6/10] Cosméticos")
     );
     let cosmetics_stage = position(&logs, "Cosméticos");
     let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
@@ -381,7 +474,7 @@ fn assert_isolation(corrupt: Option<&str>) {
         "Later stages must run after the cosmetics failure"
     );
     assert!(
-        position(&logs, "[9/9] Biomarcadores") > sigtap_stage,
+        position(&logs, "[10/10] Biomarcadores") > sigtap_stage,
         "The last stage must run after the failed ones"
     );
     // Each source is obtained once and shared in memory by its consumers.
@@ -433,7 +526,12 @@ fn portaria_failure_fails_dependents_without_retry() {
     let manifest = manifest_of(&fixture, &logs);
     let errors = &manifest["catalog_errors"];
     assert!(errors["portaria_344"].is_string(), "{logs}");
-    for dependent in ["medicines", "dcb", "clinical_medicines"] {
+    for dependent in [
+        "medicines",
+        "dcb",
+        "clinical_medicines",
+        "clinical_notified_medicines",
+    ] {
         let error = errors[dependent].as_str().unwrap_or_default();
         assert!(error.contains("Portaria 344"), "{dependent}: {error}");
         // Proves the dependents saw the failed stage instead of loading again.
@@ -446,6 +544,7 @@ fn portaria_failure_fails_dependents_without_retry() {
     assert!(manifest["counts"].get("portaria_344_lists").is_none());
     assert!(!fixture.0.join("dcb/batch-000001.json").exists());
     assert!(!fixture.0.join("clinical-medicines").exists());
+    assert!(!fixture.0.join("clinical-notified-medicines").exists());
     assert!(
         !fixture
             .0
@@ -525,6 +624,10 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
         ("medicines", &["medicines", "medicines_inactive"][..]),
         ("dcb", &["dcb", "dcb_classifications"][..]),
         ("clinical_medicines", &["clinical_medicines"][..]),
+        (
+            "clinical_notified_medicines",
+            &["clinical_notified_medicines"][..],
+        ),
     ] {
         let fixture = fixture(None);
         let output = run(&fixture, &["--catalog", catalog]);
@@ -575,6 +678,40 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
                     .len(),
                 1
             );
+        } else if catalog == "clinical_notified_medicines" {
+            // The medicines are loaded once and the DCB, which it does not use, never.
+            for source in ["medicines_pmc", "medicines_consultation"] {
+                assert!(manifest["sources"].get(source).is_some(), "{source}");
+            }
+            assert!(manifest["sources"].get("dcb").is_none());
+            assert!(
+                manifest["timings_ms"]
+                    .get("load.clinical_notified_medicines_inputs")
+                    .is_some()
+            );
+            assert!(!fixture.0.join("medicines").exists());
+            assert!(!fixture.0.join("dcb").exists());
+            assert!(!fixture.0.join("clinical-medicines").exists());
+            for source in ["portaria_344", "medicines_pmc"] {
+                assert_eq!(
+                    logs.lines()
+                        .filter(|line| line.starts_with(&format!("Reutilizando {source}")))
+                        .count(),
+                    1,
+                    "{source}: {logs}"
+                );
+            }
+            assert_eq!(
+                read_json(
+                    &fixture
+                        .0
+                        .join("clinical-notified-medicines/batch-000001.json")
+                )
+                .as_array()
+                .unwrap()
+                .len(),
+                1
+            );
         }
     }
     // Without the Portaria 344 source, the isolated consumer fails as a whole.
@@ -596,6 +733,12 @@ fn isolated_consumers_load_portaria_without_writing_lists() {
             "clinical-medicines",
             &["medicines_consultation", "medicines_pmc", "dcb"][..],
             "Listas da Portaria 344 indisponíveis para os medicamentos clínicos",
+        ),
+        (
+            "clinical_notified_medicines",
+            "clinical-notified-medicines",
+            &["medicines_consultation", "medicines_pmc"][..],
+            "Listas da Portaria 344 indisponíveis para os medicamentos notificados",
         ),
     ] {
         let fixture = fixture(Some("portaria_344"));
@@ -627,6 +770,45 @@ fn clinical_medicines_of_a_full_run_equal_the_isolated_run() {
     assert_eq!(
         fs::read(full.0.join(path)).unwrap(),
         fs::read(isolated.0.join(path)).unwrap()
+    );
+}
+
+#[test]
+fn clinical_notified_medicines_of_a_full_run_equal_the_isolated_run() {
+    let full = fixture(None);
+    run(&full, &[]);
+    let isolated = fixture(None);
+    let output = run(&isolated, &["--catalog", "clinical_notified_medicines"]);
+    assert!(output.status.success());
+    let path = "clinical-notified-medicines/batch-000001.json";
+    assert_eq!(
+        fs::read(full.0.join(path)).unwrap(),
+        fs::read(isolated.0.join(path)).unwrap()
+    );
+}
+
+#[test]
+fn a_failed_dcb_stops_the_clinical_medicines_and_not_the_notified_ones() {
+    let fixture = fixture(Some("dcb"));
+    let output = run(&fixture, &[]);
+    assert!(!output.status.success());
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
+    let errors = &manifest["catalog_errors"];
+    assert!(errors["dcb"].is_string(), "{logs}");
+    let error = errors["clinical_medicines"].as_str().unwrap_or_default();
+    assert!(error.contains("etapa dcb falhou"), "{error}");
+    assert!(!fixture.0.join("clinical-medicines").exists());
+    assert!(
+        errors.get("clinical_notified_medicines").is_none(),
+        "{logs}"
+    );
+    assert_eq!(manifest["counts"]["clinical_notified_medicines"], 1);
+    assert!(
+        fixture
+            .0
+            .join("clinical-notified-medicines/batch-000001.json")
+            .is_file()
     );
 }
 
@@ -693,11 +875,25 @@ fn a_missing_clinical_rules_file_fails_only_the_clinical_medicines() {
             "{catalog}: {logs}"
         );
     }
-    assert_eq!(manifest["counts"]["medicines"], 1);
+    // The rules are shared: the notified catalog fails with the same file.
+    let error = manifest["catalog_errors"]["clinical_notified_medicines"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        error.contains("references/clinical_medicines.json"),
+        "{error}"
+    );
+    assert_eq!(manifest["counts"]["medicines"], 2);
     assert_eq!(manifest["counts"]["dcb"], 2);
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("clinical_medicines").is_none());
+    assert!(
+        manifest["counts"]
+            .get("clinical_notified_medicines")
+            .is_none()
+    );
     assert!(!fixture.0.join("clinical-medicines").exists());
+    assert!(!fixture.0.join("clinical-notified-medicines").exists());
     assert!(fixture.0.join("dcb/batch-000001.json").exists());
 }
 

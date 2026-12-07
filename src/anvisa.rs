@@ -123,6 +123,34 @@ fn csv_rows_measured(
 pub(crate) fn get(row: &impl Fields, key: &str) -> String {
     row.field(key).unwrap_or("").to_owned()
 }
+
+/// The text of a product (`NO_PRODUTO`, `DS_PRODUTO_NOTIFICADO`) with the one
+/// value the source is known to have broken repaired. The Anvisa writes the
+/// placeholder `NÃO DECLARADO` of 6,152 lines as `N?O DECLARADO` (a literal byte
+/// 0x3F in the file, measured on the consultation of 2026-11-11; it is not our
+/// decoding, which reads the accents of the other fields). Only the whole value
+/// is repaired: another `?` of the source is left as it came (ADR 0008).
+fn product_text(value: String) -> String {
+    repaired(value, "N?O DECLARADO", "NÃO DECLARADO")
+}
+
+/// The regulatory category (`DS_TIPO_CATEGORIA_REGULATORIA`) with the one value
+/// the source is known to have broken repaired, in the same way as
+/// [`product_text`]: the Anvisa writes `FITOTERÁPICO` as `FITOTER?PICO` (184 lines
+/// of the consultation of 2026-11-11, 61 active notifications), also a literal
+/// byte 0x3F. Only the whole value is repaired (ADR 0008, decision 12).
+fn category_text(value: String) -> String {
+    repaired(value, "FITOTER?PICO", "FITOTERÁPICO")
+}
+
+/// `value`, or `fixed` when the whole of `value` is `broken`.
+fn repaired(value: String, broken: &str, fixed: &str) -> String {
+    if value == broken {
+        fixed.to_string()
+    } else {
+        value
+    }
+}
 fn null_if_empty(value: String) -> Value {
     if value.is_empty() {
         Value::Null
@@ -559,12 +587,17 @@ fn normalize_medicines_with(
             "regulatory_identifier": number,
             "process_number": null_if_empty(process),
             "authorization_type": null_if_empty(get(first, "TIPO_AUTORIZACAO")),
-            "name": get(first, "NO_PRODUTO"),
+            // The product of a notification, as the source has it (ADR 0008); only the
+            // broken placeholder is repaired.
+            "notified_product": null_if_empty(product_text(
+                get(first, "DS_PRODUTO_NOTIFICADO").trim().to_string(),
+            )),
+            "name": product_text(get(first, "NO_PRODUTO")),
             "manufacturer": get(first, "NO_RAZAO_SOCIAL_EMPRESA"),
             "manufacturer_cnpj": company_cnpj(&get(first, "NU_CNPJ_EMPRESA")),
             "regulatory_status": "Ativo",
             "therapeutic_classes": therapeutic_classes,
-            "regulatory_category": get(first, "DS_TIPO_CATEGORIA_REGULATORIA"),
+            "regulatory_category": category_text(get(first, "DS_TIPO_CATEGORIA_REGULATORIA")),
             "reference": get(first, "DS_REFERENCIA"),
             "synonyms": synonyms,
             "indications": get(first, "INDICACOES"),
@@ -1749,6 +1782,104 @@ mod tests {
         assert_eq!(process["authorization_type"], "NOTIFICADO");
         // A product with none of the three is not published nor listed.
         assert!(result.inactive.is_empty());
+    }
+
+    #[test]
+    fn a_notified_product_publishes_the_text_of_its_first_active_line_trimmed_and_the_others_null()
+    {
+        let line = |notification: &'static str, text: &'static str, status: &'static str| {
+            vec![
+                ("CO_SEQ_NOTIFICACAO", notification),
+                ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                ("DS_PRODUTO_NOTIFICADO", text),
+                ("VALIDADE_SITUACAO", status),
+            ]
+        };
+        // The first line is inactive: the text is the one of the first active line.
+        let ended = line("1", "OLD TEXT C", "Inativo");
+        let first = line("1", "  CINA 1C  ", "Ativo");
+        let second = line("1", "OTHER TEXT", "Ativo");
+        let blank = line("2", "   ", "Ativo");
+        let empty = line("3", "", "Ativo");
+        let registered = registered("012345678", "0001");
+        let result = medicines(
+            &[&ended, &first, &second, &blank, &empty, &registered],
+            vec![],
+            &[],
+        );
+        assert_eq!(
+            item(&result, "notification:1")["notified_product"],
+            "CINA 1C"
+        );
+        assert!(item(&result, "notification:2")["notified_product"].is_null());
+        assert!(item(&result, "notification:3")["notified_product"].is_null());
+        // The key is always there: `null` for a product that is not a notification.
+        let registration = item(&result, "registration:012345678");
+        assert!(registration.get("notified_product").is_some());
+        assert!(registration["notified_product"].is_null());
+    }
+
+    #[test]
+    fn the_placeholder_with_a_lost_accent_is_published_with_its_accent() {
+        // The source writes `NÃO DECLARADO` as `N?O DECLARADO` (byte 0x3F, not a
+        // decoding artefact); the exact value is repaired, wherever it is read.
+        let line = |notification: &'static str, name: &'static str, text: &'static str| {
+            vec![
+                ("CO_SEQ_NOTIFICACAO", notification),
+                ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                ("VALIDADE_SITUACAO", "Ativo"),
+                ("NO_PRODUTO", name),
+                ("DS_PRODUTO_NOTIFICADO", text),
+            ]
+        };
+        let lost = line("1", "N?O DECLARADO", "N?O DECLARADO");
+        let padded = line("2", "  N?O DECLARADO  ", "CINA 1C");
+        // Only the whole value is repaired: a `?` in another text stays.
+        let other = line("3", "N?O DECLARADO 2", "ABC?DEF");
+        let result = medicines(&[&lost, &padded, &other], vec![], &[]);
+        assert_eq!(item(&result, "notification:1")["name"], "NÃO DECLARADO");
+        assert_eq!(
+            item(&result, "notification:1")["notified_product"],
+            "NÃO DECLARADO"
+        );
+        assert_eq!(item(&result, "notification:2")["name"], "NÃO DECLARADO");
+        assert_eq!(item(&result, "notification:3")["name"], "N?O DECLARADO 2");
+        assert_eq!(
+            item(&result, "notification:3")["notified_product"],
+            "ABC?DEF"
+        );
+    }
+
+    #[test]
+    fn the_category_with_a_lost_accent_is_published_with_its_accent() {
+        // The source writes the category `FITOTERÁPICO` as `FITOTER?PICO` (byte 0x3F,
+        // as in the placeholder above); the whole value is repaired, and only it.
+        let line = |notification: &'static str, category: &'static str| {
+            vec![
+                ("CO_SEQ_NOTIFICACAO", notification),
+                ("TIPO_AUTORIZACAO", "NOTIFICADO"),
+                ("VALIDADE_SITUACAO", "Ativo"),
+                ("NO_PRODUTO", "CINA"),
+                ("DS_TIPO_CATEGORIA_REGULATORIA", category),
+            ]
+        };
+        let lost = line("1", "FITOTER?PICO");
+        let padded = line("2", "  FITOTER?PICO  ");
+        let other = line("3", "FITOTER?PICO 2");
+        let kept = line("4", "Novo");
+        let result = medicines(&[&lost, &padded, &other, &kept], vec![], &[]);
+        let category = |id: &str| item(&result, id)["regulatory_category"].clone();
+        assert_eq!(category("notification:1"), "FITOTERÁPICO");
+        assert_eq!(category("notification:2"), "FITOTERÁPICO");
+        assert_eq!(category("notification:3"), "FITOTER?PICO 2");
+        assert_eq!(category("notification:4"), "Novo");
+        // The placeholder of the products is not repaired in a category.
+        let placeholder = line("5", "N?O DECLARADO");
+        let result = medicines(&[&placeholder], vec![], &[]);
+        assert_eq!(
+            item(&result, "notification:5")["regulatory_category"],
+            "N?O DECLARADO"
+        );
     }
 
     #[test]
