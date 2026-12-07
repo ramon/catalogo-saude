@@ -79,8 +79,13 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
   bytes) e para um
   caractere de controle em marca ou fabricante (nenhum real); depois de um
-  ponto lido como decimal, os pontos seguintes da chave ficam como vieram
-  (`1.23.456MG` é `1,23.456MG`; nenhuma dose real muda); uma quantidade de
+  ponto lido como decimal ou de uma vírgula da fonte, os pontos seguintes da
+  chave ficam como vieram, com qualquer número de dígitos (`1.23.456MG` é
+  `1,23.456MG` e `1.5.25MG` é `1,5.25MG`; nenhuma dose real muda); a saída do
+  catálogo `clinical_medicines` tem no máximo 400 MB (a real tem 81,3 MB),
+  contados grupo a grupo durante a geração, e acima disso o catálogo é
+  recusado, sem lotes parciais e com mensagem no log (pior caso medido de um
+  catálogo aceito: 1,6 GiB de pico, contra 680 MiB da lista real); uma quantidade de
   embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
   `form_token_replacements` que não seja booleano é recusado. Em `doses[].packages[].offers[]`,
   o campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê
