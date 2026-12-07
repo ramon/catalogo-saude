@@ -37,7 +37,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   declarados no `workbook.xml` são contados antes da abertura (64 nas planilhas
   comuns, 4 na lista PMC).
 - Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
-  `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
+  `clinical-medicines/`, gerado na coleta completa como etapa `[4/10]`, depois
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
   substância DCB e forma farmacêutica e organiza cada grupo para a tela de
   prescrição (ADR 0007): `form_label` com o texto original da forma (com
@@ -78,11 +78,12 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3), para um
   valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
   bytes) e para um
-  caractere de controle em marca ou fabricante (nenhum real); depois de um
+  caractere de controle em marca, fabricante ou sinônimo (nenhum real; os
+  sinônimos têm também teto de 32 valores e 1 KiB cada); depois de um
   ponto lido como decimal ou de uma vírgula da fonte, os pontos seguintes da
   chave ficam como vieram, com qualquer número de dígitos (`1.23.456MG` é
   `1,23.456MG` e `1.5.25MG` é `1,5.25MG`; nenhuma dose real muda); a saída do
-  catálogo `clinical_medicines` tem no máximo 400 MB (a real tem 81,3 MB),
+  catálogo `clinical_medicines` tem no máximo 400 MB (a real tem 82,2 MB),
   contados grupo a grupo durante a geração, e acima disso o catálogo é
   recusado, sem lotes parciais e com mensagem no log (o teto limita os bytes de
   saída, não a memória; o maior pico medido é 2,13 GiB com o catálogo aceito e
@@ -148,11 +149,6 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   sinônimos têm teto de 32 valores e 1 KiB cada, e um caractere de controle
   neles ou em marca e fabricante recusa o catálogo. Como o formato do grupo
   ainda não saiu em versão publicada, entra com ele.
-- As mensagens de etapa da coleta completa passam de `[n/9]` a `[n/10]`, com
-  `[5/10]` Medicamentos notificados e as etapas seguintes renumeradas
-  (Cosméticos `[6/10]` a Biomarcadores `[10/10]`); só texto de log. A
-  Portaria 344 e os medicamentos são descartados da memória depois da etapa 5,
-  e as linhas do DCB, depois da etapa 4.
 - **`clinical_medicines` muda de formato do grupo (schema 2, ADR 0007).** Quem
   lê o grupo do master `d95dca8` precisa trocar os campos: `presentations[]`
   → `doses[]`; `presentations[].items[]` → `doses[].packages[].offers[]` (a
@@ -281,13 +277,17 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   exemplos: a Portaria 344 usada nos testes está versionada em
   `tests/fixtures/portaria_344/` com o SHA-256 conferido por teste.
 - A numeração das etapas da coleta completa passa de `[n/7]` (v0.7.0) para
-  `[n/9]`, com as etapas novas de DCB e de medicamentos clínicos. As listas da
-  Portaria 344 ficam em memória até a etapa de medicamentos clínicos, a última
-  consumidora, e a falha de Portaria 344, Medicamentos ou DCB também interrompe
-  `clinical_medicines`.
-- Ordem das etapas da coleta completa segue as dependências: `[1/9]` Portaria
-  344, `[2/9]` Medicamentos, `[3/9]` DCB, `[4/9]` Medicamentos clínicos, depois
-  Cosméticos, Cannabis, SIGTAP, MAPA e Biomarcadores.
+  `[n/10]`, com as etapas novas de DCB, de medicamentos clínicos e de
+  medicamentos notificados. As listas da Portaria 344 e os medicamentos ficam
+  em memória até a etapa de medicamentos notificados, a última consumidora, e
+  as linhas do DCB até a de medicamentos clínicos, que é a última a usá-las. A
+  falha de Portaria 344, Medicamentos ou DCB também interrompe
+  `clinical_medicines`, e a de Portaria 344 ou Medicamentos, também
+  `clinical_notified_medicines` (o DCB não conta).
+- Ordem das etapas da coleta completa segue as dependências: `[1/10]` Portaria
+  344, `[2/10]` Medicamentos, `[3/10]` DCB, `[4/10]` Medicamentos clínicos,
+  `[5/10]` Medicamentos notificados, depois Cosméticos, Cannabis, SIGTAP, MAPA
+  e Biomarcadores.
 - A fonte da Portaria 344 é obtida e normalizada uma única vez por execução e
   reutilizada em memória pelas etapas que dependem dela. Medicamentos deixa de
   baixá-la novamente.
