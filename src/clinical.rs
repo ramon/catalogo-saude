@@ -4,8 +4,8 @@ use crate::{
     package::{PackageRules, Reading, Unread, read},
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
-        DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
-        resolve_by_registrations, restriction_text_types, types_json,
+        DoseEvidence, NO_SUBSTANCE_BASIS, Status, Suggestion, Types, check_against_portaria,
+        portaria_rule, resolve_by_registrations, restriction_text_types, types_json,
     },
     substance_match::{MatchLayer, MatchRules, SubstanceIndex},
 };
@@ -275,6 +275,7 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
         "tarja",
         "therapeutic_classes",
         "regulatory_restrictions",
+        "synonyms",
         "portaria_344_lists",
         "sncr_prescription_types",
         "physical_forms",
@@ -308,6 +309,11 @@ const MAX_CLASSES: usize = 16;
 const MAX_RESTRICTIONS: usize = 48;
 const MAX_TARJAS: usize = 16;
 
+/// Largest number of distinct synonyms a registration can have. They are copied
+/// into every group of the registration, one per form, so they need a cap of
+/// their own (ADR 0008). The largest real one is 5 (2026-11-11): 6.4 times of room.
+const MAX_SYNONYMS: usize = 32;
+
 /// Largest value of those multivalued fields, in UTF-8 bytes. A value is copied
 /// with the registration into each group (and brand) it makes, so the count cap
 /// alone still lets a few dozen long values multiply into hundreds of megabytes
@@ -330,6 +336,7 @@ const _: () = {
     assert!(MAX_CLASSES >= 4 * 4 && MAX_CLASSES <= 8 * 4);
     assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
     assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
+    assert!(MAX_SYNONYMS >= 4 * 5 && MAX_SYNONYMS <= 8 * 5);
     assert!(MAX_VALUE_BYTES >= 4 * 93);
     assert!(MAX_SUBSTANCES >= 4 * 43);
     assert!(MAX_INGREDIENTS_BYTES >= 4 * 1506);
@@ -351,6 +358,8 @@ const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
 /// the same code for both.
 #[derive(Clone, Copy)]
 pub(crate) struct Identity {
+    /// The `--catalog` value; it is published in each group as `catalog`.
+    pub(crate) catalog: &'static str,
     /// Prefix of the `id` of a group; no two catalogs share one.
     pub(crate) id_prefix: &'static str,
     /// Start of the message of a refusal, before the colon.
@@ -367,6 +376,7 @@ pub(crate) struct Identity {
 
 /// The `clinical_medicines` catalog.
 pub(crate) const CLINICAL: Identity = Identity {
+    catalog: "clinical_medicines",
     id_prefix: "cm-",
     refusal: "Medicamentos clínicos recusados",
     adr: "ADR 0007",
@@ -831,11 +841,19 @@ pub(crate) fn check_control_characters(
     let mut first = None;
     let mut registrations = 0;
     for row in inputs {
-        let field = identity.text_fields.iter().copied().find(|field| {
+        let in_text = identity.text_fields.iter().copied().find(|field| {
             row[*field]
                 .as_str()
                 .is_some_and(|text| text.chars().any(char::is_control))
         });
+        let in_synonyms = row["synonyms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|text| text.chars().any(char::is_control))
+            .then_some("synonyms");
+        let field = in_text.or(in_synonyms);
         if let Some(field) = field {
             registrations += 1;
             first.get_or_insert((field, registration_id(row)));
@@ -843,7 +861,7 @@ pub(crate) fn check_control_characters(
     }
     match first {
         Some((field, id)) => Err(format!(
-            "{}: {registrations} {} com caractere de controle em {} ({}); o primeiro é {id}, campo {field}",
+            "{}: {registrations} {} com caractere de controle em {} ou sinônimo (synonyms) ({}); o primeiro é {id}, campo {field}",
             identity.refusal,
             registrations_noun(registrations),
             identity.text_fields_label,
@@ -859,11 +877,12 @@ pub(crate) fn check_control_characters(
 /// The message names the field, the first registration, its count and the cap, and
 /// counts the registrations over a cap; it never prints a value.
 pub(crate) fn check_value_counts(inputs: &[Value], identity: &Identity) -> Result<(), String> {
-    const CAPS: [(&str, usize); 4] = [
+    const CAPS: [(&str, usize); 5] = [
         ("physical_forms", MAX_FORMS),
         ("therapeutic_classes", MAX_CLASSES),
         ("regulatory_restrictions", MAX_RESTRICTIONS),
         ("tarja", MAX_TARJAS),
+        ("synonyms", MAX_SYNONYMS),
     ];
     let mut first = None;
     let mut registrations = 0;
@@ -894,11 +913,12 @@ pub(crate) fn check_value_counts(inputs: &[Value], identity: &Identity) -> Resul
 /// its longest value, and counts the registrations over the cap; it never prints
 /// a value.
 pub(crate) fn check_value_sizes(inputs: &[Value], identity: &Identity) -> Result<(), String> {
-    const FIELDS: [&str; 4] = [
+    const FIELDS: [&str; 5] = [
         "physical_forms",
         "therapeutic_classes",
         "regulatory_restrictions",
         "tarja",
+        "synonyms",
     ];
     let mut first = None;
     let mut registrations = 0;
@@ -1177,7 +1197,13 @@ pub(crate) fn assemble(
         if facts.has_divergence() {
             summary.groups_with_divergence += 1;
         }
-        let group = render(&facts, form_labels, rules.packages(), summary);
+        let group = render(
+            &facts,
+            form_labels,
+            identity.catalog,
+            rules.packages(),
+            summary,
+        );
         output_bytes = output_bytes.saturating_add(written_size(&group));
         if output_bytes > identity.max_output {
             return Err(format!(
@@ -1441,9 +1467,11 @@ fn group_facts<'a>(
         }
         substances_json.push(json);
     }
-    let dcb_complete = substances
-        .iter()
-        .all(|substance| substance.number.is_some());
+    // A group without a substance has none to be complete.
+    let dcb_complete = !substances.is_empty()
+        && substances
+            .iter()
+            .all(|substance| substance.number.is_some());
     let forms = BTreeSet::from([builder.form.clone()]);
     // The grouping keeps a hydrate and its salt apart (distinct DCB numbers),
     // but the dose addenda speak of preparations of a substance, so for the
@@ -1458,7 +1486,11 @@ fn group_facts<'a>(
         form: &builder.form,
         dose_mg,
     };
-    let base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    let mut base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    if substances.is_empty() {
+        // Nothing to check against the Portaria 344: `no_rule` would claim a check.
+        base_rule.basis = NO_SUBSTANCE_BASIS;
+    }
     let has_no_list = base_rule.status == Status::None;
     let dose_group = base_rule.dose_dependent;
 
@@ -1830,6 +1862,7 @@ struct BrandDose {
 fn render(
     facts: &GroupFacts,
     form_labels: &HashMap<String, String>,
+    catalog: &str,
     package_rules: &PackageRules,
     summary: &mut Summary,
 ) -> Value {
@@ -1976,6 +2009,9 @@ fn render(
             "tarja": row["tarja"],
             "therapeutic_classes": row["therapeutic_classes"],
             "regulatory_restrictions": row["regulatory_restrictions"],
+            "synonyms": row["synonyms"],
+            // No dose in the group: the physician gives the dose and the package.
+            "free_entry": doses.is_empty(),
             "sncr_suggestion": member.suggestion.decision_json(),
             "doses": doses
                 .iter()
@@ -2029,6 +2065,7 @@ fn render(
     }
     serde_json::json!({
         "id": facts.id,
+        "catalog": catalog,
         "key": facts.key,
         "name": facts.name,
         "form": builder.form,
@@ -2037,6 +2074,8 @@ fn render(
         "dcb_complete": facts.dcb_complete,
         "substances": facts.substances,
         "portaria_344_lists": lists_json(&facts.lists),
+        // No offer in the group: the physician gives the dose and the package.
+        "free_entry": facts.keys.is_empty(),
         "summary": {
             "manufacturers": manufacturers,
             "doses": facts.keys.iter().map(|key| facts.aggregates[key].display.clone()).collect::<Vec<_>>(),
@@ -2462,6 +2501,9 @@ mod tests {
                 }
                 let mut legacy = brand.as_object().unwrap().clone();
                 legacy.remove("doses");
+                // Fields of the format of ADR 0008, absent from the layout read here.
+                legacy.remove("free_entry");
+                legacy.remove("synonyms");
                 legacy.insert(
                     "sncr_suggestion".into(),
                     merged(&brand["sncr_suggestion"], &evidence_of(audited)),
@@ -5312,5 +5354,217 @@ mod tests {
             .count();
         assert!(published > 0);
         assert_eq!(built.summary.groups_with_divergence, published);
+    }
+
+    // The group format shared with the notified catalog (ADR 0008).
+
+    #[test]
+    fn every_group_names_its_catalog() {
+        for group in groups_of(&escitalopram_rows()) {
+            assert_eq!(group["catalog"], "clinical_medicines");
+            assert!(group["id"].as_str().unwrap().starts_with("cm-"));
+        }
+    }
+
+    #[test]
+    fn a_group_and_a_brand_without_an_offer_are_free_entry() {
+        let mut with_synonyms = amoxicillin(
+            "registration:c",
+            "C",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        );
+        with_synonyms["synonyms"] = serde_json::json!(["Amoxil", "Amox"]);
+        let groups = groups_of(&[
+            with_synonyms,
+            // Declares the form of the group and has no presentation.
+            medicine(
+                "registration:d",
+                "D",
+                "amoxicilina",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            // The only registration of its group, and without an offer.
+            medicine(
+                "registration:e",
+                "E",
+                "paracetamol",
+                &["COMPRIMIDO"],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+        ]);
+        let offered = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(offered["free_entry"], false);
+        let brands = offered["brands"].as_array().unwrap();
+        assert_eq!(brands[0]["name"], "C");
+        assert_eq!(brands[0]["free_entry"], false);
+        assert_eq!(brands[1]["name"], "D");
+        assert_eq!(brands[1]["free_entry"], true);
+        assert_eq!(brands[1]["doses"], serde_json::json!([]));
+        // The synonyms are copied as `medicines` publishes them.
+        assert_eq!(brands[0]["synonyms"], serde_json::json!(["Amoxil", "Amox"]));
+        let bare = group(&groups, "dcb:2900|COMPRIMIDO");
+        assert_eq!(bare["free_entry"], true);
+        assert_eq!(bare["doses"], serde_json::json!([]));
+        assert_eq!(bare["brands"][0]["free_entry"], true);
+    }
+
+    /// The groups the notified catalog builds, with the pieces of this module and
+    /// no substance: the text of the product is the title and the key.
+    fn untitled_groups_of(rows: &[Value], title: bool) -> Vec<Value> {
+        let rules = load_rules(repository_root()).unwrap();
+        // The projection of this catalog needs an ingredient; the rows have none.
+        let inputs = rows
+            .iter()
+            .filter_map(project)
+            .map(|mut row| {
+                row["active_ingredients"] = "".into();
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut summary = Summary::default();
+        let mut registrations = inputs
+            .iter()
+            .map(|row| Registration::new(row, Vec::new(), &rules, &mut summary))
+            .collect::<Vec<_>>();
+        sort_registrations(&mut registrations);
+        let builders = group_registrations(
+            &registrations,
+            |registration| GroupKey {
+                prefix: format!("texto:{}", registration.name()),
+                title: title.then(|| registration.name().to_string()),
+            },
+            &rules,
+        );
+        let labels = form_labels(
+            registrations.iter().map(|registration| registration.row),
+            rules.forms(),
+        );
+        assemble(
+            &builders,
+            &registrations,
+            &labels,
+            &CLINICAL,
+            &classifier(),
+            &rules,
+            &mut summary,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_group_without_substance_is_titled_and_its_suggestion_has_the_no_substance_basis() {
+        let rows = [medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        )];
+        let groups = untitled_groups_of(&rows, true);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group["name"], "CINA 1C");
+        assert_eq!(group["dcb_complete"], false);
+        assert_eq!(group["substances"], serde_json::json!([]));
+        let none = serde_json::json!({
+            "status": "none", "types": [], "candidate_types": [], "basis": "no_substance"
+        });
+        assert_eq!(group["summary"]["sncr_suggestion"], none);
+        assert_eq!(group["brands"][0]["sncr_suggestion"], none);
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+        assert_eq!(
+            group["audit"]["portaria_rule"]["rules"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            group["audit"]["sncr_suggestion"]["counts"],
+            counts_json(1, 0, 1, 0)
+        );
+        // Without a title the name is the one of the substances: empty here.
+        assert_eq!(untitled_groups_of(&rows, false)[0]["name"], "");
+    }
+
+    #[test]
+    fn a_group_without_substance_keeps_the_vote_of_a_declared_type() {
+        let rows = [medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[RCE_TEXT],
+            &[],
+            &[],
+            &[],
+        )];
+        let group = &untitled_groups_of(&rows, true)[0];
+        let suggestion = &group["summary"]["sncr_suggestion"];
+        assert_eq!(suggestion["status"], "resolved");
+        assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
+        assert_eq!(suggestion["basis"], "registrations_unanimous");
+        assert_eq!(
+            group["brands"][0]["sncr_suggestion"]["basis"],
+            "registration"
+        );
+    }
+
+    #[test]
+    fn a_group_with_a_substance_and_no_list_keeps_the_no_rule_basis() {
+        let groups = groups_of(&[amoxicillin(
+            "registration:a",
+            "A",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        )]);
+        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(group["summary"]["sncr_suggestion"]["basis"], "no_rule");
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_rule");
+    }
+
+    #[test]
+    fn synonyms_are_capped_in_count_and_size_and_refuse_a_control_character() {
+        let with_synonyms = |synonyms: Vec<String>| {
+            let mut row = amoxicillin(
+                "registration:syn",
+                "A",
+                "LAB",
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            );
+            row["synonyms"] = synonyms.into();
+            row
+        };
+        let many = |count: usize| (0..count).map(|n| format!("S{n}")).collect::<Vec<_>>();
+        assert_eq!(build_error_of(&[with_synonyms(many(MAX_SYNONYMS))]), None);
+        let error = build_error_of(&[with_synonyms(many(MAX_SYNONYMS + 1))]).unwrap();
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(
+            error.contains(&format!("teto de {MAX_SYNONYMS}")),
+            "{error}"
+        );
+        let at_limit = "V".repeat(MAX_VALUE_BYTES);
+        assert_eq!(build_error_of(&[with_synonyms(vec![at_limit])]), None);
+        let error =
+            build_error_of(&[with_synonyms(vec!["V".repeat(MAX_VALUE_BYTES + 1)])]).unwrap();
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(error.contains("1025 bytes"), "{error}");
+        assert!(!error.contains("VVVV"), "{error}");
+        let error = build_error_of(&[with_synonyms(vec!["A\u{1}B".into()])]).unwrap();
+        assert!(error.contains("caractere de controle"), "{error}");
+        assert!(error.contains("campo synonyms"), "{error}");
+        assert!(error.contains("registration:syn"), "{error}");
+        assert!(!error.contains('\u{1}'), "{error:?}");
     }
 }
