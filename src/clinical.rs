@@ -1,6 +1,7 @@
 //! Clinical medicines: groups of registrations by DCB substance and dosage form.
 
 use crate::{
+    package::{PackageRules, Reading, Unread, read},
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
         DoseEvidence, Status, Suggestion, Types, check_against_portaria, portaria_rule,
@@ -27,6 +28,8 @@ const RULES_FILE: &str = "references/clinical_medicines.json";
 pub(crate) struct FormRules {
     replacements: BTreeMap<String, String>,
     ignored: Vec<String>,
+    /// The replacements marked as abbreviations: `P` for `PARA`.
+    abbreviations: BTreeMap<String, String>,
 }
 
 impl FormRules {
@@ -44,6 +47,30 @@ impl FormRules {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Comparison key of a form text for the variants of its label: the normalized
+    /// tokens with only the abbreviations spelled out (`p/` as `PARA`). The words
+    /// the canonical form replaces or ignores are kept, so `Simples` or a gender
+    /// agreement does not make two texts the same variant.
+    fn spelled_out_key(&self, text: &str) -> String {
+        normalize_text(text)
+            .split_whitespace()
+            .map(|token| {
+                self.abbreviations
+                    .get(token)
+                    .map(String::as_str)
+                    .unwrap_or(token)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Whether the text has an abbreviation (`p/`) that a spelled-out text would not.
+    fn is_abbreviated(&self, text: &str) -> bool {
+        normalize_text(text)
+            .split_whitespace()
+            .any(|token| self.abbreviations.contains_key(token))
+    }
 }
 
 /// Reviewable tables read from `references/clinical_medicines.json`.
@@ -51,6 +78,7 @@ impl FormRules {
 pub(crate) struct ClinicalRules {
     forms: FormRules,
     matching: MatchRules,
+    packages: PackageRules,
 }
 
 impl ClinicalRules {
@@ -60,6 +88,10 @@ impl ClinicalRules {
 
     pub(crate) fn matching(&self) -> &MatchRules {
         &self.matching
+    }
+
+    pub(crate) fn packages(&self) -> &PackageRules {
+        &self.packages
     }
 }
 
@@ -112,9 +144,9 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     let json: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{}: JSON inválido: {error}", path.display()))?;
-    if json["schema_version"] != 1 {
+    if json["schema_version"] != 2 {
         return Err(format!(
-            "{}: schema_version {} não suportado (esperado 1)",
+            "{}: schema_version {} não suportado (esperado 2)",
             path.display(),
             json["schema_version"]
         )
@@ -143,6 +175,28 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
             .into_iter()
             .collect(),
         ignored: singles("form_tokens_ignored", "token")?,
+        abbreviations: entries(&json, "form_token_replacements", &path)?
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match entry.get("abbreviation") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(Ok((
+                    text_field(entry, "from", "form_token_replacements", &path),
+                    text_field(entry, "to", "form_token_replacements", &path),
+                ))),
+                // `"true"` or `1` must not read as "not an abbreviation" without a word.
+                Some(other) => Some(Err(format!(
+                    "{}: entrada {} de `form_token_replacements`: `abbreviation` precisa ser true ou false (veio {})",
+                    path.display(),
+                    index + 1,
+                    crate::log_text::log_text(&other.to_string())
+                ))),
+            })
+            .map(|entry| {
+                let (from, to) = entry?;
+                Ok((from?, to?))
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?,
     };
     let matching = MatchRules::new(
         singles("hydrate_prefixes", "prefix")?,
@@ -150,7 +204,24 @@ pub(crate) fn load_rules(root: &Path) -> Result<ClinicalRules, Box<dyn Error>> {
         pairs("salt_name_forms", "noun", "adjective")?,
         singles("ignored_qualifiers", "token")?,
     );
-    Ok(ClinicalRules { forms, matching })
+    // The unit is published as written (`mL`), so it is checked against the closed
+    // set of the reader and not for normalization.
+    let units = entries(&json, "package_units", &path)?
+        .iter()
+        .map(|entry| {
+            Ok((
+                text_field(entry, "code", "package_units", &path)?,
+                entry["unit"].as_str().unwrap_or_default().to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let packages = PackageRules::new(singles("package_containers", "code")?, units)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(ClinicalRules {
+        forms,
+        matching,
+        packages,
+    })
 }
 
 /// Substances of a registration: `active_ingredients` split like `medicines` does.
@@ -220,6 +291,60 @@ pub(crate) fn project(row: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// Largest brand name (`name`) or manufacturer a registration can have, in UTF-8
+/// bytes. Both are copied into every offer of the group, so an unbounded text
+/// would be multiplied by the offers of the registration (ADR 0007). The largest
+/// real ones are 173 and 118 bytes (2026-11-11).
+const MAX_NAME_BYTES: usize = 1024;
+
+/// Largest number of distinct values a registration can have in each multivalued
+/// field the grouping reads: the forms (`physical_forms`, `CO_FORMA_FISICA`) make a
+/// group each, and the classes, restrictions and tarjas are copied into every group
+/// of the registration (and into every brand of it), so without a cap their product
+/// is the output (ADR 0007). The largest real ones are 8, 4, 9 and 3 (2026-11-11):
+/// 4, 4, 5.3 and 5.3 times of room.
+const MAX_FORMS: usize = 32;
+const MAX_CLASSES: usize = 16;
+const MAX_RESTRICTIONS: usize = 48;
+const MAX_TARJAS: usize = 16;
+
+/// Largest value of those multivalued fields, in UTF-8 bytes. A value is copied
+/// with the registration into each group (and brand) it makes, so the count cap
+/// alone still lets a few dozen long values multiply into hundreds of megabytes
+/// (ADR 0007). The largest real value is 93 bytes (2026-11-11): 11 times of room.
+const MAX_VALUE_BYTES: usize = 1024;
+
+/// Largest number of distinct substances (names of `active_ingredients`) a
+/// registration can have, and largest size of that text, in UTF-8 bytes. The
+/// substances are cloned into every group of the registration before the groups
+/// are rendered, so without a cap a text of a few MB makes the memory grow by the
+/// number of groups, outside the cap of the output (ADR 0007). The largest real
+/// ones are 43 substances and 1,506 bytes (2026-11-11): 5.9 and 10.9 times of room.
+const MAX_SUBSTANCES: usize = 256;
+const MAX_INGREDIENTS_BYTES: usize = 16 * 1024;
+
+// The caps of count keep 4 to 8 times of room over the largest real values (8, 4,
+// 9 and 3); the cap of size, at least 4 times over the largest real one.
+const _: () = {
+    assert!(MAX_FORMS >= 4 * 8 && MAX_FORMS <= 8 * 8);
+    assert!(MAX_CLASSES >= 4 * 4 && MAX_CLASSES <= 8 * 4);
+    assert!(MAX_RESTRICTIONS >= 4 * 9 && MAX_RESTRICTIONS <= 8 * 9);
+    assert!(MAX_TARJAS >= 4 * 3 && MAX_TARJAS <= 8 * 3);
+    assert!(MAX_VALUE_BYTES >= 4 * 93);
+    assert!(MAX_SUBSTANCES >= 4 * 43);
+    assert!(MAX_INGREDIENTS_BYTES >= 4 * 1506);
+};
+
+/// Largest output of the catalog, in the bytes `write_batches` writes. It is
+/// counted group by group while the groups are generated, so a catalog that would
+/// pass it is refused before the rest of it is built (ADR 0007). The caps of the
+/// fields bound each value, not the product of the values, the groups and the
+/// offers; this one bounds the product. The real output is 81.3 MB (2026-11-11):
+/// 4.9 times of room.
+const MAX_OUTPUT_BYTES: usize = 400_000_000;
+
+const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * 81_300_092);
+
 const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const NO_CONCENTRATION: &str = "SEM CONCENTRACAO";
 
@@ -275,9 +400,22 @@ struct Registration<'a> {
     /// Presentation indexes by the canonical form of the group they go to.
     assigned: BTreeMap<String, Vec<usize>>,
     unassigned: Vec<usize>,
+    /// Concentration texts (normalized) whose thousands dot is decimal in this
+    /// registration, with their key ([`decimal_dot_texts`]).
+    decimal_dots: HashMap<String, String>,
 }
 
 impl Registration<'_> {
+    /// The key of the concentration of one of its presentations.
+    fn concentration_key(&self, concentration: Option<&str>) -> String {
+        concentration
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| self.decimal_dots.get(&normalized_concentration(text)))
+            .cloned()
+            .unwrap_or_else(|| concentration_key(concentration))
+    }
+
     fn name(&self) -> &str {
         self.row["name"].as_str().unwrap_or_default()
     }
@@ -341,26 +479,129 @@ fn assign_presentations(
 }
 
 /// Upper case without spaces: "20  MG" and "20 MG" are the same concentration.
+fn normalized_concentration(text: &str) -> String {
+    text.to_uppercase().split_whitespace().collect()
+}
+
+/// The key of a concentration text, from what the text says alone (the reading of
+/// the dots, below): "2.5 MG/ML" and "2,5 MG/ML" are one dose, and so are "5.000
+/// UI" and "5000 UI". A registration that writes the same dose both ways adds
+/// the evidence of [`decimal_dot_texts`].
 fn concentration_key(concentration: Option<&str>) -> String {
     match concentration.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => text.to_uppercase().split_whitespace().collect::<String>(),
+        Some(text) => read_dots(&normalized_concentration(text), Thousands::Drop),
         None => NO_CONCENTRATION.to_string(),
     }
 }
 
-/// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1.000MG").
+/// What a dot after a digit and before exactly three digits is (ADR 0007, decision 8).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Thousands {
+    /// The thousands separator of the source: dropped (`1.000MG` is `1000MG`).
+    Drop,
+    /// A decimal separator: a comma (`17.602G` is `17,602G`). Only a registration
+    /// that writes the same dose both ways says so.
+    Decimal,
+}
+
+/// Reads the dots of a normalized concentration (decision 8):
+/// - after a digit and before one or two digits, a decimal separator: a comma
+///   ("2.5MG/ML" is "2,5MG/ML"); the dots after it, up to the next character that
+///   is neither a digit nor a dot, are inside the fraction and keep the dot, with
+///   any number of digits ("1.23.456MG" is "1,23.456MG", "1.5.25MG" is "1,5.25MG");
+///   the dots after a comma of the source are inside a fraction too ("1,5.25MG");
+/// - the dot of a number that starts with `0` ("0.333MG/ML" is "0,333MG/ML"): no
+///   thousands group starts with zero, so it is a decimal whatever the digits
+///   after it;
+/// - after a digit and before exactly three digits, a thousands separator, which
+///   `thousands` drops or reads as a decimal comma. Three digits after a comma
+///   are the fraction of a number, not a group, and keep the dot ("1,0.333MG");
+/// - any other dot stays as it came.
+fn read_dots(text: &str, thousands: Thousands) -> String {
+    let characters = text.chars().collect::<Vec<_>>();
+    let mut key = String::with_capacity(text.len());
+    // The last character that is neither a digit nor a dot was a comma: the dots
+    // that follow, up to the next such character, are inside a fraction.
+    let mut in_fraction = false;
+    for (position, &character) in characters.iter().enumerate() {
+        match character {
+            ',' => in_fraction = true,
+            '0'..='9' | '.' => {}
+            _ => in_fraction = false,
+        }
+        if character != '.' {
+            key.push(character);
+            continue;
+        }
+        // The digits after the dot are counted only at a dot that follows a digit.
+        let after_digit = position > 0 && characters[position - 1].is_ascii_digit();
+        let following = if after_digit {
+            characters[position + 1..]
+                .iter()
+                .take_while(|next| next.is_ascii_digit())
+                .count()
+        } else {
+            0
+        };
+        // The whole integer part is a single `0`: the character before it is
+        // the start or neither a digit nor a separator of a number.
+        let leading_zero = after_digit
+            && characters[position - 1] == '0'
+            && (position == 1 || !matches!(characters[position - 2], '0'..='9' | '.' | ','));
+        // Inside a fraction a dot is never read again: `1.5.25` is `1,5.25`, not two
+        // decimals (the dots after a comma of the source are left as they came too).
+        let decimal = after_digit
+            && !in_fraction
+            && (matches!(following, 1 | 2) || (leading_zero && following > 0));
+        let grouping = after_digit && !decimal && following == 3 && !in_fraction;
+        match (decimal, grouping, thousands) {
+            (true, _, _) | (_, true, Thousands::Decimal) => {
+                key.push(',');
+                // What follows a decimal separator is a fraction, as after a comma
+                // of the source: `1.23.456` is `1,23.456`, not `1,23456`.
+                in_fraction = true;
+            }
+            (_, true, Thousands::Drop) => {}
+            _ => key.push('.'),
+        }
+    }
+    key
+}
+
+/// The texts of a registration whose thousands dots are decimal: the registration
+/// writes the same concentration both ways (`17.602 G` and `17,602 G`), and the
+/// text with the dot is that of the comma. The key is that of the comma text, so
+/// the dose is one; the map goes from the normalized text to its key. The other
+/// texts of the registration, and the texts of other registrations, keep the
+/// thousands rule (a plain `1000 G` next to `1.000 G` and `1,000 G` stays 1000 g).
+fn decimal_dot_texts<'a>(concentrations: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    let texts = concentrations
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(normalized_concentration)
+        .collect::<HashSet<_>>();
+    let keys = texts
+        .iter()
+        .map(|text| read_dots(text, Thousands::Drop))
+        .collect::<HashSet<_>>();
+    texts
+        .into_iter()
+        .filter_map(|text| {
+            let decimal = read_dots(&text, Thousands::Decimal);
+            (decimal != read_dots(&text, Thousands::Drop) && keys.contains(&decimal))
+                .then_some((text, decimal))
+        })
+        .collect()
+}
+
+/// Dose per unit in mg of a plain concentration ("50MG", "0,5G", "1000MG").
 /// Ratios ("50MG/ML"), percentages and associations ("37,5MG+325MG") have none.
 fn dose_mg(key: &str) -> Option<f64> {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| {
-        Regex::new(r"^(\d+(?:\.\d{3})*(?:,\d+)?)(MG|G|MCG)$").expect("valid dose pattern")
-    });
+    let pattern = PATTERN
+        .get_or_init(|| Regex::new(r"^(\d+(?:,\d+)?)(MG|G|MCG)$").expect("valid dose pattern"));
     let captures = pattern.captures(key)?;
-    let number = captures[1]
-        .replace('.', "")
-        .replace(',', ".")
-        .parse::<f64>()
-        .ok()?;
+    let number = captures[1].replace(',', ".").parse::<f64>().ok()?;
     Some(match &captures[2] {
         "G" => number * 1000.0,
         "MCG" => number / 1000.0,
@@ -407,25 +648,6 @@ fn compare_concentrations(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn title_case(form: &str) -> String {
-    form.split_whitespace()
-        .map(|word| {
-            if matches!(
-                word,
-                "DE" | "DA" | "DO" | "PARA" | "COM" | "E" | "EM" | "SEM"
-            ) {
-                return word.to_lowercase();
-            }
-            let mut chars = word.chars();
-            chars
-                .next()
-                .map(|first| first.to_string() + &chars.as_str().to_lowercase())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn group_id(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex = digest
@@ -451,6 +673,9 @@ struct GroupBuilder {
 /// One concentration of a group.
 struct PresentationAggregate {
     display: Option<String>,
+    /// Every text the dose was written with (trimmed), for the audit: the dose is
+    /// one even when its texts differ (`5.000 UI`, `5000 UI`).
+    texts: BTreeSet<String>,
     registrations: BTreeSet<usize>,
     items: Vec<(usize, usize)>,
 }
@@ -466,6 +691,16 @@ pub(crate) struct Summary {
     pub(crate) groups_with_divergence: usize,
     /// DCB numbers repeated with different names; they match nothing.
     pub(crate) dcb_conflicts: usize,
+    /// Packages published, and the offers whose description gives no number.
+    pub(crate) packages: usize,
+    pub(crate) offers_without_number: usize,
+    pub(crate) unread_no_number: usize,
+    pub(crate) unread_kit: usize,
+    pub(crate) unread_no_packaging: usize,
+    pub(crate) unread_overflow: usize,
+    pub(crate) groups_without_form_label: usize,
+    /// The bytes the groups take in the batch files, counted for the cap.
+    pub(crate) output_bytes: usize,
 }
 
 impl Summary {
@@ -484,12 +719,20 @@ impl Summary {
             String::new()
         };
         format!(
-            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência{conflicts}",
+            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência; embalagens: {} ({} ofertas sem número: {} sem número legível, {} kits, {} sem embalagem reconhecida, {} estouros); {} grupos sem form_label; saída de {} bytes (teto de {MAX_OUTPUT_BYTES}){conflicts}",
             self.registrations,
             self.groups,
             self.fully_matched_registrations,
             self.unassigned_presentations,
-            self.groups_with_divergence
+            self.groups_with_divergence,
+            self.packages,
+            self.offers_without_number,
+            self.unread_no_number,
+            self.unread_kit,
+            self.unread_no_packaging,
+            self.unread_overflow,
+            self.groups_without_form_label,
+            self.output_bytes
         )
     }
 }
@@ -503,6 +746,215 @@ fn lists_json(lists: &BTreeSet<String>) -> Value {
     Value::from(lists.iter().cloned().collect::<Vec<_>>())
 }
 
+/// Refuses the catalog when a brand name or a manufacturer is longer than
+/// [`MAX_NAME_BYTES`]: they are copied into every offer, so their size times the
+/// offers of the catalog bounds the output. The message names the field, the first
+/// registration over the limit and its size, and counts the others; it never
+/// prints the text.
+fn check_name_sizes(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let largest = ["name", "manufacturer"]
+            .into_iter()
+            .map(|field| (field, row[field].as_str().map_or(0, str::len)))
+            .filter(|(_, size)| *size > MAX_NAME_BYTES)
+            .max_by_key(|(_, size)| *size);
+        if let Some((field, size)) = largest {
+            registrations += 1;
+            first.get_or_insert((field, size, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, size, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com marca (name) ou fabricante (manufacturer) acima do teto de {MAX_NAME_BYTES} bytes (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `"registro"` or `"registros"`, for the count of the refusal messages.
+fn registrations_noun(count: usize) -> &'static str {
+    if count == 1 { "registro" } else { "registros" }
+}
+
+/// Refuses a control character (Unicode category `Cc`: the C0 and C1 controls and
+/// DEL) in the brand or the manufacturer of a registration. The JSON writer
+/// escapes it as `\u00XX`, six bytes for one, so a text under the cap of
+/// [`MAX_NAME_BYTES`] could still grow six times in each offer; no real text has
+/// one (ADR 0007). The message names the field, the first registration and the
+/// count; it never prints the text.
+fn check_control_characters(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let field = ["name", "manufacturer"].into_iter().find(|field| {
+            row[*field]
+                .as_str()
+                .is_some_and(|text| text.chars().any(char::is_control))
+        });
+        if let Some(field) = field {
+            registrations += 1;
+            first.get_or_insert((field, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com caractere de controle em marca (name) ou fabricante (manufacturer) (ADR 0007); o primeiro é {id}, campo {field}",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a registration with more distinct values than the cap in a multivalued
+/// field the grouping copies ([`MAX_FORMS`] and the others): the forms make the
+/// groups of the registration and the other values are copied into each of them.
+/// The message names the field, the first registration, its count and the cap, and
+/// counts the registrations over a cap; it never prints a value.
+fn check_value_counts(inputs: &[Value]) -> Result<(), String> {
+    const CAPS: [(&str, usize); 4] = [
+        ("physical_forms", MAX_FORMS),
+        ("therapeutic_classes", MAX_CLASSES),
+        ("regulatory_restrictions", MAX_RESTRICTIONS),
+        ("tarja", MAX_TARJAS),
+    ];
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = CAPS.into_iter().find_map(|(field, cap)| {
+            let count = string_set(&row[field]).len();
+            (count > cap).then_some((field, count, cap))
+        });
+        if let Some((field, count, cap)) = over {
+            registrations += 1;
+            first.get_or_insert((field, count, cap, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, count, cap, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com mais valores distintos do que o teto em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {count} valores distintos (teto de {cap})",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a registration with a value longer than [`MAX_VALUE_BYTES`] in a
+/// multivalued field the grouping copies (forms, classes, restrictions and
+/// tarjas). The message names the field, the first registration and the size of
+/// its longest value, and counts the registrations over the cap; it never prints
+/// a value.
+fn check_value_sizes(inputs: &[Value]) -> Result<(), String> {
+    const FIELDS: [&str; 4] = [
+        "physical_forms",
+        "therapeutic_classes",
+        "regulatory_restrictions",
+        "tarja",
+    ];
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let over = FIELDS.into_iter().find_map(|field| {
+            let size = row[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .max()?;
+            (size > MAX_VALUE_BYTES).then_some((field, size))
+        });
+        if let Some((field, size)) = over {
+            registrations += 1;
+            first.get_or_insert((field, size, registration_id(row)));
+        }
+    }
+    match first {
+        Some((field, size, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com um valor acima do teto de {MAX_VALUE_BYTES} bytes em um campo multivalorado (ADR 0007); o primeiro é {id}, campo {field}, com {size} bytes",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a registration with more distinct substances than [`MAX_SUBSTANCES`] or
+/// an `active_ingredients` text longer than [`MAX_INGREDIENTS_BYTES`]: the
+/// substances are cloned into every group of the registration. The message names
+/// what passed the cap, the first registration and its size, and counts the
+/// registrations over a cap; it never prints a name.
+fn check_substances(inputs: &[Value]) -> Result<(), String> {
+    let mut first = None;
+    let mut registrations = 0;
+    for row in inputs {
+        let text = row["active_ingredients"].as_str().unwrap_or_default();
+        let over = if text.len() > MAX_INGREDIENTS_BYTES {
+            Some(format!(
+                "{} bytes em active_ingredients (teto de {MAX_INGREDIENTS_BYTES})",
+                text.len()
+            ))
+        } else {
+            let count = split_ingredients(text)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len();
+            (count > MAX_SUBSTANCES)
+                .then(|| format!("{count} substâncias distintas (teto de {MAX_SUBSTANCES})"))
+        };
+        if let Some(over) = over {
+            registrations += 1;
+            first.get_or_insert((over, registration_id(row)));
+        }
+    }
+    match first {
+        Some((over, id)) => Err(format!(
+            "Medicamentos clínicos recusados: {registrations} {} com mais substâncias ou texto de substâncias maior do que o teto (ADR 0007); o primeiro é {id}, com {over}",
+            registrations_noun(registrations)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The identifier of a registration, as safe text for the log.
+fn registration_id(row: &Value) -> String {
+    row["source_identifier"]
+        .as_str()
+        .map(crate::log_text::log_text)
+        .unwrap_or_default()
+}
+
+/// Counts the bytes written to it, and its line breaks.
+#[derive(Default)]
+struct CountingWriter {
+    bytes: usize,
+    lines: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.bytes += buffer.len();
+        self.lines += buffer.iter().filter(|&&byte| byte == b'\n').count();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes a group takes in a batch file: the pretty JSON of the group, two
+/// spaces of indent on each of its lines (it is an element of the array of the
+/// batch), and the comma and line break that end it. A batch adds 2 more bytes of
+/// brackets, which the cap does not count. A JSON string never holds a raw line
+/// break, so the line breaks are the layout.
+fn written_size(group: &Value) -> usize {
+    let mut counter = CountingWriter::default();
+    serde_json::to_writer_pretty(&mut counter, group).expect("a counter does not fail");
+    counter.bytes + 2 * (counter.lines + 1) + 2
+}
+
 /// Builds the groups. Every input must come from [`project`].
 pub(crate) fn build(
     inputs: &[Value],
@@ -510,6 +962,25 @@ pub(crate) fn build(
     classifier: &PortariaClassifier,
     rules: &ClinicalRules,
 ) -> Result<Built, Box<dyn Error>> {
+    build_with_cap(inputs, dcb, classifier, rules, MAX_OUTPUT_BYTES)
+}
+
+/// [`build`] with the cap of the output as a parameter. The size of each group is
+/// added as the group is generated and the catalog is refused at the group that
+/// passes the cap, so the groups of a refused catalog are never all in memory and
+/// none is written.
+fn build_with_cap(
+    inputs: &[Value],
+    dcb: &[Value],
+    classifier: &PortariaClassifier,
+    rules: &ClinicalRules,
+    max_output: usize,
+) -> Result<Built, Box<dyn Error>> {
+    check_name_sizes(inputs)?;
+    check_control_characters(inputs)?;
+    check_value_counts(inputs)?;
+    check_value_sizes(inputs)?;
+    check_substances(inputs)?;
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
@@ -590,6 +1061,11 @@ pub(crate) fn build(
             declared_forms,
             assigned,
             unassigned,
+            decimal_dots: decimal_dot_texts(
+                presentations
+                    .iter()
+                    .filter_map(|presentation| presentation["concentration"].as_str()),
+            ),
         });
     }
     registrations.sort_by(|a, b| (a.name(), a.id).cmp(&(b.name(), b.id)));
@@ -651,8 +1127,10 @@ pub(crate) fn build(
         }
     }
 
+    let form_labels = form_labels(&registrations, rules.forms());
     let mut groups = Vec::with_capacity(builders.len());
     let mut ids = BTreeSet::new();
+    let mut output_bytes = 0usize;
     for (key, builder) in &builders {
         let id = group_id(key);
         if !ids.insert(id.clone()) {
@@ -662,7 +1140,7 @@ pub(crate) fn build(
             )
             .into());
         }
-        let group = finalize_group(
+        let facts = group_facts(
             classifier,
             rules.matching(),
             key,
@@ -670,12 +1148,23 @@ pub(crate) fn build(
             builder,
             &registrations,
         );
-        if group["divergences"]["has_divergence"] == true {
+        if facts.has_divergence() {
             summary.groups_with_divergence += 1;
+        }
+        let group = render(&facts, &form_labels, rules.packages(), &mut summary);
+        output_bytes = output_bytes.saturating_add(written_size(&group));
+        if output_bytes > max_output {
+            return Err(format!(
+                "Medicamentos clínicos recusados: a saída passaria do teto de {max_output} bytes (ADR 0007); ao gerar o grupo {} de {} ({id}) ela chegou a {output_bytes} bytes; nenhum lote foi gravado",
+                groups.len() + 1,
+                builders.len()
+            )
+            .into());
         }
         groups.push(group);
     }
     summary.groups = groups.len();
+    summary.output_bytes = output_bytes;
     Ok(Built { groups, summary })
 }
 
@@ -742,14 +1231,56 @@ fn declared_disagreement(suggestion: &Suggestion) -> bool {
         .is_some_and(|votes| votes.iter().filter(|vote| vote.declared > 0).count() > 1)
 }
 
-fn finalize_group(
+/// A registration of a group with the suggestion of the chosen brand.
+struct MemberFacts {
+    /// Position in the registrations of the catalog.
+    registration: usize,
+    /// Types the registration declares (empty when none).
+    declared: Types,
+    suggestion: Suggestion,
+}
+
+/// Everything the rules, the votes and the suggestions say about a group, apart
+/// from the JSON they are published in.
+struct GroupFacts<'a> {
+    id: &'a str,
+    key: &'a str,
+    name: String,
+    builder: &'a GroupBuilder,
+    registrations: &'a [Registration<'a>],
+    dcb_complete: bool,
+    substances: Vec<Value>,
+    lists: BTreeSet<String>,
+    group_rule: Suggestion,
+    group_suggestion: Suggestion,
+    /// Concentration keys, in the natural order.
+    keys: Vec<String>,
+    aggregates: BTreeMap<String, PresentationAggregate>,
+    presentation_rules: BTreeMap<String, Suggestion>,
+    presentation_suggestions: BTreeMap<String, Suggestion>,
+    members: Vec<MemberFacts>,
+    /// Registrations by the set of types they declare.
+    indicated: BTreeMap<Types, Vec<String>>,
+    /// More than one option has a declared vote somewhere in the group.
+    disagree: bool,
+    differs: Vec<Value>,
+    divergent_lists: Vec<Value>,
+}
+
+impl GroupFacts<'_> {
+    fn has_divergence(&self) -> bool {
+        self.disagree || !self.differs.is_empty() || !self.divergent_lists.is_empty()
+    }
+}
+
+fn group_facts<'a>(
     classifier: &PortariaClassifier,
     matching: &MatchRules,
-    key: &str,
-    id: &str,
-    builder: &GroupBuilder,
-    registrations: &[Registration],
-) -> Value {
+    key: &'a str,
+    id: &'a str,
+    builder: &'a GroupBuilder,
+    registrations: &'a [Registration<'a>],
+) -> GroupFacts<'a> {
     let substances = builder.substances.values().collect::<Vec<_>>();
     let mut lists = BTreeSet::new();
     let mut ingredients = BTreeSet::new();
@@ -803,15 +1334,22 @@ fn finalize_group(
             let item = &registration.presentations()[presentation];
             let concentration = item["concentration"].as_str();
             let aggregate = aggregates
-                .entry(concentration_key(concentration))
+                .entry(registration.concentration_key(concentration))
                 .or_insert_with(|| PresentationAggregate {
                     display: concentration
                         .map(str::trim)
                         .filter(|text| !text.is_empty())
                         .map(str::to_string),
+                    texts: BTreeSet::new(),
                     registrations: BTreeSet::new(),
                     items: Vec::new(),
                 });
+            aggregate.texts.extend(
+                concentration
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string),
+            );
             aggregate.registrations.insert(member.registration);
             aggregate.items.push((member.registration, presentation));
         }
@@ -926,7 +1464,7 @@ fn finalize_group(
     };
 
     // Suggestion of each registration (the chosen brand).
-    let mut registrations_json = Vec::new();
+    let mut members = Vec::new();
     let mut differs = Vec::new();
     let mut divergent_lists = Vec::new();
     let mut indicated: BTreeMap<Types, Vec<String>> = BTreeMap::new();
@@ -996,21 +1534,297 @@ fn finalize_group(
                 "expected": lists_json(&lists),
             }));
         }
-        // The set only answers "seen already" in constant time; the vector keeps the
-        // order of the presentations.
-        let mut concentrations = Vec::new();
-        let mut seen_concentrations = HashSet::new();
-        for &presentation in &member.presentations {
-            if let Some(text) = registration.presentations()[presentation]["concentration"].as_str()
+        members.push(MemberFacts {
+            registration: member.registration,
+            declared: own.clone(),
+            suggestion,
+        });
+    }
+
+    let name = substances
+        .iter()
+        .map(|substance| substance.display_name())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    GroupFacts {
+        id,
+        key,
+        name,
+        builder,
+        registrations,
+        dcb_complete,
+        substances: substances_json,
+        lists,
+        group_rule,
+        group_suggestion,
+        keys,
+        aggregates,
+        presentation_rules,
+        presentation_suggestions,
+        members,
+        indicated,
+        disagree,
+        differs,
+        divergent_lists,
+    }
+}
+
+/// The text of each canonical form for the whole catalog (ADR 0007, decision 6):
+/// among the texts of the forms of the presentations and of the registrations
+/// that read as the form, the mixed-case ones if there is any (else the ones in
+/// capitals, as they came); a text with an abbreviation (`p/`) gives way to a
+/// spelled-out text of the same words (`para`), even a less frequent one; then
+/// the most frequent text, a tie going to the order of the text. The label is
+/// always a text of the source, never an expansion. The unknown form has no text.
+fn form_labels(registrations: &[Registration], forms: &FormRules) -> HashMap<String, String> {
+    let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut see = |text: &str| {
+        let canonical = forms.canonical(text);
+        if !canonical.is_empty() && canonical != UNKNOWN_FORM {
+            *counts
+                .entry(canonical)
+                .or_default()
+                .entry(text.to_string())
+                .or_default() += 1;
+        }
+    };
+    for registration in registrations {
+        for text in string_set(&registration.row["physical_forms"]) {
+            see(&text);
+        }
+        for presentation in registration.presentations() {
+            if let Some(text) = presentation["physical_form"].as_str() {
+                see(text);
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter_map(|(canonical, found)| {
+            let mixed_case = found.keys().any(|text| *text != text.to_uppercase());
+            let candidates = found
+                .into_iter()
+                .filter(|(text, _)| !mixed_case || *text != text.to_uppercase())
+                .collect::<Vec<_>>();
+            // The keys that have a spelled-out text: the abbreviated ones of the
+            // same key are not candidates.
+            let spelled_out = candidates
+                .iter()
+                .filter(|(text, _)| !forms.is_abbreviated(text))
+                .map(|(text, _)| forms.spelled_out_key(text))
+                .collect::<HashSet<_>>();
+            candidates
+                .into_iter()
+                .filter(|(text, _)| {
+                    !forms.is_abbreviated(text)
+                        || !spelled_out.contains(&forms.spelled_out_key(text))
+                })
+                .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))
+                .map(|(text, _)| (canonical, text))
+        })
+        .collect()
+}
+
+/// A package of a dose while its offers are being collected.
+struct PackageBuilder {
+    /// `None` when the description gives no number.
+    reading: Option<Reading>,
+    hospital_restricted: Option<bool>,
+    key: String,
+    offers: Vec<Value>,
+    /// Registration of each offer, in the same order.
+    registrations: Vec<usize>,
+}
+
+impl PackageBuilder {
+    fn order(&self) -> impl Ord + '_ {
+        let hospital = match self.hospital_restricted {
+            Some(false) => 0,
+            Some(true) => 1,
+            None => 2,
+        };
+        (
+            self.reading.is_none(),
+            self.reading.map(|reading| reading.unit),
+            self.reading.map(|reading| reading.total()),
+            self.reading.map(|reading| reading.containers),
+            hospital,
+            &self.key,
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        let mut json = match &self.reading {
+            Some(reading) => serde_json::json!({
+                "containers": reading.containers,
+                "quantity": reading.quantity.to_json(),
+                "unit": reading.unit.as_str(),
+                "total": reading.total().to_json(),
+                "label": reading.label(),
+            }),
+            None => serde_json::json!({
+                "containers": null,
+                "quantity": null,
+                "unit": null,
+                "total": null,
+                "label": null,
+            }),
+        };
+        json["key"] = self.key.clone().into();
+        json["hospital_restricted"] = self.hospital_restricted.into();
+        json["offers"] = self.offers.clone().into();
+        json
+    }
+}
+
+/// A dose a brand offers, with the packages of the brand in it.
+struct BrandDose {
+    concentration_key: String,
+    suggestion: Value,
+    packages: Vec<String>,
+}
+
+/// The group in the layout of ADR 0007: doses with packages and offers for the
+/// screen, the brands, and the audit.
+fn render(
+    facts: &GroupFacts,
+    form_labels: &HashMap<String, String>,
+    package_rules: &PackageRules,
+    summary: &mut Summary,
+) -> Value {
+    let registrations = facts.registrations;
+    let builder = facts.builder;
+    let member_of = facts
+        .members
+        .iter()
+        .enumerate()
+        .map(|(position, member)| (member.registration, position))
+        .collect::<HashMap<_, _>>();
+    let mut brand_doses: Vec<Vec<BrandDose>> = facts.members.iter().map(|_| Vec::new()).collect();
+
+    // Only a brand with an offer in the group is a manufacturer to prescribe from.
+    let mut manufacturers = BTreeSet::new();
+    let mut doses_json = Vec::with_capacity(facts.keys.len());
+    for key in &facts.keys {
+        let aggregate = &facts.aggregates[key];
+        let mut packages: Vec<PackageBuilder> = Vec::new();
+        let mut position_of: HashMap<String, usize> = HashMap::new();
+        for &(registration, presentation) in &aggregate.items {
+            let brand = &registrations[registration];
+            let item = &brand.presentations()[presentation];
+            if let Some(manufacturer) = brand.row["manufacturer"]
+                .as_str()
+                .filter(|text| !text.is_empty())
             {
-                let text = text.trim().to_string();
-                if !text.is_empty() && seen_concentrations.insert(text.clone()) {
-                    concentrations.push(text);
+                manufacturers.insert(manufacturer.to_string());
+            }
+            let hospital_restricted = hospital_restricted(&item["hospital_restricted"]);
+            let reading = match read(
+                item["description"].as_str().unwrap_or_default(),
+                package_rules,
+            ) {
+                Ok(reading) => Some(reading.canonical()),
+                Err(reason) => {
+                    summary.offers_without_number += 1;
+                    match reason {
+                        Unread::NoNumber => summary.unread_no_number += 1,
+                        Unread::Kit => summary.unread_kit += 1,
+                        Unread::NoPackaging => summary.unread_no_packaging += 1,
+                        Unread::Overflow => summary.unread_overflow += 1,
+                    }
+                    None
+                }
+            };
+            let package_key = format!(
+                "{}{}",
+                reading.map_or_else(|| "SEM QUANTIDADE".to_string(), |reading| reading.key()),
+                match hospital_restricted {
+                    Some(false) => "",
+                    Some(true) => "|HOSPITALAR",
+                    None => "|HOSPITALAR DESCONHECIDO",
+                }
+            );
+            let at = *position_of.entry(package_key.clone()).or_insert_with(|| {
+                packages.push(PackageBuilder {
+                    reading,
+                    hospital_restricted,
+                    key: package_key,
+                    offers: Vec::new(),
+                    registrations: Vec::new(),
+                });
+                packages.len() - 1
+            });
+            packages[at].offers.push(serde_json::json!({
+                "registration": brand.id,
+                "brand": brand.row["name"],
+                "manufacturer": brand.row["manufacturer"],
+                "registration_number": item["registration_number"],
+                "ean": item["ean"],
+                "ggrem": item["ggrem"],
+                "description": item["description"],
+                "expanded_description": item["expanded_description"],
+                "physical_form": item["physical_form"],
+                "hospital_restricted": hospital_restricted,
+                "pmc": item["pmc"],
+            }));
+            packages[at].registrations.push(registration);
+        }
+        packages.sort_by(|a, b| a.order().cmp(&b.order()));
+        summary.packages += packages.len();
+
+        for package in &packages {
+            let mut seen = HashSet::new();
+            for &registration in &package.registrations {
+                if !seen.insert(registration) {
+                    continue;
+                }
+                let member = member_of[&registration];
+                let doses = &mut brand_doses[member];
+                if doses
+                    .last()
+                    .is_none_or(|dose| dose.concentration_key != *key)
+                {
+                    // A brand without a declared type under a dose rule is decided by
+                    // the rule of the dose it offers.
+                    let own = &facts.members[member].suggestion;
+                    let decision = if own.status == Status::ByPresentation {
+                        facts.presentation_rules[key].decision_json()
+                    } else {
+                        own.decision_json()
+                    };
+                    doses.push(BrandDose {
+                        concentration_key: key.clone(),
+                        suggestion: decision,
+                        packages: Vec::new(),
+                    });
+                }
+                if let Some(dose) = doses.last_mut() {
+                    dose.packages.push(package.key.clone());
                 }
             }
         }
+
+        doses_json.push(serde_json::json!({
+            "concentration": aggregate.display,
+            "concentration_key": key,
+            "sncr_suggestion": facts.presentation_suggestions[key].decision_json(),
+            "registrations": aggregate
+                .registrations
+                .iter()
+                .map(|&registration| registrations[registration].id)
+                .collect::<BTreeSet<_>>(),
+            "packages": packages.iter().map(PackageBuilder::to_json).collect::<Vec<_>>(),
+        }));
+    }
+
+    let mut tarjas = BTreeSet::new();
+    let mut brands_json = Vec::with_capacity(facts.members.len());
+    let mut audit_brands = Vec::with_capacity(facts.members.len());
+    for (member, doses) in facts.members.iter().zip(brand_doses) {
+        let registration = &registrations[member.registration];
         let row = registration.row;
-        registrations_json.push(serde_json::json!({
+        tarjas.extend(string_set(&row["tarja"]));
+        brands_json.push(serde_json::json!({
             "source_identifier": row["source_identifier"],
             "regulatory_identifier": row["regulatory_identifier"],
             "name": row["name"],
@@ -1021,11 +1835,22 @@ fn finalize_group(
             "tarja": row["tarja"],
             "therapeutic_classes": row["therapeutic_classes"],
             "regulatory_restrictions": row["regulatory_restrictions"],
-            "portaria_344_lists": row["portaria_344_lists"],
+            "sncr_suggestion": member.suggestion.decision_json(),
+            "doses": doses
+                .iter()
+                .map(|dose| serde_json::json!({
+                    "concentration_key": dose.concentration_key,
+                    "sncr_suggestion": dose.suggestion,
+                    "packages": dose.packages,
+                }))
+                .collect::<Vec<_>>(),
+        }));
+        audit_brands.push(serde_json::json!({
+            "source_identifier": row["source_identifier"],
+            "declared_prescription_types": types_json(&member.declared),
             "sncr_prescription_types": row["sncr_prescription_types"],
-            "declared_prescription_types": types_json(own),
-            "sncr_suggestion": suggestion.to_json(),
-            "concentrations": concentrations,
+            "portaria_344_lists": row["portaria_344_lists"],
+            "sncr_suggestion": member.suggestion.evidence_json(),
             "unassigned_presentations": registration
                 .unassigned
                 .iter()
@@ -1034,78 +1859,65 @@ fn finalize_group(
         }));
     }
 
-    let presentations_json = keys
+    let audit_doses = facts
+        .keys
         .iter()
         .map(|key| {
-            let aggregate = &aggregates[key];
-            let items = aggregate
-                .items
-                .iter()
-                .map(|&(registration, presentation)| {
-                    let registration = &registrations[registration];
-                    let item = &registration.presentations()[presentation];
-                    serde_json::json!({
-                        "registration": registration.id,
-                        "registration_number": item["registration_number"],
-                        "ean": item["ean"],
-                        "ggrem": item["ggrem"],
-                        "description": item["description"],
-                        "expanded_description": item["expanded_description"],
-                        "physical_form": item["physical_form"],
-                        "hospital_restricted": hospital_restricted(&item["hospital_restricted"]),
-                        "pmc": item["pmc"],
-                    })
-                })
-                .collect::<Vec<_>>();
             serde_json::json!({
-                "concentration": aggregate.display,
                 "concentration_key": key,
-                "portaria_rule": presentation_rules[key].to_json(),
-                "sncr_suggestion": presentation_suggestions[key].to_json(),
-                "registrations": aggregate
-                    .registrations
-                    .iter()
-                    .map(|&registration| registrations[registration].id)
-                    .collect::<BTreeSet<_>>(),
-                "items": items,
+                "source_concentrations": facts.aggregates[key].texts,
+                "portaria_rule": facts.presentation_rules[key].to_json(),
+                "sncr_suggestion": facts.presentation_suggestions[key].evidence_json(),
             })
         })
         .collect::<Vec<_>>();
-
-    let indicated_json = indicated
+    let indicated_json = facts
+        .indicated
         .iter()
         .map(|(types, ids)| {
             serde_json::json!({"types": types_json(types), "count": ids.len(), "registrations": ids})
         })
         .collect::<Vec<_>>();
-    let has_divergence = disagree || !differs.is_empty() || !divergent_lists.is_empty();
-    let name = substances
-        .iter()
-        .map(|substance| substance.display_name())
-        .collect::<Vec<_>>()
-        .join(" + ");
+    let form_label = if builder.form == UNKNOWN_FORM {
+        None
+    } else {
+        form_labels.get(&builder.form)
+    };
+    if form_label.is_none() {
+        summary.groups_without_form_label += 1;
+    }
     serde_json::json!({
-        "id": id,
-        "key": key,
-        "name": name,
+        "id": facts.id,
+        "key": facts.key,
+        "name": facts.name,
         "form": builder.form,
-        "form_label": title_case(&builder.form),
+        "form_label": form_label,
         "source_forms": builder.source_forms,
-        "dcb_complete": dcb_complete,
-        "substances": substances_json,
-        "portaria_344_lists": lists_json(&lists),
-        "portaria_rule": group_rule.to_json(),
-        "sncr_suggestion": group_suggestion.to_json(),
-        "presentations": presentations_json,
-        "registrations": registrations_json,
-        "divergences": {
-            "has_divergence": has_divergence,
-            "sncr_types": {
-                "indicated": indicated_json,
-                "registrations_disagree": disagree,
-                "differs_from_portaria": differs,
+        "dcb_complete": facts.dcb_complete,
+        "substances": facts.substances,
+        "portaria_344_lists": lists_json(&facts.lists),
+        "summary": {
+            "manufacturers": manufacturers,
+            "doses": facts.keys.iter().map(|key| facts.aggregates[key].display.clone()).collect::<Vec<_>>(),
+            "tarjas": tarjas,
+            "sncr_suggestion": facts.group_suggestion.decision_json(),
+        },
+        "doses": doses_json,
+        "brands": brands_json,
+        "audit": {
+            "portaria_rule": facts.group_rule.to_json(),
+            "sncr_suggestion": facts.group_suggestion.evidence_json(),
+            "doses": audit_doses,
+            "brands": audit_brands,
+            "divergences": {
+                "has_divergence": facts.has_divergence(),
+                "sncr_types": {
+                    "indicated": indicated_json,
+                    "registrations_disagree": facts.disagree,
+                    "differs_from_portaria": facts.differs,
+                },
+                "portaria_344_lists": {"divergent": facts.divergent_lists},
             },
-            "portaria_344_lists": {"divergent": divergent_lists},
         },
     })
 }
@@ -1156,7 +1968,7 @@ mod tests {
     fn unsupported_schema_and_entries_without_reason_are_rejected() {
         let root = temp_root("invalid");
         let file = root.join(RULES_FILE);
-        fs::write(&file, r#"{"schema_version": 2}"#).unwrap();
+        fs::write(&file, r#"{"schema_version": 3}"#).unwrap();
         let error = load_rules(&root).unwrap_err().to_string();
         assert!(error.contains("schema_version"), "{error}");
 
@@ -1189,6 +2001,154 @@ mod tests {
         );
         // Distinct spellings of the source stay in distinct groups.
         assert_ne!(forms.canonical("SOLUCAO"), forms.canonical("SOLUCAO ORAL"));
+    }
+
+    #[test]
+    fn repository_rules_mark_p_as_the_only_abbreviation_of_the_form_texts() {
+        let rules = load_rules(repository_root()).unwrap();
+        let forms = rules.forms();
+        assert!(forms.is_abbreviated("Solução p/ Infusão"));
+        assert!(!forms.is_abbreviated("Solução para Infusão"));
+        assert_eq!(
+            forms.spelled_out_key("Solução p/ Diluição p/ Infusão"),
+            forms.spelled_out_key("Solução Para Diluição para Infusão")
+        );
+        // Only the abbreviations are spelled out, not the other replacements.
+        assert_ne!(
+            forms.spelled_out_key("PO LIOFILO INJETAVEL"),
+            forms.spelled_out_key("PO LIOFILIZADO INJETAVEL")
+        );
+    }
+
+    #[test]
+    fn an_abbreviation_flag_that_is_not_a_boolean_is_refused_naming_file_and_entry() {
+        for wrong in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+        ] {
+            let error = rules_error_after("abbreviation-type", |json| {
+                json["form_token_replacements"][1]["abbreviation"] = wrong.clone();
+            });
+            assert!(error.contains("clinical_medicines.json"), "{error}");
+            assert!(error.contains("form_token_replacements"), "{error}");
+            assert!(error.contains("entrada 2"), "{error}");
+            assert!(error.contains("abbreviation"), "{error}");
+        }
+        // Absent and `false` are valid: only `true` marks an abbreviation.
+        for flag in [None, Some(false)] {
+            let root = temp_root("abbreviation-valid");
+            let mut json: Value =
+                serde_json::from_slice(&fs::read(repository_root().join(RULES_FILE)).unwrap())
+                    .unwrap();
+            let entry = &mut json["form_token_replacements"][1];
+            match flag {
+                Some(flag) => entry["abbreviation"] = flag.into(),
+                None => {
+                    entry.as_object_mut().unwrap().remove("abbreviation");
+                }
+            }
+            fs::write(root.join(RULES_FILE), serde_json::to_vec(&json).unwrap()).unwrap();
+            let rules = load_rules(&root).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(!rules.forms().is_abbreviated("Pomada Dermatológica"));
+        }
+    }
+
+    fn rules_error_after(name: &str, change: impl FnOnce(&mut Value)) -> String {
+        let root = temp_root(name);
+        let valid = fs::read_to_string(repository_root().join(RULES_FILE)).unwrap();
+        let mut json: Value = serde_json::from_str(&valid).unwrap();
+        change(&mut json);
+        fs::write(root.join(RULES_FILE), serde_json::to_vec(&json).unwrap()).unwrap();
+        let error = load_rules(&root).unwrap_err().to_string();
+        fs::remove_dir_all(root).unwrap();
+        error
+    }
+
+    #[test]
+    fn package_tables_load_from_the_repository_rules() {
+        use crate::package::Unit;
+        let rules = load_rules(repository_root()).unwrap();
+        let packages = rules.packages();
+        for container in ["CT", "CX", "FA", "SER", "CARP", "CANETAS", "ENVOL"] {
+            assert!(packages.is_container(container), "{container}");
+        }
+        assert!(!packages.is_container("ML"));
+        assert!(!packages.is_container("XYZ"));
+        assert_eq!(packages.unit("ML"), Some(Unit::Milliliter));
+        assert_eq!(packages.unit("ML").map(Unit::as_str), Some("mL"));
+        assert_eq!(packages.unit("DOSES").map(Unit::as_str), Some("dose"));
+        assert_eq!(
+            packages.unit("ACION").map(Unit::as_str),
+            Some("acionamento")
+        );
+        assert_eq!(packages.unit("JATOS").map(Unit::as_str), Some("jato"));
+        assert_eq!(packages.unit("EMB").map(Unit::as_str), Some("unidade"));
+        assert_eq!(packages.unit("CT"), None);
+        assert_eq!(packages.unit("XYZ"), None);
+    }
+
+    #[test]
+    fn schema_version_1_is_refused_with_the_file_path() {
+        let error = rules_error_after("rules-1", |json| json["schema_version"] = 1.into());
+        assert!(
+            error.contains("references/clinical_medicines.json"),
+            "{error}"
+        );
+        assert!(error.contains("schema_version 1"), "{error}");
+        assert!(error.contains("esperado 2"), "{error}");
+    }
+
+    #[test]
+    fn package_entries_need_a_reason_a_normalized_code_and_a_known_unit() {
+        let error = rules_error_after("rules-2", |json| {
+            json["package_containers"][0]["reason"] = " ".into();
+        });
+        assert!(error.contains("package_containers"), "{error}");
+        assert!(error.contains("reason"), "{error}");
+
+        let error = rules_error_after("rules-3", |json| {
+            json["package_containers"][0]["code"] = "ct".into();
+        });
+        assert!(error.contains("package_containers"), "{error}");
+        assert!(error.contains("normalizado"), "{error}");
+
+        let error = rules_error_after("rules-4", |json| {
+            json["package_units"][0]["unit"] = "litro".into();
+        });
+        assert!(error.contains("package_units"), "{error}");
+        assert!(error.contains("litro"), "{error}");
+
+        let error = rules_error_after("rules-5", |json| {
+            json.as_object_mut().unwrap().remove("package_units");
+        });
+        assert!(error.contains("package_units"), "{error}");
+    }
+
+    #[test]
+    fn a_code_cannot_be_both_a_container_and_a_unit_or_be_repeated() {
+        let error = rules_error_after("rules-6", |json| {
+            json["package_units"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(
+                    {"code": "CT", "unit": "unidade", "reason": "test"}
+                ));
+        });
+        assert!(error.contains("CT"), "{error}");
+        assert!(error.contains("recipiente"), "{error}");
+
+        let error = rules_error_after("rules-7", |json| {
+            json["package_containers"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!(
+                    {"code": "FA", "reason": "test"}
+                ));
+        });
+        assert!(error.contains("FA"), "{error}");
+        assert!(error.contains("repetido"), "{error}");
     }
 
     // Fixtures of the registrations, the DCB and the Portaria 344.
@@ -1281,8 +2241,118 @@ mod tests {
         })
     }
 
+    /// The groups of the rows in the layout of ADR 0007.
     fn groups_of(rows: &[Value]) -> Vec<Value> {
         build_with(rows).groups
+    }
+
+    /// The groups of the rows read back in the layout that `master` published
+    /// before ADR 0007 (`presentations`, `items`, `registrations`, the whole
+    /// `sncr_suggestion` in each scope). The behavior tests of the grouping and of
+    /// the suggestion keep their expected values and read them through this view:
+    /// what the new layout publishes must hold everything the old one held.
+    fn legacy_groups_of(rows: &[Value]) -> Vec<Value> {
+        groups_of(rows).iter().map(legacy_view).collect()
+    }
+
+    fn merged(decision: &Value, evidence: &Value) -> Value {
+        let mut whole = decision.as_object().unwrap().clone();
+        whole.extend(evidence.as_object().unwrap().clone());
+        Value::Object(whole)
+    }
+
+    fn legacy_view(group: &Value) -> Value {
+        let audit = &group["audit"];
+        let evidence_of = |scope: &Value| -> Value { scope["sncr_suggestion"].clone() };
+        let audit_dose = |key: &Value| -> &Value {
+            audit["doses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|dose| dose["concentration_key"] == *key)
+                .unwrap()
+        };
+        let presentations = group["doses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dose| {
+                let audited = audit_dose(&dose["concentration_key"]);
+                let items = dose["packages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|package| package["offers"].as_array().unwrap().clone())
+                    .map(|mut offer| {
+                        let object = offer.as_object_mut().unwrap();
+                        object.remove("brand");
+                        object.remove("manufacturer");
+                        Value::Object(object.clone())
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({
+                    "concentration": dose["concentration"],
+                    "concentration_key": dose["concentration_key"],
+                    "portaria_rule": audited["portaria_rule"],
+                    "sncr_suggestion": merged(&dose["sncr_suggestion"], &evidence_of(audited)),
+                    "registrations": dose["registrations"],
+                    "items": items,
+                })
+            })
+            .collect::<Vec<_>>();
+        let registrations = group["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(audit["brands"].as_array().unwrap())
+            .map(|(brand, audited)| {
+                assert_eq!(brand["source_identifier"], audited["source_identifier"]);
+                let mut concentrations = Vec::new();
+                for dose in brand["doses"].as_array().unwrap() {
+                    let published = presentations
+                        .iter()
+                        .find(|presentation| {
+                            presentation["concentration_key"] == dose["concentration_key"]
+                        })
+                        .unwrap();
+                    if let Some(text) = published["concentration"].as_str() {
+                        concentrations.push(Value::from(text));
+                    }
+                }
+                let mut legacy = brand.as_object().unwrap().clone();
+                legacy.remove("doses");
+                legacy.insert(
+                    "sncr_suggestion".into(),
+                    merged(&brand["sncr_suggestion"], &evidence_of(audited)),
+                );
+                for field in [
+                    "declared_prescription_types",
+                    "sncr_prescription_types",
+                    "portaria_344_lists",
+                    "unassigned_presentations",
+                ] {
+                    legacy.insert(field.into(), audited[field].clone());
+                }
+                legacy.insert("concentrations".into(), concentrations.into());
+                Value::Object(legacy)
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "id": group["id"],
+            "key": group["key"],
+            "name": group["name"],
+            "form": group["form"],
+            "form_label": group["form_label"],
+            "source_forms": group["source_forms"],
+            "dcb_complete": group["dcb_complete"],
+            "substances": group["substances"],
+            "portaria_344_lists": group["portaria_344_lists"],
+            "portaria_rule": audit["portaria_rule"],
+            "sncr_suggestion": merged(&group["summary"]["sncr_suggestion"], &evidence_of(audit)),
+            "presentations": presentations,
+            "registrations": registrations,
+            "divergences": audit["divergences"],
+        })
     }
 
     fn build_with(rows: &[Value]) -> Built {
@@ -1393,7 +2463,7 @@ mod tests {
 
     #[test]
     fn escitalopram_forms_one_group_and_suggests_rce_by_the_portaria_tiebreak() {
-        let groups = groups_of(&escitalopram_rows());
+        let groups = legacy_groups_of(&escitalopram_rows());
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
         assert_eq!(tablet["id"].as_str().unwrap().len(), 3 + 16);
         assert_eq!(tablet["name"], "oxalato de escitalopram");
@@ -1477,7 +2547,7 @@ mod tests {
         rows[0]["presentations"][0]["hospital_restricted"] = true.into();
         rows[0]["presentations"][1]["hospital_restricted"] = Value::Null;
         rows[1]["presentations"][0]["hospital_restricted"] = false.into();
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
         let flag = |registration: &str, description: &str| -> Value {
             tablet["presentations"]
@@ -1508,7 +2578,7 @@ mod tests {
 
     #[test]
     fn items_carry_the_pmc_object_of_the_presentation_and_no_maximum_price() {
-        let groups = groups_of(&escitalopram_rows());
+        let groups = legacy_groups_of(&escitalopram_rows());
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
         let items = tablet["presentations"]
             .as_array()
@@ -1528,7 +2598,7 @@ mod tests {
 
     #[test]
     fn escitalopram_solution_is_a_separate_group() {
-        let groups = groups_of(&escitalopram_rows());
+        let groups = legacy_groups_of(&escitalopram_rows());
         let solution = group(&groups, "dcb:3513|SOLUCAO");
         let suggestion = &solution["sncr_suggestion"];
         assert_eq!(suggestion["types"], serde_json::json!(["RCE"]));
@@ -1565,8 +2635,8 @@ mod tests {
         let mut shuffled = rows.clone();
         shuffled.reverse();
         shuffled.swap(0, 2);
-        let first = groups_of(&rows);
-        let second = groups_of(&shuffled);
+        let first = legacy_groups_of(&rows);
+        let second = legacy_groups_of(&shuffled);
         assert_eq!(first, second);
         let ids = first
             .iter()
@@ -1611,7 +2681,7 @@ mod tests {
                 &[],
             ),
         ];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         assert_eq!(groups.len(), 1);
         let tablet = group(&groups, "dcb:812|COMPRIMIDO");
         assert_eq!(tablet["registrations"].as_array().unwrap().len(), 3);
@@ -1753,7 +2823,7 @@ mod tests {
 
     #[test]
     fn tramadol_capsule_is_decided_by_presentation_not_collapsed() {
-        let groups = groups_of(&tramadol_rows());
+        let groups = legacy_groups_of(&tramadol_rows());
         let capsule = group(&groups, "dcb:3980|CAPSULA DURA");
         assert_eq!(capsule["portaria_rule"]["status"], "by_presentation");
         assert_eq!(
@@ -1814,7 +2884,7 @@ mod tests {
 
     #[test]
     fn tramadol_dose_and_solution_and_association() {
-        let groups = groups_of(&tramadol_rows());
+        let groups = legacy_groups_of(&tramadol_rows());
         let coated = group(&groups, "dcb:3980|COMPRIMIDO REVESTIDO");
         for key in ["150MG", "200MG"] {
             let suggestion = &presentation(coated, key)["sncr_suggestion"];
@@ -1872,7 +2942,7 @@ mod tests {
     #[test]
     fn plain_oxycodone_tablets_have_no_dose_rule_and_inherit_the_group() {
         // The addendum only concerns controlled release: plain tablets are NRA at any dose.
-        let groups = groups_of(&[
+        let groups = legacy_groups_of(&[
             oxycodone("registration:o1", "COMPRIMIDO", "10 MG"),
             oxycodone("registration:o2", "COMPRIMIDO", "80 MG"),
         ]);
@@ -1894,7 +2964,7 @@ mod tests {
 
     #[test]
     fn controlled_release_oxycodone_is_decided_by_dose_and_prolonged_release_is_not() {
-        let groups = groups_of(&[
+        let groups = legacy_groups_of(&[
             oxycodone(
                 "registration:c1",
                 "COMPRIMIDO DE LIBERACAO CONTROLADA",
@@ -1945,7 +3015,7 @@ mod tests {
             &[],
             &[("100 MG/ML", "Solução Oral")],
         ));
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let solution = group(&groups, "dcb:3980|SOLUCAO ORAL");
         let suggestion = &presentation(solution, "100MG/ML")["sncr_suggestion"];
         assert_eq!(suggestion["types"], serde_json::json!(["NRA"]));
@@ -1979,7 +3049,7 @@ mod tests {
                 &[("25 MG", "Cápsula Dura")],
             ));
         }
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let capsule = group(&groups, "dcb:4100|CAPSULA DURA");
         assert_eq!(capsule["portaria_rule"]["status"], "resolved");
         assert_eq!(capsule["portaria_rule"]["types"], serde_json::json!([]));
@@ -2045,7 +3115,7 @@ mod tests {
                 &[("5 MG", "Comprimido")],
             ),
         ];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let tablet = group(&groups, "dcb:812|COMPRIMIDO");
         // The only registration that offers 5 MG declares NRA, but the type belongs to the medicine.
         assert_eq!(
@@ -2105,7 +3175,7 @@ mod tests {
                 &[],
             ),
         ];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let amoxicillin = group(&groups, "dcb:100|COMPRIMIDO");
         assert_eq!(amoxicillin["portaria_rule"]["status"], "none");
         assert_eq!(amoxicillin["portaria_rule"]["basis"], "no_rule");
@@ -2184,12 +3254,12 @@ mod tests {
         let built = build_with(&rows);
         let tablet = group(&built.groups, "dcb:3513|COMPRIMIDO REVESTIDO");
         let solution = group(&built.groups, "dcb:3513|SOLUCAO");
-        assert_eq!(tablet["presentations"].as_array().unwrap().len(), 1);
-        assert_eq!(solution["presentations"].as_array().unwrap().len(), 1);
+        assert_eq!(tablet["doses"].as_array().unwrap().len(), 1);
+        assert_eq!(solution["doses"].as_array().unwrap().len(), 1);
         // The presentation without a form cannot choose between the two forms.
         assert_eq!(built.summary.unassigned_presentations, 1);
         assert_eq!(
-            registration(tablet, "registration:m")["unassigned_presentations"]
+            tablet["audit"]["brands"][0]["unassigned_presentations"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -2280,11 +3350,11 @@ mod tests {
             &[],
             &[],
         )];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         assert_eq!(groups.len(), 1);
         assert_eq!(
             group(&groups, "dcb:100|NAO INFORMADA")["form_label"],
-            "Nao Informada"
+            Value::Null
         );
     }
 
@@ -2300,7 +3370,7 @@ mod tests {
             &[],
             &[],
         )];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let unmatched = group(&groups, "nome:SUBSTANCIA RARA|COMPRIMIDO");
         assert_eq!(unmatched["dcb_complete"], false);
         assert_eq!(unmatched["substances"][0]["dcb_number"], Value::Null);
@@ -2365,10 +3435,293 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_is_a_decimal_comma_before_one_or_two_digits_and_a_thousands_mark_before_three_is_dropped()
+     {
+        for (text, key) in [
+            ("2.5 MG/ML", "2,5MG/ML"),
+            ("2,5 MG/ML", "2,5MG/ML"),
+            ("0.05 MG/ML", "0,05MG/ML"),
+            ("20 MG/G + 1.0 MG/G", "20MG/G+1,0MG/G"),
+            (
+                "(99.65 + 1.5 + 2.5 + 1.0) MEQ/L",
+                "(99,65+1,5+2,5+1,0)MEQ/L",
+            ),
+            ("250 MG/1.25 G", "250MG/1,25G"),
+            // Exactly three digits after the dot: the thousands separator of the source,
+            // dropped from the key (`5.000UI` and `5000UI` are one dose).
+            ("1.000 MG", "1000MG"),
+            ("1.200.000 UI", "1200000UI"),
+            ("5.000.000 UI", "5000000UI"),
+            ("100.000 UI/G", "100000UI/G"),
+            ("10.000 UI/G + 25 MG/G", "10000UI/G+25MG/G"),
+            ("1.000,5 MG", "1000,5MG"),
+            // A dot that does not follow a digit, or is followed by no digit, stays.
+            ("25.000 U.I./G", "25000U.I./G"),
+            ("U.I. 5", "U.I.5"),
+            ("5.", "5."),
+            // More than three digits: neither a decimal nor a thousands group; as it came.
+            ("1.1234 MG", "1.1234MG"),
+            // A number that starts with `0.` is a decimal whatever the digits after the
+            // dot: no thousands group starts with zero.
+            ("0.333 MG/ML", "0,333MG/ML"),
+            ("0.1234 MG", "0,1234MG"),
+            (
+                "20 MG/ML + 0.333 MG/ML + 1.0 MCG/ML",
+                "20MG/ML+0,333MG/ML+1,0MCG/ML",
+            ),
+            ("(0.125 + 9.532) MG", "(0,125+9532)MG"),
+            ("50 MG/0.333 ML", "50MG/0,333ML"),
+            ("2-0.333 MG", "2-0,333MG"),
+            // A zero inside a number, or after a digit or a comma, does not start one.
+            ("10.500 MG", "10500MG"),
+            ("100.250 MG", "100250MG"),
+            ("9.532 MG", "9532MG"),
+            // The three digits after a comma are the fraction of a number, not a group.
+            ("1,0.333 MG", "1,0.333MG"),
+            ("1,25.333 MG", "1,25.333MG"),
+            // Four digits or more after the dot (and not after a leading zero): as it came.
+            ("2.5000 MG", "2.5000MG"),
+            // After a dot read as a decimal, the dots that follow are inside the fraction:
+            // `.456` is no thousands group of `1,23`, and the text stays as it came.
+            ("1.23.456MG", "1,23.456MG"),
+            ("0.0.250 MG", "0,0.250MG"),
+            ("1.0.000 MG", "1,0.000MG"),
+            ("0.5.000 MG", "0,5.000MG"),
+            // Whatever the digits after it, 1 or 2 included: `1.5.25` is not two decimals.
+            ("1.5.25MG", "1,5.25MG"),
+            ("1.5.2MG", "1,5.2MG"),
+            ("1,5.25MG", "1,5.25MG"),
+            ("0.5.25 MG", "0,5.25MG"),
+            // A new number starts after a character that is not a digit or a dot.
+            ("1.5 MG + 5.000 UI", "1,5MG+5000UI"),
+            ("1.5/5.000 UI", "1,5/5000UI"),
+        ] {
+            assert_eq!(concentration_key(Some(text)), key, "{text}");
+        }
+        // The dose rule reads the strength once the separator is a comma.
+        assert_eq!(dose_mg(&concentration_key(Some("2.5 MG"))), Some(2.5));
+        assert_eq!(dose_mg(&concentration_key(Some("1.000 MG"))), Some(1000.0));
+        assert_eq!(
+            dose_mg(&concentration_key(Some("10.500 MG"))),
+            Some(10500.0)
+        );
+        // A leading `0.` is read as a decimal by the dose rule too, not as thousands.
+        assert_eq!(dose_mg(&concentration_key(Some("0.125 MG"))), Some(0.125));
+    }
+
+    #[test]
+    fn the_same_dose_written_with_a_dot_and_with_a_comma_is_one_dose() {
+        let one = |id: &str, name: &str, concentration: &str| {
+            amoxicillin(
+                id,
+                name,
+                "LAB",
+                &[],
+                vec![offer(
+                    concentration,
+                    "Comprimido",
+                    &format!("{concentration} COM CT BL X 30"),
+                    false.into(),
+                )],
+            )
+        };
+        let groups = groups_of(&[
+            one("registration:a", "A", "2.5 MG"),
+            one("registration:b", "B", "2,5 MG"),
+            one("registration:c", "C", "1.000 MG"),
+        ]);
+        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        let doses = group["doses"].as_array().unwrap();
+        assert_eq!(doses.len(), 2);
+        // The order is the natural one of the keys: `1000MG` is after `2,5MG`.
+        assert_eq!(doses[0]["concentration_key"], "2,5MG");
+        assert_eq!(doses[1]["concentration_key"], "1000MG");
+        let dose = doses
+            .iter()
+            .find(|dose| dose["concentration_key"] == "2,5MG")
+            .unwrap();
+        // The text shown is the first one, as written.
+        assert_eq!(dose["concentration"], "2.5 MG");
+        assert_eq!(
+            dose["registrations"],
+            serde_json::json!(["registration:a", "registration:b"])
+        );
+        assert_eq!(dose["packages"].as_array().unwrap().len(), 1);
+        assert_eq!(dose["packages"][0]["offers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            group["summary"]["doses"],
+            serde_json::json!(["2.5 MG", "1.000 MG"])
+        );
+    }
+
+    fn doses_of(rows: &[Value]) -> Vec<Value> {
+        let groups = groups_of(rows);
+        group(&groups, "dcb:100|COMPRIMIDO")["doses"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn registration_with(id: &str, concentrations: &[&str]) -> Value {
+        amoxicillin(
+            id,
+            id,
+            "LAB",
+            &[],
+            concentrations
+                .iter()
+                .map(|concentration| {
+                    offer(
+                        concentration,
+                        "Comprimido",
+                        &format!("{concentration} COM CT BL X 30"),
+                        false.into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_thousands_dot_is_dropped_so_5_000_ui_and_5000_ui_are_one_dose() {
+        let doses = doses_of(&[
+            registration_with("registration:a", &["5.000 UI"]),
+            registration_with("registration:b", &["5000 UI"]),
+            registration_with("registration:c", &["1.250 MG", "1.250MG"]),
+            registration_with("registration:d", &["1250 MG"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["1250MG", "5000UI"]);
+        let dose = |key: &str| {
+            doses
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()
+        };
+        // The text shown is the first one as written; no dose is lost.
+        assert_eq!(dose("5000UI")["concentration"], "5.000 UI");
+        assert_eq!(
+            dose("5000UI")["registrations"],
+            serde_json::json!(["registration:a", "registration:b"])
+        );
+        assert_eq!(
+            dose("1250MG")["registrations"],
+            serde_json::json!(["registration:c", "registration:d"])
+        );
+        let offers = |key: &str| {
+            dose(key)["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|package| package["offers"].as_array().unwrap().len())
+                .sum::<usize>()
+        };
+        assert_eq!(offers("5000UI"), 2);
+        // The audit keeps every text a merged dose was written with.
+        let audited = |key: &str| {
+            let groups = groups_of(&[
+                registration_with("registration:a", &["5.000 UI"]),
+                registration_with("registration:b", &["5000  UI", "5000 UI"]),
+                registration_with("registration:c", &[""]),
+            ]);
+            let group = group(&groups, "dcb:100|COMPRIMIDO");
+            group["audit"]["doses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()["source_concentrations"]
+                .clone()
+        };
+        assert_eq!(
+            audited("5000UI"),
+            serde_json::json!(["5.000 UI", "5000  UI", "5000 UI"])
+        );
+        assert_eq!(audited(NO_CONCENTRATION), serde_json::json!([]));
+        assert_eq!(offers("1250MG"), 3);
+    }
+
+    #[test]
+    fn a_registration_that_writes_one_dose_with_a_dot_and_with_a_comma_reads_the_dot_as_decimal() {
+        let doses = doses_of(&[
+            // The same registration writes `17.602 G` and `17,602 G`: one dose, 17,602 g.
+            registration_with("registration:a", &["17.602 G", "17,602 G"]),
+            // Another registration that writes only `17.602 G` has no such evidence:
+            // the dot is a thousands mark there (17602 g), as the rule of the key says.
+            registration_with("registration:b", &["17.602 G"]),
+            // `1.000 G` and `1,000 G` in one registration: the dot is decimal (1 g)...
+            registration_with("registration:c", &["1.000 G", "1,000 G", "1000 G"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        // ...and the plain `1000 G` of the same registration stays 1000 g.
+        assert_eq!(keys, ["1,000G", "17,602G", "1000G", "17602G"]);
+        let dose = |key: &str| {
+            doses
+                .iter()
+                .find(|dose| dose["concentration_key"] == key)
+                .unwrap()
+        };
+        assert_eq!(
+            dose("17,602G")["registrations"],
+            serde_json::json!(["registration:a"])
+        );
+        assert_eq!(
+            dose("17602G")["registrations"],
+            serde_json::json!(["registration:b"])
+        );
+        assert_eq!(
+            dose("1,000G")["registrations"],
+            serde_json::json!(["registration:c"])
+        );
+        assert_eq!(
+            dose("1000G")["registrations"],
+            serde_json::json!(["registration:c"])
+        );
+        // Two offers of registration a (`17.602 G` and `17,602 G`) are in the one dose.
+        let offers = dose("17,602G")["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|package| package["offers"].as_array().unwrap().len())
+            .sum::<usize>();
+        assert_eq!(offers, 2);
+    }
+
+    #[test]
+    fn the_registration_rule_reads_whole_associations_and_leaves_other_dots_alone() {
+        let doses = doses_of(&[
+            registration_with(
+                "registration:a",
+                &[
+                    "3,0 G + 0.352 G + 17.602 G + 11,735 G",
+                    "3,0 G + 0,352 G + 17,602 G + 11,735 G",
+                ],
+            ),
+            // The rule changes nothing when no other text of the registration matches
+            // after swapping every thousands dot for a comma.
+            registration_with("registration:b", &["1.200.000 UI", "1,200 UI"]),
+        ]);
+        let keys = doses
+            .iter()
+            .map(|dose| dose["concentration_key"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains(&"1,200UI"), "{keys:?}");
+        assert!(keys.contains(&"1200000UI"), "{keys:?}");
+        assert!(keys.contains(&"3,0G+0,352G+17,602G+11,735G"), "{keys:?}");
+    }
+
+    #[test]
     fn dose_reads_plain_strengths_only() {
         assert_eq!(dose_mg("100MG"), Some(100.0));
         assert_eq!(dose_mg("0,5G"), Some(500.0));
-        assert_eq!(dose_mg("1.000MG"), Some(1000.0));
+        assert_eq!(dose_mg("1000MG"), Some(1000.0));
         assert_eq!(dose_mg("250MCG"), Some(0.25));
         assert_eq!(dose_mg("50MG/ML"), None);
         assert_eq!(dose_mg("37,5MG+325MG"), None);
@@ -2440,10 +3793,7 @@ mod tests {
                 .collect()
         });
         assert_eq!(built.groups.len(), 1);
-        assert_eq!(
-            built.groups[0]["presentations"].as_array().unwrap().len(),
-            4_000
-        );
+        assert_eq!(built.groups[0]["doses"].as_array().unwrap().len(), 4_000);
     }
 
     #[test]
@@ -2482,12 +3832,13 @@ mod tests {
                 &presentations,
             )]
         });
-        let published = built.groups[0]["registrations"][0]["concentrations"]
-            .as_array()
-            .unwrap();
+        let published = built.groups[0]["brands"][0]["doses"].as_array().unwrap();
         assert_eq!(published.len(), 8_000);
-        assert_eq!(published[0], "1 MG");
-        assert_eq!(published[7_999], "8000 MG");
+        assert_eq!(published[0]["concentration_key"], "1MG");
+        assert_eq!(published[7_999]["concentration_key"], "8000MG");
+        let doses = built.groups[0]["doses"].as_array().unwrap();
+        assert_eq!(doses[0]["concentration"], "1 MG");
+        assert_eq!(doses[7_999]["concentration"], "8000 MG");
     }
 
     #[test]
@@ -2554,7 +3905,7 @@ mod tests {
             &[],
             &[],
         )];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         let tablet = group(&groups, "dcb:3513|COMPRIMIDO");
         let divergent = &tablet["divergences"]["portaria_344_lists"]["divergent"];
         assert_eq!(divergent[0]["registration"], "registration:l");
@@ -2577,7 +3928,7 @@ mod tests {
                 &[("30 MG", "COMPRIMIDO"), ("150 MG", "COMPRIMIDO")],
             )
         };
-        let groups = groups_of(&[codeine(
+        let groups = legacy_groups_of(&[codeine(
             "registration:h",
             "fosfato de codeína hemi-hidratado; fosfato de codeína",
         )]);
@@ -2594,7 +3945,8 @@ mod tests {
         assert_eq!(high["types"], serde_json::json!(["NRA"]));
 
         // A real association of two substances stays undecided.
-        let groups = groups_of(&[codeine("registration:a", "fosfato de codeína; paracetamol")]);
+        let groups =
+            legacy_groups_of(&[codeine("registration:a", "fosfato de codeína; paracetamol")]);
         let low =
             &presentation(group(&groups, "dcb:2557+dcb:2900|COMPRIMIDO"), "30MG")["portaria_rule"];
         assert_eq!(low["status"], "indeterminate");
@@ -2612,7 +3964,7 @@ mod tests {
             &[],
             &[],
         )];
-        let groups = groups_of(&rows);
+        let groups = legacy_groups_of(&rows);
         assert_eq!(groups.len(), 1);
         let substances = groups[0]["substances"].as_array().unwrap();
         assert_eq!(substances.len(), 1);
@@ -2621,5 +3973,1194 @@ mod tests {
             serde_json::json!(["CLORIDRATO DE BUSPIRONA", "cloridrato de buspirona"])
         );
         assert_eq!(groups[0]["key"], "dcb:812|COMPRIMIDO");
+    }
+
+    // The layout of ADR 0007: doses, packages, offers, brands and the audit.
+
+    const PMC_KEYS: [&str; 26] = [
+        "without_taxes",
+        "icms_0",
+        "icms_12",
+        "icms_12_alc",
+        "icms_17",
+        "icms_17_alc",
+        "icms_17_5",
+        "icms_17_5_alc",
+        "icms_18",
+        "icms_18_alc",
+        "icms_19",
+        "icms_19_alc",
+        "icms_19_5",
+        "icms_19_5_alc",
+        "icms_20",
+        "icms_20_alc",
+        "icms_20_5",
+        "icms_20_5_alc",
+        "icms_21",
+        "icms_21_alc",
+        "icms_22",
+        "icms_22_alc",
+        "icms_22_5",
+        "icms_22_5_alc",
+        "icms_23",
+        "icms_23_alc",
+    ];
+
+    fn full_pmc(base: u64) -> Value {
+        Value::Object(
+            PMC_KEYS
+                .iter()
+                .enumerate()
+                .map(|(index, key)| ((*key).to_string(), Value::from(base + index as u64)))
+                .collect(),
+        )
+    }
+
+    fn offer(concentration: &str, form: &str, description: &str, hospital: Value) -> Value {
+        serde_json::json!({
+            "concentration": concentration,
+            "physical_form": form,
+            "registration_number": format!("RN {description}"),
+            "ean": format!("EAN {description}"),
+            "ggrem": format!("GGREM {description}"),
+            "description": description,
+            "expanded_description": format!("expanded {description}"),
+            "hospital_restricted": hospital,
+            "pmc": full_pmc(1_000),
+        })
+    }
+
+    /// A registration of `amoxicilina` (no Portaria list) with the given offers.
+    fn amoxicillin(
+        id: &str,
+        name: &str,
+        manufacturer: &str,
+        tarja: &[&str],
+        offers: Vec<Value>,
+    ) -> Value {
+        let mut row = medicine(id, name, "amoxicilina", &["COMPRIMIDO"], &[], &[], &[], &[]);
+        row["manufacturer"] = manufacturer.into();
+        row["tarja"] = tarja.into();
+        row["presentations"] = offers.into();
+        row
+    }
+
+    fn tablet_offer(description: &str, hospital: Value) -> Value {
+        offer("500 MG", "Comprimido", description, hospital)
+    }
+
+    fn packages_of<'a>(groups: &'a [Value], dose: &str) -> &'a Vec<Value> {
+        let group = group(groups, "dcb:100|COMPRIMIDO");
+        group["doses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["concentration_key"] == dose)
+            .unwrap_or_else(|| panic!("no dose {dose}"))["packages"]
+            .as_array()
+            .unwrap()
+    }
+
+    fn package_keys(packages: &[Value]) -> Vec<&str> {
+        packages
+            .iter()
+            .map(|package| package["key"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn offers_of_a_dose_are_grouped_by_total_units() {
+        let groups = groups_of(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB A",
+                &["Vermelha"],
+                vec![
+                    tablet_offer("500 MG COM CT BL AL PLAS X 30", false.into()),
+                    tablet_offer("500 MG COM CT 2 BL AL PLAS X 15", false.into()),
+                    tablet_offer("500 MG COM CT BL AL PLAS X 60", false.into()),
+                ],
+            ),
+            amoxicillin(
+                "registration:b",
+                "B",
+                "LAB B",
+                &[],
+                vec![tablet_offer(
+                    "500 MG COM CX BL AL PLAS OPC X 30",
+                    false.into(),
+                )],
+            ),
+        ]);
+        let packages = packages_of(&groups, "500MG");
+        assert_eq!(package_keys(packages), ["30UN", "60UN"]);
+        let thirty = &packages[0];
+        // A package in units is its total, whichever way the description counts it.
+        assert_eq!(thirty["containers"], 1);
+        assert_eq!(thirty["quantity"], 30);
+        assert_eq!(thirty["unit"], "unidade");
+        assert_eq!(thirty["total"], 30);
+        assert_eq!(thirty["label"], "30 unidades");
+        assert_eq!(thirty["hospital_restricted"], false);
+        assert_eq!(thirty["offers"].as_array().unwrap().len(), 3);
+        assert_eq!(packages[1]["offers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn liquid_packages_keep_containers_apart() {
+        let solution =
+            |description: &str| offer("5 MG/ML", "Solução Injetável", description, false.into());
+        let mut row = amoxicillin(
+            "registration:s",
+            "S",
+            "LAB S",
+            &[],
+            vec![
+                solution("5 MG/ML SOL INJ CT 4 SER PREENC VD TRANS X 0,5 ML + 4 CAN APLIC"),
+                solution("5 MG/ML SOL INJ CT 4 FA VD TRANS X 0,5 ML"),
+                solution("5 MG/ML SOL INJ CT FA VD TRANS X 2 ML"),
+                solution("5 MG/ML SOL INJ CT FA VD TRANS X 0,5 ML"),
+            ],
+        );
+        row["physical_forms"] = serde_json::json!(["SOLUCAO INJETAVEL"]);
+        let groups = groups_of(&[row]);
+        let group = group(&groups, "dcb:100|SOLUCAO INJETAVEL");
+        let packages = group["doses"][0]["packages"].as_array().unwrap();
+        // Seringa preenchida and frasco-ampola with the same quantity share a package.
+        // By total and then by containers: 2 mL in one container comes before 4 x 0,5 mL.
+        assert_eq!(package_keys(packages), ["1X0,5ML", "1X2ML", "4X0,5ML"]);
+        assert_eq!(packages[2]["offers"].as_array().unwrap().len(), 2);
+        assert_eq!(packages[2]["label"], "4 × 0,5 mL");
+        assert_eq!(packages[2]["quantity"], serde_json::json!(0.5));
+        assert_eq!(packages[2]["total"], 2);
+        assert_eq!(packages[2]["unit"], "mL");
+        assert_eq!(packages[1]["label"], "2 mL");
+        assert_eq!(group["form_label"], "Solução Injetável");
+    }
+
+    #[test]
+    fn hospital_and_retail_offers_never_share_a_package() {
+        let groups = groups_of(&[amoxicillin(
+            "registration:a",
+            "A",
+            "LAB A",
+            &[],
+            vec![
+                tablet_offer("500 MG COM CX BL X 60", Value::Null),
+                tablet_offer("500 MG COM CX BL X 60", true.into()),
+                tablet_offer("500 MG COM CT BL X 60", false.into()),
+            ],
+        )]);
+        let packages = packages_of(&groups, "500MG");
+        assert_eq!(
+            package_keys(packages),
+            ["60UN", "60UN|HOSPITALAR", "60UN|HOSPITALAR DESCONHECIDO"]
+        );
+        let flags = packages
+            .iter()
+            .map(|package| package["hospital_restricted"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(flags, [Value::Bool(false), Value::Bool(true), Value::Null]);
+        // The label is the same; the key and the flag tell them apart.
+        assert_eq!(packages[0]["label"], packages[1]["label"]);
+    }
+
+    #[test]
+    fn offers_without_a_number_form_their_own_package() {
+        let groups = groups_of(&[amoxicillin(
+            "registration:a",
+            "A",
+            "LAB A",
+            &[],
+            vec![
+                tablet_offer("500 MG COM CT FA VD TRANS", false.into()),
+                tablet_offer("500 MG COM CT BL X 28 +14 + 42", false.into()),
+                tablet_offer("500 MG COM CT BL X 10", false.into()),
+                tablet_offer("500 MG COM CX FA VD", true.into()),
+            ],
+        )]);
+        let packages = packages_of(&groups, "500MG");
+        assert_eq!(
+            package_keys(packages),
+            ["10UN", "SEM QUANTIDADE", "SEM QUANTIDADE|HOSPITALAR"]
+        );
+        let unread = &packages[1];
+        for field in ["containers", "quantity", "unit", "total", "label"] {
+            assert_eq!(unread[field], Value::Null, "{field}");
+        }
+        assert_eq!(unread["hospital_restricted"], false);
+        assert_eq!(unread["offers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn packages_are_ordered_by_unit_total_and_hospital_flag() {
+        let spray = |description: &str| offer("500 MG", "Comprimido", description, false.into());
+        let row = amoxicillin(
+            "registration:a",
+            "A",
+            "LAB A",
+            &[],
+            vec![
+                tablet_offer("500 MG SOL CT FR X 120 ML", false.into()),
+                tablet_offer("500 MG COM CT BL X 100", true.into()),
+                tablet_offer("500 MG COM CT BL X 100", false.into()),
+                tablet_offer("500 MG COM CT BL X 20", false.into()),
+                tablet_offer("500 MG SOL CT 2 FR X 60 ML", false.into()),
+                tablet_offer("500 MG SOL CT FR X 60 ML", false.into()),
+                tablet_offer("500 MG SOL CT FR X 1,5 L", false.into()),
+                tablet_offer("500 MG PO CT FR X 30 G", false.into()),
+                spray("500 MG SPRAY CT FR X 200 JATOS"),
+                spray("500 MG SPRAY CT FR X 120 DOSES"),
+                tablet_offer("500 MG COM CT FA VD", false.into()),
+            ],
+        );
+        let groups = groups_of(&[row]);
+        let packages = packages_of(&groups, "500MG");
+        assert_eq!(
+            package_keys(packages),
+            [
+                "20UN",
+                "100UN",
+                "100UN|HOSPITALAR",
+                "1X60ML",
+                "1X120ML",
+                "2X60ML",
+                "1X1,5L",
+                "1X30G",
+                "1X120DOSE",
+                "1X200JATO",
+                "SEM QUANTIDADE"
+            ]
+        );
+    }
+
+    #[test]
+    fn offers_carry_brand_and_manufacturer_and_the_whole_pmc() {
+        let groups = groups_of(&[amoxicillin(
+            "registration:a",
+            "Marca A",
+            "LAB A S/A",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        )]);
+        let offer = &packages_of(&groups, "500MG")[0]["offers"][0];
+        assert_eq!(offer["registration"], "registration:a");
+        assert_eq!(offer["brand"], "Marca A");
+        assert_eq!(offer["manufacturer"], "LAB A S/A");
+        assert_eq!(offer["registration_number"], "RN 500 MG COM CT BL X 30");
+        assert_eq!(offer["ean"], "EAN 500 MG COM CT BL X 30");
+        assert_eq!(offer["ggrem"], "GGREM 500 MG COM CT BL X 30");
+        assert_eq!(offer["description"], "500 MG COM CT BL X 30");
+        assert_eq!(
+            offer["expanded_description"],
+            "expanded 500 MG COM CT BL X 30"
+        );
+        assert_eq!(offer["physical_form"], "Comprimido");
+        assert_eq!(offer["hospital_restricted"], false);
+        assert_eq!(offer["pmc"], full_pmc(1_000));
+        assert_eq!(offer["pmc"].as_object().unwrap().len(), 26);
+    }
+
+    #[test]
+    fn brands_list_the_doses_and_packages_they_offer() {
+        let both = |concentration: &str, description: &str| {
+            offer(concentration, "Comprimido", description, false.into())
+        };
+        let groups = groups_of(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB A",
+                &[],
+                vec![
+                    both("250 MG", "250 MG COM CT BL X 10"),
+                    both("500 MG", "500 MG COM CT BL X 30"),
+                    both("500 MG", "500 MG COM CT BL X 60"),
+                ],
+            ),
+            amoxicillin(
+                "registration:b",
+                "B",
+                "LAB B",
+                &[],
+                vec![both("500 MG", "500 MG COM CT BL X 30")],
+            ),
+            amoxicillin("registration:c", "C", "LAB C", &[], vec![]),
+        ]);
+        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        let brand = |id: &str| -> &Value {
+            group["brands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|brand| brand["source_identifier"] == id)
+                .unwrap()
+        };
+        let a = brand("registration:a")["doses"].as_array().unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0]["concentration_key"], "250MG");
+        assert_eq!(a[0]["packages"], serde_json::json!(["10UN"]));
+        assert_eq!(a[1]["concentration_key"], "500MG");
+        assert_eq!(a[1]["packages"], serde_json::json!(["30UN", "60UN"]));
+        let b = brand("registration:b")["doses"].as_array().unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["packages"], serde_json::json!(["30UN"]));
+        // A brand without an offer has no doses, and the group is still its own.
+        assert_eq!(brand("registration:c")["doses"], serde_json::json!([]));
+        assert_eq!(
+            group["doses"][1]["registrations"],
+            serde_json::json!(["registration:a", "registration:b"])
+        );
+    }
+
+    #[test]
+    fn a_by_presentation_brand_gets_the_dose_rule_in_each_dose() {
+        let groups = groups_of(&tramadol_rows());
+        let capsule = group(&groups, "dcb:3980|CAPSULA DURA");
+        let brand = capsule["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|brand| brand["source_identifier"] == "registration:t1")
+            .unwrap();
+        // The brand has no declared type: under a dose rule it is decided by dose.
+        assert_eq!(brand["sncr_suggestion"]["status"], "by_presentation");
+        let doses = brand["doses"].as_array().unwrap();
+        assert!(!doses.is_empty());
+        for dose in doses {
+            let audited = capsule["audit"]["doses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|audited| audited["concentration_key"] == dose["concentration_key"])
+                .unwrap();
+            let rule = &audited["portaria_rule"];
+            assert_ne!(dose["sncr_suggestion"]["status"], "by_presentation");
+            assert_eq!(dose["sncr_suggestion"]["status"], rule["status"]);
+            assert_eq!(dose["sncr_suggestion"]["types"], rule["types"]);
+            assert_eq!(dose["sncr_suggestion"]["basis"], "portaria_344_dose");
+            assert!(dose["sncr_suggestion"].get("rules").is_none());
+        }
+    }
+
+    #[test]
+    fn a_brand_with_a_declared_type_keeps_it_in_every_dose() {
+        let groups = groups_of(&escitalopram_rows());
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        let a = tablet["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|brand| brand["source_identifier"] == "registration:a")
+            .unwrap();
+        assert_eq!(a["sncr_suggestion"]["basis"], "registration");
+        let doses = a["doses"].as_array().unwrap();
+        assert_eq!(doses.len(), 2);
+        for dose in doses {
+            assert_eq!(dose["sncr_suggestion"], a["sncr_suggestion"]);
+        }
+    }
+
+    #[test]
+    fn summary_lists_manufacturers_doses_and_tarjas() {
+        let groups = groups_of(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB B",
+                &["Vermelha"],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            ),
+            amoxicillin(
+                "registration:b",
+                "B",
+                "LAB A",
+                &["Vermelha", "Preta"],
+                vec![offer(
+                    "250 MG",
+                    "Comprimido",
+                    "250 MG COM CT BL X 30",
+                    false.into(),
+                )],
+            ),
+            amoxicillin(
+                "registration:c",
+                "C",
+                "LAB A",
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            ),
+        ]);
+        let summary = &group(&groups, "dcb:100|COMPRIMIDO")["summary"];
+        assert_eq!(
+            summary["manufacturers"],
+            serde_json::json!(["LAB A", "LAB B"])
+        );
+        assert_eq!(summary["doses"], serde_json::json!(["250 MG", "500 MG"]));
+        assert_eq!(summary["tarjas"], serde_json::json!(["Preta", "Vermelha"]));
+        assert_eq!(summary["sncr_suggestion"]["status"], "none");
+        assert!(summary["sncr_suggestion"].get("votes").is_none());
+        // A group without offers has no doses and, with no tarja, an empty list.
+        let groups = groups_of(&[amoxicillin("registration:d", "D", "LAB D", &[], vec![])]);
+        let empty = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(empty["summary"]["doses"], serde_json::json!([]));
+        assert_eq!(empty["summary"]["tarjas"], serde_json::json!([]));
+        assert_eq!(empty["doses"], serde_json::json!([]));
+    }
+
+    /// A registration with the given number of distinct values in each multivalued
+    /// field the grouping copies.
+    fn with_values(id: &str, field: &str, count: usize) -> Value {
+        let mut row = amoxicillin(
+            id,
+            "A",
+            "LAB",
+            &[],
+            vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+        );
+        row[field] = (0..count)
+            .map(|number| format!("{field}-{number}"))
+            .collect::<Vec<_>>()
+            .into();
+        row
+    }
+
+    #[test]
+    fn a_registration_with_more_distinct_values_than_the_cap_in_a_multivalued_field_refuses_the_catalog()
+     {
+        for (field, cap) in [
+            ("physical_forms", MAX_FORMS),
+            ("therapeutic_classes", MAX_CLASSES),
+            ("regulatory_restrictions", MAX_RESTRICTIONS),
+            ("tarja", MAX_TARJAS),
+        ] {
+            // Exactly the cap passes; one more refuses, naming field, registration,
+            // count and cap, and never printing a value.
+            assert_eq!(
+                build_error_of(&[with_values("registration:big", field, cap)]),
+                None,
+                "{field}"
+            );
+            let error = build_error_of(&[with_values("registration:big", field, cap + 1)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains("registration:big"), "{error}");
+            assert!(
+                error.contains(&format!("{} valores distintos", cap + 1)),
+                "{error}"
+            );
+            assert!(error.contains(&format!("teto de {cap}")), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            assert!(!error.contains(&format!("{field}-0")), "{error}");
+            assert!(error.len() < 400, "{error}");
+        }
+    }
+
+    /// A registration whose `active_ingredients` is the given text.
+    fn with_ingredients(id: &str, ingredients: &str) -> Value {
+        let mut row = with_values(id, "tarja", 1);
+        row["active_ingredients"] = ingredients.into();
+        row
+    }
+
+    #[test]
+    fn a_registration_with_more_distinct_substances_than_the_cap_refuses_the_catalog() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|number| format!("SUBSTANCIA {number}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        // Exactly the cap passes; one more refuses, naming the registration, the
+        // count and the cap, and never printing a name.
+        assert_eq!(
+            build_error_of(&[with_ingredients("registration:big", &names(MAX_SUBSTANCES))]),
+            None
+        );
+        let error = build_error_of(&[with_ingredients(
+            "registration:big",
+            &names(MAX_SUBSTANCES + 1),
+        )])
+        .unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(error.contains(" 1 registro com"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
+        assert!(
+            error.contains(&format!("{} substâncias distintas", MAX_SUBSTANCES + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {MAX_SUBSTANCES}")),
+            "{error}"
+        );
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(!error.contains("SUBSTANCIA 0"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        // The same name repeated many times is one substance.
+        let repeated = vec!["SUBSTANCIA"; 4 * MAX_SUBSTANCES].join(", ");
+        assert_eq!(
+            build_error_of(&[with_ingredients("registration:same", &repeated)]),
+            None
+        );
+    }
+
+    #[test]
+    fn active_ingredients_over_sixteen_kib_refuse_the_catalog() {
+        // One substance with a long name: exactly 16 KiB passes, one byte more refuses.
+        assert_eq!(
+            build_error_of(&[with_ingredients(
+                "registration:long",
+                &"S".repeat(MAX_INGREDIENTS_BYTES)
+            )]),
+            None
+        );
+        let error = build_error_of(&[with_ingredients(
+            "registration:long",
+            &"S".repeat(MAX_INGREDIENTS_BYTES + 1),
+        )])
+        .unwrap();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(error.contains("registration:long"), "{error}");
+        assert!(
+            error.contains(&format!("{} bytes", MAX_INGREDIENTS_BYTES + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {MAX_INGREDIENTS_BYTES}")),
+            "{error}"
+        );
+        assert!(error.contains("ADR 0007"), "{error}");
+        assert!(!error.contains("SSSS"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        // Bytes, not characters: 8 KiB of two-byte letters is 16 KiB.
+        assert_eq!(
+            build_error_of(&[with_ingredients(
+                "registration:accent",
+                &"é".repeat(MAX_INGREDIENTS_BYTES / 2)
+            )]),
+            None
+        );
+        assert!(
+            build_error_of(&[with_ingredients(
+                "registration:accent",
+                &"é".repeat(MAX_INGREDIENTS_BYTES / 2 + 1)
+            )])
+            .is_some()
+        );
+        // The same name repeated is one substance, but it still has the bytes.
+        let repeated = vec!["SUBSTANCIA"; MAX_INGREDIENTS_BYTES / 4].join(", ");
+        assert!(repeated.len() > MAX_INGREDIENTS_BYTES);
+        assert!(build_error_of(&[with_ingredients("registration:rep", &repeated)]).is_some());
+    }
+
+    #[test]
+    fn the_cap_counts_distinct_values_and_the_catalog_refuses_before_any_group_is_built() {
+        // The same value repeated many times is one value.
+        let mut row = with_values("registration:same", "physical_forms", 1);
+        row["physical_forms"] = vec!["COMPRIMIDO"; 10 * MAX_FORMS].into();
+        assert_eq!(build_error_of(&[row]), None);
+        // Several registrations over a cap are counted, with the first one named.
+        let error = build_error_of(&[
+            with_values("registration:a", "tarja", MAX_TARJAS + 1),
+            with_values("registration:b", "physical_forms", MAX_FORMS + 1),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo tarja"), "{error}");
+    }
+
+    #[test]
+    fn a_value_over_one_kib_in_a_multivalued_field_refuses_the_catalog() {
+        for field in [
+            "physical_forms",
+            "therapeutic_classes",
+            "regulatory_restrictions",
+            "tarja",
+        ] {
+            let with_value = |id: &str, value: &str| {
+                let mut row = with_values(id, field, 2);
+                row[field][1] = value.into();
+                row
+            };
+            // Exactly 1 KiB passes; one byte more refuses, naming field,
+            // registration and size, and never printing the value.
+            let at_limit = "V".repeat(MAX_VALUE_BYTES);
+            assert_eq!(
+                build_error_of(&[with_value("registration:big", &at_limit)]),
+                None,
+                "{field}"
+            );
+            let over = "V".repeat(MAX_VALUE_BYTES + 1);
+            let error = build_error_of(&[with_value("registration:big", &over)]).unwrap();
+            assert!(
+                error.starts_with("Medicamentos clínicos recusados: "),
+                "{error}"
+            );
+            assert!(error.contains(&format!("campo {field}")), "{error}");
+            assert!(error.contains(" 1 registro com"), "{error}");
+            assert!(error.contains("registration:big"), "{error}");
+            assert!(error.contains("1025 bytes"), "{error}");
+            assert!(error.contains("teto de 1024 bytes"), "{error}");
+            assert!(error.contains("ADR 0007"), "{error}");
+            assert!(!error.contains("VVVV"), "{error}");
+            assert!(error.len() < 400, "{error}");
+            // The limit counts bytes (UTF-8), not characters.
+            let accented = "é".repeat(MAX_VALUE_BYTES / 2 + 1);
+            assert!(accented.chars().count() < MAX_VALUE_BYTES);
+            let error = build_error_of(&[with_value("registration:big", &accented)]).unwrap();
+            assert!(error.contains("1026 bytes"), "{error}");
+            let accented = "é".repeat(MAX_VALUE_BYTES / 2);
+            assert_eq!(
+                build_error_of(&[with_value("registration:big", &accented)]),
+                None
+            );
+        }
+        // Every registration over the limit is counted, with the first one named.
+        let big = |id: &str, field: &str| {
+            let mut row = with_values(id, field, 1);
+            row[field][0] = "V".repeat(MAX_VALUE_BYTES + 1).into();
+            row
+        };
+        let error = build_error_of(&[
+            big("registration:a", "tarja"),
+            big("registration:b", "physical_forms"),
+        ])
+        .unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+        assert!(error.contains("registration:a"), "{error}");
+        assert!(error.contains("campo tarja"), "{error}");
+    }
+
+    #[test]
+    fn a_control_character_in_the_brand_or_the_manufacturer_refuses_the_catalog() {
+        let row = |name: &str, manufacturer: &str| {
+            amoxicillin(
+                "registration:ctl",
+                name,
+                manufacturer,
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            )
+        };
+        // Characters that are not controls pass: spaces, a no-break space, accents,
+        // a zero-width joiner and an emoji.
+        assert_eq!(
+            build_error_of(&[row("Ação\u{a0}Forte\u{200d} \u{1f48a}", "LAB  S/A")]),
+            None
+        );
+        // Every character of the Unicode category Cc refuses, in either field: C0
+        // (tab, line feed, the escape), DEL and C1.
+        for control in [
+            '\u{1}', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{9f}',
+        ] {
+            for (name, manufacturer, field) in [
+                (format!("A{control}B"), "LAB".to_string(), "name"),
+                ("A".to_string(), format!("{control}LAB"), "manufacturer"),
+            ] {
+                let error = build_error_of(&[row(&name, &manufacturer)]).unwrap();
+                assert!(
+                    error.starts_with("Medicamentos clínicos recusados: "),
+                    "{error}"
+                );
+                assert!(error.contains("caractere de controle"), "{error}");
+                assert!(error.contains(&format!("campo {field}")), "{error}");
+                assert!(error.contains(" 1 registro com"), "{error}");
+                assert!(error.contains("registration:ctl"), "{error}");
+                assert!(error.contains("ADR 0007"), "{error}");
+                // The text is never printed.
+                assert!(!error.contains(control), "{error:?}");
+                assert!(error.len() < 400, "{error}");
+            }
+        }
+        // Every registration with a control character is counted.
+        let error = build_error_of(&[row("A\u{1}", "LAB"), row("A", "L\u{2}")]).unwrap();
+        assert!(error.contains(" 2 registros com"), "{error}");
+    }
+
+    #[test]
+    fn an_output_over_the_global_cap_refuses_the_catalog_while_the_groups_are_generated() {
+        let rules = load_rules(repository_root()).unwrap();
+        let inputs = escitalopram_rows()
+            .iter()
+            .filter_map(project)
+            .collect::<Vec<_>>();
+        let built = build(&inputs, &dcb(), &classifier(), &rules).unwrap();
+        let count = built.groups.len();
+        assert!(count > 1);
+        // What the batch writer writes for these groups, taken from really
+        // serializing them: "[\n" and "\n]" are the only bytes the cap does not count.
+        let written = serde_json::to_vec_pretty(&built.groups).unwrap().len() - 2;
+        assert_eq!(built.summary.output_bytes, written);
+        assert!(
+            built
+                .summary
+                .log_line()
+                .contains(&format!("saída de {written} bytes"))
+        );
+        let build_capped = |cap: usize| build_with_cap(&inputs, &dcb(), &classifier(), &rules, cap);
+        // The size itself passes.
+        assert_eq!(build_capped(written).unwrap().groups.len(), count);
+        // One byte less refuses at the last group, with the cap, the bytes reached,
+        // the group and its identifier, and no value of the source.
+        let error = build_capped(written - 1).err().unwrap().to_string();
+        assert!(
+            error.starts_with("Medicamentos clínicos recusados: "),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("teto de {} bytes", written - 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("grupo {count} de {count}")),
+            "{error}"
+        );
+        assert!(error.contains(&built.groups[count - 1]["id"].as_str().unwrap().to_string()));
+        assert!(!error.contains("ESCITA"), "{error}");
+        // A cap that the first group already passes stops there, before the others
+        // are generated (the memory stays under the cap, plus one group).
+        let error = build_capped(1).err().unwrap().to_string();
+        assert!(error.contains(&format!("grupo 1 de {count}")), "{error}");
+    }
+
+    fn build_error_of(rows: &[Value]) -> Option<String> {
+        let rules = load_rules(repository_root()).unwrap();
+        let inputs = rows.iter().filter_map(project).collect::<Vec<_>>();
+        build(&inputs, &dcb(), &classifier(), &rules)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_brand_or_manufacturer_name_over_one_kib_refuses_the_catalog_naming_field_registration_and_size()
+     {
+        let row = |name: &str, manufacturer: &str| {
+            amoxicillin(
+                "registration:big",
+                name,
+                manufacturer,
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            )
+        };
+        // Exactly 1 KiB passes, in either field.
+        let at_limit = "N".repeat(MAX_NAME_BYTES);
+        assert_eq!(build_error_of(&[row(&at_limit, "LAB")]), None);
+        assert_eq!(build_error_of(&[row("A", &at_limit)]), None);
+        // One byte more refuses, and the message names the field, the registration
+        // and the size, never the whole value.
+        let over = "N".repeat(MAX_NAME_BYTES + 1);
+        let error = build_error_of(&[row(&over, "LAB")]).unwrap();
+        assert!(error.contains("campo name"), "{error}");
+        assert!(error.contains(" 1 registro com"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
+        assert!(error.contains("1025"), "{error}");
+        assert!(error.contains("1024"), "{error}");
+        assert!(error.len() < 400, "{error}");
+        let error = build_error_of(&[row("A", &over)]).unwrap();
+        assert!(error.contains("campo manufacturer"), "{error}");
+        assert!(error.contains("1025"), "{error}");
+        // The limit counts bytes (UTF-8), not characters: 513 two-byte letters are 1026 bytes.
+        let accented = "é".repeat(MAX_NAME_BYTES / 2 + 1);
+        assert!(accented.chars().count() < MAX_NAME_BYTES);
+        let error = build_error_of(&[row(&accented, "LAB")]).unwrap();
+        assert!(error.contains("1026"), "{error}");
+        assert_eq!(
+            build_error_of(&[row(&"é".repeat(MAX_NAME_BYTES / 2), "LAB")]),
+            None
+        );
+        // Every registration over the limit is counted, with the first one named.
+        let other = {
+            let mut row = row("A", "LAB");
+            row["source_identifier"] = "registration:other".into();
+            row["manufacturer"] = over.clone().into();
+            row
+        };
+        let error = build_error_of(&[row(&over, "LAB"), other]).unwrap();
+        assert!(error.contains("2 registros"), "{error}");
+        assert!(error.contains("registration:big"), "{error}");
+    }
+
+    #[test]
+    fn summary_manufacturers_are_only_those_of_the_brands_with_an_offer() {
+        let groups = groups_of(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB WITH OFFER",
+                &[],
+                vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
+            ),
+            // A brand without any presentation in the group: it stays in `brands[]`
+            // with no doses, but its manufacturer offers nothing to prescribe.
+            amoxicillin("registration:b", "B", "LAB WITHOUT OFFER", &[], vec![]),
+        ]);
+        let only = group(&groups, "dcb:100|COMPRIMIDO");
+        assert_eq!(
+            only["summary"]["manufacturers"],
+            serde_json::json!(["LAB WITH OFFER"])
+        );
+        let brands = only["brands"].as_array().unwrap();
+        assert_eq!(brands.len(), 2);
+        let without = brands
+            .iter()
+            .find(|brand| brand["source_identifier"] == "registration:b")
+            .unwrap();
+        assert_eq!(without["manufacturer"], "LAB WITHOUT OFFER");
+        assert_eq!(without["doses"], serde_json::json!([]));
+        // The manufacturers of the offers are the manufacturers of the summary.
+        let offered = only["doses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|dose| dose["packages"].as_array().unwrap())
+            .flat_map(|package| package["offers"].as_array().unwrap())
+            .map(|offer| offer["manufacturer"].as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        let published = only["summary"]["manufacturers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(published, offered);
+        // A group without offers has no manufacturers either.
+        let groups = groups_of(&[amoxicillin("registration:c", "C", "LAB C", &[], vec![])]);
+        assert_eq!(
+            group(&groups, "dcb:100|COMPRIMIDO")["summary"]["manufacturers"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn form_label_prefers_the_mixed_case_text_then_frequency_then_order() {
+        // Canonical `COMPRIMIDO` has three texts: `COMPRIMIDO SIMPLES` and `COMPRIMIDO`
+        // in capitals (the most frequent), and two mixed-case spellings that tie.
+        let mut rows = vec![
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB",
+                &[],
+                vec![
+                    offer(
+                        "500 MG",
+                        "COMPRIMIDO",
+                        "500 MG COM CT BL X 30",
+                        false.into(),
+                    ),
+                    offer(
+                        "500 MG",
+                        "COMPRIMIDO",
+                        "500 MG COM CT BL X 60",
+                        false.into(),
+                    ),
+                    offer(
+                        "500 MG",
+                        "Comprimido Simples",
+                        "500 MG COM CT BL X 10",
+                        false.into(),
+                    ),
+                    offer(
+                        "500 MG",
+                        "comprimido",
+                        "500 MG COM CT BL X 20",
+                        false.into(),
+                    ),
+                ],
+            ),
+            amoxicillin("registration:b", "B", "LAB", &[], vec![]),
+        ];
+        rows[0]["physical_forms"] = serde_json::json!(["COMPRIMIDO"]);
+        rows[1]["physical_forms"] = serde_json::json!(["COMPRIMIDO", "Comprimido Simples"]);
+        let groups = groups_of(&rows);
+        // Mixed case wins over the more frequent capitals; between the two mixed
+        // spellings `Comprimido Simples` (2) beats `comprimido` (1).
+        assert_eq!(
+            group(&groups, "dcb:100|COMPRIMIDO")["form_label"],
+            "Comprimido Simples"
+        );
+        // The same count falls to the order of the text (`C` comes before `c`).
+        rows[0]["presentations"][2]["physical_form"] = "Comprimido".into();
+        let groups = groups_of(&rows);
+        assert_eq!(
+            group(&groups, "dcb:100|COMPRIMIDO")["form_label"],
+            "Comprimido"
+        );
+    }
+
+    /// One registration whose offers carry the given form texts, one offer per text.
+    fn forms_rows(texts: &[&str]) -> Vec<Value> {
+        let offers = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                offer(
+                    "500 MG",
+                    text,
+                    &format!("500 MG SOL INJ CT FA X {}", index + 1),
+                    false.into(),
+                )
+            })
+            .collect();
+        vec![amoxicillin("registration:a", "A", "LAB", &[], offers)]
+    }
+
+    #[test]
+    fn form_label_prefers_the_spelled_out_variant_of_an_abbreviated_text_even_when_less_frequent() {
+        // `p/` is the more frequent text (3 against 1), but the catalog has the same
+        // form spelled out: the label is the spelled-out one, a text of the source.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução para Infusão"
+        );
+        // Among several spelled-out spellings the most frequent one wins, as before,
+        // and the case of the text does not matter for the match.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução Para Infusão",
+            "Solução Para Infusão",
+            "Solução para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução Para Infusão"
+        );
+    }
+
+    #[test]
+    fn form_label_keeps_the_abbreviation_when_the_catalog_has_no_spelled_out_variant() {
+        // Only `p/` exists: it stays as it came, nothing is expanded.
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "Solução p/ Infusão"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
+        );
+        // Another text of the same canonical form that is not the spelled-out variant
+        // (`Simples` is ignored by the canonical form, but the words differ) is not a match.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Infusão",
+            "Solução p/ Infusão",
+            "Solução Simples para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
+        );
+        // Every abbreviation of the text must be spelled out: a text that still has a
+        // `p/` is not a spelled-out variant of one that has two.
+        let groups = groups_of(&forms_rows(&[
+            "Solução p/ Diluição p/ Infusão",
+            "Solução p/ Diluição p/ Infusão",
+            "Solução p/ Diluição para Infusão",
+        ]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA DILUICAO PARA INFUSAO")["form_label"],
+            "Solução p/ Diluição p/ Infusão"
+        );
+        // A tie of the two abbreviated spellings and no spelled-out text: unchanged rule.
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "Solução P/ Infusão"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução P/ Infusão"
+        );
+    }
+
+    #[test]
+    fn form_label_keeps_the_mixed_case_priority_over_a_spelled_out_text_in_capitals() {
+        let groups = groups_of(&forms_rows(&["Solução p/ Infusão", "SOLUÇÃO PARA INFUSÃO"]));
+        assert_eq!(
+            group(&groups, "dcb:100|SOLUCAO PARA INFUSAO")["form_label"],
+            "Solução p/ Infusão"
+        );
+    }
+
+    #[test]
+    fn form_label_is_the_uppercase_text_when_there_is_no_other_and_null_for_unknown_form() {
+        let mut row = amoxicillin(
+            "registration:a",
+            "A",
+            "LAB",
+            &[],
+            vec![offer(
+                "500 MG",
+                "PO INJETAVEL",
+                "500 MG PO CT FA X 1",
+                false.into(),
+            )],
+        );
+        row["physical_forms"] = serde_json::json!(["PO INJETAVEL"]);
+        let unknown = medicine(
+            "registration:u",
+            "U",
+            "amoxicilina",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let groups = groups_of(&[row, unknown]);
+        assert_eq!(
+            group(&groups, "dcb:100|PO INJETAVEL")["form_label"],
+            "PO INJETAVEL"
+        );
+        assert_eq!(
+            group(&groups, "dcb:100|NAO INFORMADA")["form_label"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn audit_holds_rules_votes_and_divergences_and_nothing_is_lost() {
+        for rows in [escitalopram_rows(), tramadol_rows()] {
+            for group in groups_of(&rows) {
+                let audit = &group["audit"];
+                assert!(audit["portaria_rule"].get("rules").is_some());
+                assert!(audit["sncr_suggestion"].get("rules").is_some());
+                assert!(audit["divergences"].get("has_divergence").is_some());
+                // The screen reads decisions only: no rules, votes or counts outside the audit.
+                for scope in [&group["summary"]["sncr_suggestion"]]
+                    .into_iter()
+                    .chain(
+                        group["doses"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|dose| &dose["sncr_suggestion"]),
+                    )
+                    .chain(
+                        group["brands"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|brand| &brand["sncr_suggestion"]),
+                    )
+                {
+                    for key in ["rules", "votes", "counts"] {
+                        assert!(scope.get(key).is_none(), "{key} outside the audit");
+                    }
+                }
+                // One audit entry per dose and per brand, in the same order.
+                let keys = |list: &Value, field: &str| -> Vec<Value> {
+                    list.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|entry| entry[field].clone())
+                        .collect()
+                };
+                assert_eq!(
+                    keys(&group["doses"], "concentration_key"),
+                    keys(&audit["doses"], "concentration_key")
+                );
+                assert_eq!(
+                    keys(&group["brands"], "source_identifier"),
+                    keys(&audit["brands"], "source_identifier")
+                );
+                for brand in audit["brands"].as_array().unwrap() {
+                    for field in [
+                        "declared_prescription_types",
+                        "sncr_prescription_types",
+                        "portaria_344_lists",
+                        "sncr_suggestion",
+                        "unassigned_presentations",
+                    ] {
+                        assert!(brand.get(field).is_some(), "{field}");
+                    }
+                }
+            }
+        }
+        // The votes of the escitalopram tablet are in the audit, with the counts.
+        let groups = groups_of(&escitalopram_rows());
+        let tablet = group(&groups, "dcb:3513|COMPRIMIDO REVESTIDO");
+        assert!(tablet["audit"]["sncr_suggestion"]["votes"].is_array());
+        assert!(tablet["audit"]["sncr_suggestion"]["counts"].is_object());
+        assert!(tablet["summary"]["sncr_suggestion"]["portaria_check"].is_object());
+    }
+
+    #[test]
+    fn group_ids_and_keys_do_not_change_with_the_layout() {
+        // The id and the key of the tirzepatide group in the output of `master` d95dca8.
+        assert_eq!(
+            group_id("dcb:12651|SOLUCAO INJETAVEL"),
+            "cm-1679be8ed55ced45"
+        );
+        assert_eq!(group_id("dcb:2300|COMPRIMIDO"), "cm-3a4a2199bfafe465");
+        for group in groups_of(&escitalopram_rows()) {
+            assert_eq!(group["id"], group_id(group["key"].as_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_counters_of_the_log_read_the_facts_and_the_packages() {
+        let built = build_with(&[
+            amoxicillin(
+                "registration:a",
+                "A",
+                "LAB",
+                &[],
+                vec![
+                    tablet_offer("500 MG COM CT BL X 30", false.into()),
+                    tablet_offer("500 MG COM CT BL X 60", true.into()),
+                    tablet_offer("500 MG COM CT FA VD", false.into()),
+                    tablet_offer("500 MG COM CT BL X 28 + 14", false.into()),
+                    tablet_offer("500 MG COM X 10", false.into()),
+                    tablet_offer("500 MG COM CT FA X 99999999999999 ML", false.into()),
+                ],
+            ),
+            medicine(
+                "registration:u",
+                "U",
+                "amoxicilina",
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+        ]);
+        let summary = &built.summary;
+        assert_eq!(summary.groups, 2);
+        // Every offer without a number goes to the one package of its hospital flag.
+        assert_eq!(summary.packages, 3);
+        assert_eq!(summary.offers_without_number, 4);
+        assert_eq!(summary.unread_no_number, 1);
+        assert_eq!(summary.unread_kit, 1);
+        assert_eq!(summary.unread_no_packaging, 1);
+        assert_eq!(summary.unread_overflow, 1);
+        assert_eq!(summary.groups_without_form_label, 1);
+        let line = summary.log_line();
+        assert!(line.contains("embalagens: 3"), "{line}");
+        assert!(line.contains("4 ofertas sem número"), "{line}");
+        assert!(line.contains("1 grupos sem form_label"), "{line}");
+        // The divergence counter reads the facts, not the published JSON.
+        let built = build_with(&escitalopram_rows());
+        let published = built
+            .groups
+            .iter()
+            .filter(|group| group["audit"]["divergences"]["has_divergence"] == true)
+            .count();
+        assert!(published > 0);
+        assert_eq!(built.summary.groups_with_divergence, published);
     }
 }

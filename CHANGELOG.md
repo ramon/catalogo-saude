@@ -39,22 +39,66 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Catálogo `clinical_medicines` (`--catalog clinical_medicines`), em
   `clinical-medicines/`, gerado na coleta completa como etapa `[4/9]`, depois
   de Portaria 344, Medicamentos e DCB. Agrupa os registros ativos por
-  substância DCB e forma farmacêutica, com apresentações por concentração,
-  registros vinculados (marca, fabricante, categoria), listas da Portaria 344,
-  tipo de receita SNCR sugerido e divergências. A sugestão segue primeiro o
-  tipo explícito do cadastro de cada registro, com a Portaria 344 como
-  desempate e reserva, e registra a base, os votos e o aviso quando o cadastro
-  difere da Portaria. As regras de grafia e de
-  forma ficam em `references/clinical_medicines.json`, que deve acompanhar o
-  executável; sem ele, só `clinical_medicines` falha. O `id` de um grupo muda
-  quando muda a sua `key` (por exemplo, com uma nova versão das regras). O
-  registro sem tipo declarado vota com a reserva da Portaria 344, inclusive a
-  opção "sem receita especial" (`[]`) quando a regra não atribui tipo SNCR. Só
-  números DCB formados por dígitos entram no casamento, e um número repetido
-  com nomes diferentes é conflito e não casa nenhuma substância. Em `presentations[].items[]`, o
-  campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê como
-  `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o preço é
-  o objeto `pmc`.
+  substância DCB e forma farmacêutica e organiza cada grupo para a tela de
+  prescrição (ADR 0007): `form_label` com o texto original da forma (com
+  acento; se o catálogo tem a forma por extenso, `para` no lugar de `p/`, vale
+  o texto por extenso), `summary` (fabricantes, doses, lista de tarjas e a sugestão de tipo
+  de receita), `doses[]` por concentração, `doses[].packages[]` (quantidade e
+  unidade lidas da descrição: unidades nos sólidos, volume nos líquidos, sem
+  número quando ilegível; `hospital_restricted` da coluna `RESTRIÇÃO
+  HOSPITALAR`), `packages[].offers[]` (marca, fabricante, EAN, GGREM e o `pmc`
+  de 26 alíquotas em centavos inteiros), `brands[]` (a marca, com as doses e as
+  embalagens que oferece) e `audit` (regra da Portaria, votos, contagens e
+  divergências). A sugestão de tipo de receita segue primeiro o tipo
+  explícito do cadastro de cada registro, com a Portaria 344 como desempate e
+  reserva. As regras de grafia, de forma e de embalagem ficam em
+  `references/clinical_medicines.json` (`schema_version` 2, com as tabelas
+  `package_containers` e `package_units`), que deve acompanhar o executável;
+  sem ele, só `clinical_medicines` falha. O `id` de um grupo muda quando muda
+  a sua `key` (por exemplo, com uma nova versão das regras); uma tabela de
+  embalagem nova muda as embalagens, não a `key`. O registro sem tipo
+  declarado vota com a reserva da Portaria 344, inclusive a opção "sem receita
+  especial" (`[]`) quando a regra não atribui tipo SNCR. Só números DCB
+  formados por dígitos entram no casamento, e um número repetido com nomes
+  diferentes é conflito e não casa nenhuma substância. A mesma dose escrita
+  `2.5 MG/ML` e `2,5 MG/ML` é uma dose só (um ponto antes de um ou dois
+  dígitos é decimal; o `0.` inicial de um número é sempre decimal: `0.333
+  MG/ML` é `0,333MG/ML`), e `5.000 UI` e `5000 UI` também (o ponto de milhar,
+  antes de exatamente três dígitos, sai da chave; quando o mesmo registro
+  escreve `17.602 G` e `17,602 G`, o ponto é decimal e a dose é uma só). Em
+  relação ao master `d95dca8`, 52 grupos têm doses com a chave mudada (60
+  doses só trocam a chave e 20 se fundem em outras, em 12 grupos; 5.192 doses
+  viram 5.172) e a ordem das doses muda em 7 grupos (`1000UI` ordena pelo
+  valor); `audit.doses[].source_concentrations` guarda os textos com que cada
+  dose foi escrita. `summary.manufacturers` traz só os fabricantes das ofertas
+  do grupo (a marca sem oferta fica em `brands[]` com `doses: []`). Marca
+  (`name`) e fabricante acima de 1 KiB recusam o catálogo `clinical_medicines`
+  (o maior real tem 173 e 118 bytes), com mensagem no log; o mesmo vale para
+  um registro com mais de 32 formas físicas, 16 classes terapêuticas, 48
+  restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3), para um
+  valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
+  bytes) e para um
+  caractere de controle em marca ou fabricante (nenhum real); depois de um
+  ponto lido como decimal ou de uma vírgula da fonte, os pontos seguintes da
+  chave ficam como vieram, com qualquer número de dígitos (`1.23.456MG` é
+  `1,23.456MG` e `1.5.25MG` é `1,5.25MG`; nenhuma dose real muda); a saída do
+  catálogo `clinical_medicines` tem no máximo 400 MB (a real tem 81,3 MB),
+  contados grupo a grupo durante a geração, e acima disso o catálogo é
+  recusado, sem lotes parciais e com mensagem no log (o teto limita os bytes de
+  saída, não a memória; o maior pico medido é 2,13 GiB com o catálogo aceito e
+  pelo menos 2,9 GiB até a recusa, contra 680 MiB da lista real; gravar lote
+  a lote baixaria o pico, mas quebraria a garantia "sem lote parcial", e essa
+  troca não foi feita); um registro com mais de 256 substâncias distintas ou
+  16 KiB em `active_ingredients` também recusa o catálogo (os maiores reais:
+  43 e 1.506 bytes); uma quantidade de
+  embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
+  `form_token_replacements` que não seja booleano é recusado. Em `doses[].packages[].offers[]`,
+  o campo `hospital_restricted` é booleano, copiado de `medicines` (que o lê
+  como `Sim`/`Não` da lista PMC da CMED; ver "Alterado (incompatível)"), e o
+  preço é o objeto `pmc`. A tabela de migração do formato do master
+  `d95dca8` (`presentations[]` → `doses[]`, `items[]` → `packages[].offers[]`,
+  `registrations[]` → `brands[]`, regra e votos → `audit`) está no README e no
+  ADR 0007; o catálogo ainda não saiu numa versão publicada.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -76,6 +120,19 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado (incompatível)
 
+- **`clinical_medicines` muda de formato do grupo (schema 2, ADR 0007).** Quem
+  lê o grupo do master `d95dca8` precisa trocar os campos: `presentations[]`
+  → `doses[]`; `presentations[].items[]` → `doses[].packages[].offers[]` (a
+  oferta perde `maximum_price` e ganha `pmc`, com 26 alíquotas em centavos
+  inteiros); `registrations[]` → `brands[]`; `sncr_suggestion` →
+  `summary.sncr_suggestion` (decisão) e `audit.sncr_suggestion` (regras e
+  votos); `portaria_rule` → `audit.portaria_rule`; `divergences` →
+  `audit.divergences`; `form_label` passa do texto em caixa de título sem
+  acento (`Solucao Injetavel`) ao texto original (`Solução Injetável`). `id`,
+  `key`, `name`, `form`, `substances` e `portaria_344_lists` não mudam. A
+  tabela campo a campo está no README ("Migração do formato") e no ADR 0007.
+  O grupo ainda não saiu em versão publicada, então a mudança não tem versão
+  própria: entra na versão em que o catálogo for publicado.
 - **`medicines` (e, por consequência, `clinical_medicines`) muda de formato**
   (ADR 0006). Próxima versão sugerida: 0.8.0 (SemVer 0.x: a quebra vai no
   minor); a versão é definida na preparação da release.
