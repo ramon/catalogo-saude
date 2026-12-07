@@ -486,8 +486,9 @@ enum Thousands {
 /// Reads the dots of a normalized concentration (decision 8):
 /// - after a digit and before one or two digits, a decimal separator: a comma
 ///   ("2.5MG/ML" is "2,5MG/ML"); the dots after it, up to the next character that
-///   is neither a digit nor a dot, are inside the fraction and keep the dot
-///   ("1.23.456MG" is "1,23.456MG");
+///   is neither a digit nor a dot, are inside the fraction and keep the dot, with
+///   any number of digits ("1.23.456MG" is "1,23.456MG", "1.5.25MG" is "1,5.25MG");
+///   the dots after a comma of the source are inside a fraction too ("1,5.25MG");
 /// - the dot of a number that starts with `0` ("0.333MG/ML" is "0,333MG/ML"): no
 ///   thousands group starts with zero, so it is a decimal whatever the digits
 ///   after it;
@@ -526,8 +527,11 @@ fn read_dots(text: &str, thousands: Thousands) -> String {
         let leading_zero = after_digit
             && characters[position - 1] == '0'
             && (position == 1 || !matches!(characters[position - 2], '0'..='9' | '.' | ','));
-        let decimal =
-            after_digit && (matches!(following, 1 | 2) || (leading_zero && following > 0));
+        // Inside a fraction a dot is never read again: `1.5.25` is `1,5.25`, not two
+        // decimals (the dots after a comma of the source are left as they came too).
+        let decimal = after_digit
+            && !in_fraction
+            && (matches!(following, 1 | 2) || (leading_zero && following > 0));
         let grouping = after_digit && !decimal && following == 3 && !in_fraction;
         match (decimal, grouping, thousands) {
             (true, _, _) | (_, true, Thousands::Decimal) => {
@@ -3365,6 +3369,11 @@ mod tests {
             ("0.0.250 MG", "0,0.250MG"),
             ("1.0.000 MG", "1,0.000MG"),
             ("0.5.000 MG", "0,5.000MG"),
+            // Whatever the digits after it, 1 or 2 included: `1.5.25` is not two decimals.
+            ("1.5.25MG", "1,5.25MG"),
+            ("1.5.2MG", "1,5.2MG"),
+            ("1,5.25MG", "1,5.25MG"),
+            ("0.5.25 MG", "0,5.25MG"),
             // A new number starts after a character that is not a digit or a dot.
             ("1.5 MG + 5.000 UI", "1,5MG+5000UI"),
             ("1.5/5.000 UI", "1,5/5000UI"),
