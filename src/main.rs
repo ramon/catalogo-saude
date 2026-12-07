@@ -78,6 +78,8 @@ enum Catalog {
     Dcb,
     #[value(name = "clinical_medicines")]
     ClinicalMedicines,
+    #[value(name = "clinical_notified_medicines")]
+    ClinicalNotifiedMedicines,
 }
 
 impl Catalog {
@@ -92,6 +94,7 @@ impl Catalog {
             Self::Biomarkers => "biomarkers",
             Self::Dcb => "dcb",
             Self::ClinicalMedicines => "clinical_medicines",
+            Self::ClinicalNotifiedMedicines => "clinical_notified_medicines",
         }
     }
 }
@@ -283,6 +286,49 @@ fn read_pmc_or_forget(
     }
 }
 
+/// What the medicines stage keeps for the two clinical stages (ADR 0001, 0008):
+/// the rows of the registered medicines with an ingredient (`clinical_medicines`)
+/// and those of the notified ones without it (`clinical_notified_medicines`).
+struct ClinicalInputs {
+    registered: Vec<Value>,
+    notified: clinical_notified::Projection,
+}
+
+/// The projection of the active items of `medicines` for the clinical stages.
+fn project_clinical_inputs(items: &[Value]) -> ClinicalInputs {
+    ClinicalInputs {
+        registered: items.iter().filter_map(clinical::project).collect(),
+        notified: clinical_notified::project_all(items),
+    }
+}
+
+/// Where a clinical stage gets the medicines when the medicines stage did not
+/// run (an isolated execution): the two sources and their normalization, kept
+/// for the other clinical consumer. `purpose` says what it is for in the log and
+/// `phase` names the timing; the data is the same for both consumers.
+#[allow(clippy::too_many_arguments)]
+fn load_clinical_inputs(
+    client: &reqwest::blocking::Client,
+    reuse_sources: bool,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+    project_root: &Path,
+    lists: &[Value],
+    purpose: &str,
+    phase: &str,
+) -> Result<ClinicalInputs, Box<dyn Error>> {
+    eprintln!("Medicamentos: obtenção para agrupamento dos {purpose}");
+    let phase_started = Instant::now();
+    let (consult, pmc) =
+        fetch_medicine_sources(client, reuse_sources, output, manifest, download_control)?;
+    let medicines = normalize_medicines(&consult, &pmc, project_root, lists)?;
+    drop((consult, pmc));
+    let inputs = project_clinical_inputs(&medicines.items);
+    record_phase(manifest, phase, phase_started);
+    Ok(inputs)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_started = Instant::now();
     let args = Args::parse();
@@ -327,15 +373,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog_errors: BTreeMap::new(),
     };
     let mut portaria: StageData<Vec<Value>> = StageData::NotRun;
-    // Kept only by a full collection, until the clinical medicines stage (ADR 0001).
-    let mut clinical_inputs: StageData<Vec<Value>> = StageData::NotRun;
+    // Kept only by a full collection, until the last clinical stage (ADR 0001, 0008).
+    let mut clinical_inputs: StageData<ClinicalInputs> = StageData::NotRun;
     let mut dcb_rows: StageData<Vec<Value>> = StageData::NotRun;
     run_catalog(
         Catalog::Portaria344,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[1/9] Portaria 344: obtenção e gravação das listas");
+            eprintln!("[1/10] Portaria 344: obtenção e gravação das listas");
             let rows = load_portaria_rows(
                 &client,
                 args.reuse_sources,
@@ -372,7 +418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/9] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
+            eprintln!("[2/10] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -399,15 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop((med_consult, med_pmc));
             // Only a full collection feeds the clinical medicines stage.
             let retain = args.catalog.is_none();
-            let projected = if retain {
-                medicines
-                    .items
-                    .iter()
-                    .filter_map(clinical::project)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
+            let projected = retain.then(|| project_clinical_inputs(&medicines.items));
             manifest.counts.insert(
                 "medicines".into(),
                 write_batches(
@@ -430,7 +468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             remove_stale_batches(&args.output.join("medicines"))?;
             record_phase(manifest, "normalize_and_write.medicines", phase_started);
             // Published last: the data is available only if the stage succeeded.
-            if retain {
+            if let Some(projected) = projected {
                 clinical_inputs = StageData::Ready(projected);
             }
             Ok(())
@@ -440,7 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clinical_inputs = StageData::Failed(error.clone());
     }
     run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/9] Denominações Comuns Brasileiras da Farmacopeia");
+        eprintln!("[3/10] Denominações Comuns Brasileiras da Farmacopeia");
         let project_root = reference_root()?;
         let legend = dcb::load_classification_legend(&project_root)?;
         let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
@@ -495,7 +533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[4/9] Medicamentos clínicos: agrupamento por substância DCB e forma");
+            eprintln!("[4/10] Medicamentos clínicos: agrupamento por substância DCB e forma");
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
             let rules = clinical::load_rules(&project_root).map_err(|error| {
@@ -519,29 +557,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             })?;
             let inputs = require_or_load(&mut clinical_inputs, Catalog::Medicines, || {
-                eprintln!("Medicamentos: obtenção para agrupamento dos medicamentos clínicos");
-                let phase_started = Instant::now();
-                let (consult, pmc) = fetch_medicine_sources(
+                load_clinical_inputs(
                     &client,
                     args.reuse_sources,
                     &args.output,
                     manifest,
                     &mut download_control,
-                )?;
-                let medicines = normalize_medicines(&consult, &pmc, &project_root, lists)?;
-                drop((consult, pmc));
-                let projected = medicines
-                    .items
-                    .iter()
-                    .filter_map(clinical::project)
-                    .collect::<Vec<_>>();
-                record_phase(manifest, "load.clinical_medicines_inputs", phase_started);
-                Ok(projected)
+                    &project_root,
+                    lists,
+                    "medicamentos clínicos",
+                    "load.clinical_medicines_inputs",
+                )
             })
             .map_err(|error| {
                 format!("Medicamentos indisponíveis para os medicamentos clínicos: {error}")
             })?;
-            if inputs.is_empty() {
+            if inputs.registered.is_empty() {
                 return Err("Nenhum medicamento ativo com princípio ativo para agrupar".into());
             }
             let classifier = PortariaClassifier::new(lists);
@@ -561,7 +592,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|error| format!("DCB indisponível para os medicamentos clínicos: {error}"))?;
             let phase_started = Instant::now();
-            let built = clinical::build(inputs, dcb, &classifier, &rules)?;
+            let built = clinical::build(&inputs.registered, dcb, &classifier, &rules)?;
             eprintln!("{}", built.summary.log_line());
             manifest.counts.insert(
                 "clinical_medicines".into(),
@@ -580,17 +611,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
-    // Clinical medicines is the last consumer of the Portaria 344 lists, of the
-    // medicines and of the DCB (ADR 0001), whose data is released here.
+    // The clinical medicines are the last consumer of the DCB rows (ADR 0001); the
+    // notified ones, who do not use them, follow.
+    drop(dcb_rows);
+    run_catalog(
+        Catalog::ClinicalNotifiedMedicines,
+        args.catalog,
+        &mut manifest,
+        |manifest| {
+            eprintln!(
+                "[5/10] Medicamentos notificados: agrupamento por produto notificado e forma"
+            );
+            let project_root = reference_root()?;
+            // Local rules first: nothing is downloaded when they are unusable.
+            let rules = clinical::load_rules(&project_root).map_err(|error| {
+                format!("Regras dos medicamentos clínicos indisponíveis: {error}")
+            })?;
+            let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
+                eprintln!(
+                    "Portaria 344: obtenção das listas para agrupamento dos medicamentos notificados"
+                );
+                load_portaria_rows(
+                    &client,
+                    args.reuse_sources,
+                    &args.output,
+                    manifest,
+                    &mut download_control,
+                )
+            })
+            .map_err(|error| {
+                format!(
+                    "Listas da Portaria 344 indisponíveis para os medicamentos notificados: {error}"
+                )
+            })?;
+            let inputs = require_or_load(&mut clinical_inputs, Catalog::Medicines, || {
+                load_clinical_inputs(
+                    &client,
+                    args.reuse_sources,
+                    &args.output,
+                    manifest,
+                    &mut download_control,
+                    &project_root,
+                    lists,
+                    "medicamentos notificados",
+                    "load.clinical_notified_medicines_inputs",
+                )
+            })
+            .map_err(|error| {
+                format!("Medicamentos indisponíveis para os medicamentos notificados: {error}")
+            })?;
+            if inputs.notified.rows.is_empty() {
+                return Err("Nenhum medicamento notificado ativo para agrupar".into());
+            }
+            let classifier = PortariaClassifier::new(lists);
+            let phase_started = Instant::now();
+            let built = clinical_notified::build(
+                &inputs.notified.rows,
+                inputs.notified.without_text,
+                &inputs.registered,
+                &classifier,
+                &rules,
+            )?;
+            eprintln!("{}", built.log_line());
+            manifest.counts.insert(
+                "clinical_notified_medicines".into(),
+                write_batches(
+                    &args.output,
+                    "clinical-notified-medicines",
+                    built.groups,
+                    args.batch_size,
+                )?,
+            );
+            record_phase(
+                manifest,
+                "normalize_and_write.clinical_notified_medicines",
+                phase_started,
+            );
+            Ok(())
+        },
+    );
+    // The notified medicines are the last consumer of the Portaria 344 lists and
+    // of the medicines (ADR 0001, 0008), whose data is released here.
     drop(portaria);
     drop(clinical_inputs);
-    drop(dcb_rows);
     run_catalog(
         Catalog::Cosmetics,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[5/9] Cosméticos");
+            eprintln!("[6/10] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -608,7 +717,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[6/9] Produtos de cannabis");
+        eprintln!("[7/10] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -637,7 +746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     });
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[7/9] SIGTAP, TUSS e CID-10");
+        eprintln!("[8/10] SIGTAP, TUSS e CID-10");
         let sigtap_url = latest_sigtap_url(&client)?;
         let sigtap = fetch(
             &client,
@@ -713,7 +822,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[8/9] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[9/10] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -744,7 +853,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[9/9] Biomarcadores e faixas de referência");
+            eprintln!("[10/10] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
