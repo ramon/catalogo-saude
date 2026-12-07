@@ -54,7 +54,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   reserva. As regras de grafia, de forma e de embalagem ficam em
   `references/clinical_medicines.json` (`schema_version` 2, com as tabelas
   `package_containers` e `package_units`), que deve acompanhar o executável;
-  sem ele, só `clinical_medicines` falha. O `id` de um grupo muda quando muda
+  sem ele (ou com ele inválido), `clinical_medicines` e
+  `clinical_notified_medicines` falham, e os demais catálogos seguem. O `id` de
+  um grupo muda quando muda
   a sua `key` (por exemplo, com uma nova versão das regras); uma tabela de
   embalagem nova muda as embalagens, não a `key`. O registro sem tipo
   declarado vota com a reserva da Portaria 344, inclusive a opção "sem receita
@@ -77,9 +79,11 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   um registro com mais de 32 formas físicas, 16 classes terapêuticas, 48
   restrições ou 16 tarjas distintas (os maiores reais: 8, 4, 9 e 3), para um
   valor de forma, classe, restrição ou tarja acima de 1 KiB (o maior real tem 93
-  bytes) e para um
-  caractere de controle em marca, fabricante ou sinônimo (nenhum real; os
-  sinônimos têm também teto de 32 valores e 1 KiB cada); depois de um
+  bytes), para uma referência, categoria regulatória, CNPJ ou identificador
+  acima de 512, 128, 64 e 128 bytes (os maiores reais: 104, 28, 14 e 25) e
+  para um caractere de controle em marca, fabricante, nesses campos ou em
+  sinônimo (nenhum real; os sinônimos têm também teto de 32 valores e 1 KiB
+  cada); depois de um
   ponto lido como decimal ou de uma vírgula da fonte, os pontos seguintes da
   chave ficam como vieram, com qualquer número de dígitos (`1.23.456MG` é
   `1,23.456MG` e `1.5.25MG` é `1,5.25MG`; nenhuma dose real muda); a saída do
@@ -89,7 +93,11 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   saída, não a memória; o maior pico medido é 2,13 GiB com o catálogo aceito e
   pelo menos 2,9 GiB até a recusa, contra 680 MiB da lista real; gravar lote
   a lote baixaria o pico, mas quebraria a garantia "sem lote parcial", e essa
-  troca não foi feita); um registro com mais de 256 substâncias distintas ou
+  troca não foi feita); um catálogo com mais de 173.913 grupos ou 500.000
+  marcas nos grupos (o que cabe nos 400 MB: nenhum grupo tem menos de 2.300
+  bytes, nenhuma marca menos de 800) é recusado ao agrupar, no primeiro que
+  passa, antes de gerar os grupos (os reais: 4.319 grupos e 11.925 marcas);
+  um registro com mais de 256 substâncias distintas ou
   16 KiB em `active_ingredients` também recusa o catálogo (os maiores reais:
   43 e 1.506 bytes); uma quantidade de
   embalagem com mais de 6 casas decimais fica sem número; `abbreviation` de
@@ -105,8 +113,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   coleta completa como etapa `[5/10]` (ADR 0008): os medicamentos notificados
   ativos sem princípio ativo (baixo risco, dinamizados, fitoterápicos), que o
   `clinical_medicines` não cobre, em um grupo por texto do produto notificado
-  e forma (`key` `notificado:<texto>|<forma>`, `id` `cn-` mais o hash da
-  `key`, `name` o texto como veio), no mesmo formato de grupo do
+  e forma (`key` `notificado:<texto>|<forma>`, `id` `cn-` mais 32 dígitos
+  hexadecimais do SHA-256 da `key`, `name` o texto como veio), no mesmo formato
+  de grupo do
   `clinical_medicines` e sem doses nem embalagens (`free_entry: true`: o médico
   informa a dose e a embalagem), para a aplicação guardar os dois numa tabela
   só. Em 2026-11-11: 6.861 itens em 1.761 grupos (6.858 `notification:` e os 3
@@ -114,11 +123,15 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   tipo de receita é `none` com base `no_substance`. Não depende do DCB:
   falha do DCB derruba só o `clinical_medicines`. Tem os tetos do
   `clinical_medicines` (1 KiB, caracteres de controle, valores distintos,
-  teto global de 40 MB, 4,1 vezes a saída real) e recusa o catálogo inteiro,
-  sem lotes parciais, ao passá-los.
+  referência, categoria, CNPJ e identificadores, sinônimos, grupos e marcas
+  por teto da saída), com o teto global de 40 MB (4,1 vezes a saída real,
+  9,72 MB), e recusa o catálogo inteiro, sem lotes parciais, ao passá-los. Os
+  textos dos grupos vêm da Anvisa e da notificação e não são confiáveis: o
+  consumidor escapa o que exibe (entidades HTML e caracteres bidirecionais
+  passam como vieram).
 - `notified_product` em cada item de `medicines` (aditivo): o
   `DS_PRODUTO_NOTIFICADO` da primeira linha ativa, sem espaços nas pontas, ou
-  `null`.
+  `null`. Não vai ao grupo: o `name` do grupo é esse mesmo texto.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -140,6 +153,14 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado (incompatível)
 
+- **`name` de `medicines` e `NÃO DECLARADO` (ADR 0008).** A fonte escreve o
+  nome `NÃO DECLARADO` como `N?O DECLARADO` (um byte `0x3F` no arquivo, não uma
+  perda da decodificação: os acentos dos outros campos saem certos). Agora o
+  valor inteiro `N?O DECLARADO` sai `NÃO DECLARADO` em `name` (2.817 itens
+  ativos, todos notificados) e em `notified_product` (nenhum), nos lotes de
+  `medicines` e nas marcas do `clinical_notified_medicines`; a ordem das marcas
+  muda em 4 grupos. Os outros `?` da fonte ficam como vêm (`FITOTER?PICO`, na
+  categoria de 61 notificados ativos).
 - **Os grupos dos dois catálogos clínicos ganham campos (ADR 0008).** Todo
   grupo traz `catalog` (`clinical_medicines` ou `clinical_notified_medicines`,
   o nome do catálogo, para distinguir a linha numa tabela única), `free_entry`
