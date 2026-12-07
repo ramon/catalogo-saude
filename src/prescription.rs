@@ -1,5 +1,5 @@
 use crate::portaria::{match_key, normalize_text};
-use crate::retention::Verdict;
+use crate::retention::{self, Signals, Substance, Verdict};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -665,6 +665,83 @@ pub(crate) fn portaria_rule(
         rule.dose_dependent = by_dose;
         rule
     }
+}
+
+/// The regulatory rule of a scope (a group, a dose or one registration): the
+/// rule of the Portaria 344, adjusted by the IN 360/2025 (ADR 0009, decision 5).
+///
+/// `items` are the listed substances of the scope and `scope` the signals of its
+/// registrations. Without a listed substance the rule is the Portaria's.
+///
+/// - Some registration of the scope has the norm applied: `RET` where the
+///   Portaria has no list or resolves without a type (not the `C3` recipe of its
+///   own); a rule with a type, or not resolved, is not changed.
+/// - None has it, and the Portaria has no list: no type, with the basis that says
+///   why (every registration sold without prescription, or exclusive hospital
+///   use). With a list the Portaria rule stays, so the bases of exclusion always
+///   come with `none` and no type.
+pub(crate) fn retention_rule(
+    base: Suggestion,
+    items: &[&Substance],
+    scope: &[Signals],
+) -> Suggestion {
+    if items.is_empty() {
+        return base;
+    }
+    let applying = scope
+        .iter()
+        .flat_map(|signals| retention::applying_articles(items, *signals))
+        .collect::<BTreeSet<_>>();
+    if !applying.is_empty() {
+        let without_type = base.status == Status::Resolved
+            && base.types.is_empty()
+            && !base.rules.iter().any(|rule| rule == "C3");
+        if base.status != Status::None && !without_type {
+            return base;
+        }
+        let mut rules = if base.status == Status::None {
+            Vec::new()
+        } else {
+            base.rules.clone()
+        };
+        rules.extend(
+            applying
+                .iter()
+                .map(|article| retention::article_rule(*article).to_string()),
+        );
+        return Suggestion::resolved(Types::from(["RET".to_string()]), retention::BASIS, rules);
+    }
+    if base.status != Status::None {
+        return base;
+    }
+    if scope.iter().all(|signals| signals.prescription_exempt) {
+        let articles = items
+            .iter()
+            .map(|item| item.article)
+            .collect::<BTreeSet<_>>();
+        return Suggestion::new(
+            Status::None,
+            Types::new(),
+            Types::new(),
+            retention::BASIS_PRESCRIPTION_EXEMPT,
+            articles
+                .into_iter()
+                .map(|article| retention::prescription_use_rule(article).to_string())
+                .collect(),
+        );
+    }
+    // Hospital use (art. 1 only: the norm applies to the art. 2 whatever the use).
+    let mut rules = vec![retention::RULE_HOSPITAL_EXCLUSION.to_string()];
+    if scope.iter().any(|signals| signals.prescription_exempt) {
+        rules.push(retention::prescription_use_rule(1).to_string());
+    }
+    Suggestion::new(
+        Status::None,
+        Types::new(),
+        Types::new(),
+        retention::BASIS_EXCLUDED,
+        rules,
+    )
 }
 
 /// Compares the types of a registration, group or presentation with the

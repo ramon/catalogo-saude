@@ -1,12 +1,15 @@
 //! Clinical medicines: groups of registrations by DCB substance and dosage form.
 
 use crate::{
+    log_text::log_list,
     package::{PackageRules, Reading, Unread, read},
     portaria::{PortariaClassifier, normalize_text},
     prescription::{
         DoseEvidence, NO_SUBSTANCE_BASIS, Status, Suggestion, Types, check_against_portaria,
-        portaria_rule, resolve_by_registrations, restriction_text_types, types_json,
+        portaria_rule, resolve_by_registrations, restriction_text_types, retention_rule,
+        types_json,
     },
+    retention::{self, RetentionList, Signals},
     substance_match::{MatchLayer, MatchRules, SubstanceIndex},
 };
 use regex::Regex;
@@ -490,6 +493,9 @@ pub(crate) struct Registration<'a> {
     id: &'a str,
     explicit: Types,
     retention: bool,
+    /// What the registration says that the IN 360/2025 excludes (exclusive
+    /// hospital use, sold without prescription).
+    signals: Signals,
     substances: Vec<Substance>,
     /// Canonical forms declared by the registration.
     declared_forms: BTreeSet<String>,
@@ -801,6 +807,9 @@ pub(crate) struct Summary {
     pub(crate) groups_without_form_label: usize,
     /// The bytes the groups take in the batch files, counted for the cap.
     pub(crate) output_bytes: usize,
+    /// Items (`article.item`) of the IN 360/2025 whose DCB number is not in the
+    /// loaded DCB or has another name there.
+    pub(crate) retention_dcb_mismatches: Vec<String>,
 }
 
 impl Summary {
@@ -818,8 +827,17 @@ impl Summary {
         } else {
             String::new()
         };
+        let retention = if self.retention_dcb_mismatches.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} itens da IN 360/2025 com número DCB ausente ou com outro nome no DCB carregado (artigo.item: {})",
+                self.retention_dcb_mismatches.len(),
+                log_list(&self.retention_dcb_mismatches, |item| item.clone())
+            )
+        };
         format!(
-            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência; embalagens: {} ({} ofertas sem número: {} sem número legível, {} kits, {} sem embalagem reconhecida, {} estouros); {} grupos sem form_label; saída de {} bytes (teto de {MAX_OUTPUT_BYTES}){conflicts}",
+            "Medicamentos clínicos: {} registros em {} grupos; casamento DCB por menção ({layers}); {} registros com todas as substâncias casadas; {} apresentações sem atribuição; {} grupos com divergência; embalagens: {} ({} ofertas sem número: {} sem número legível, {} kits, {} sem embalagem reconhecida, {} estouros); {} grupos sem form_label; saída de {} bytes (teto de {MAX_OUTPUT_BYTES}){conflicts}{retention}",
             self.registrations,
             self.groups,
             self.fully_matched_registrations,
@@ -1163,6 +1181,12 @@ impl<'a> Registration<'a> {
             id: row["source_identifier"].as_str().unwrap_or_default(),
             explicit: string_set(&row["explicit_prescription_types"]),
             retention: row["prescription_retention"] == true,
+            signals: Signals::of(
+                string_set(&row["regulatory_restrictions"])
+                    .iter()
+                    .map(String::as_str),
+                presentations,
+            ),
             substances,
             declared_forms,
             assigned,
@@ -1297,6 +1321,7 @@ pub(crate) fn assemble(
     rules: &ClinicalRules,
     summary: &mut Summary,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
+    let retention = RetentionList::embedded()?;
     let mut groups = Vec::with_capacity(builders.len());
     let mut ids = BTreeSet::new();
     let mut output_bytes = 0usize;
@@ -1312,6 +1337,7 @@ pub(crate) fn assemble(
         let facts = group_facts(
             classifier,
             rules.matching(),
+            retention,
             key,
             &id,
             builder,
@@ -1346,6 +1372,27 @@ pub(crate) fn assemble(
     Ok(groups)
 }
 
+/// The items of the IN 360/2025 list whose DCB number is not in `dcb` or is there
+/// with another name (`normalize_text`), as `article.item`. A warning, never an
+/// error: the list also matches by name (ADR 0009, decision 2). It prints no text
+/// of the sources.
+fn retention_dcb_mismatches(list: &RetentionList, dcb: &[Value]) -> Vec<String> {
+    let names = dcb
+        .iter()
+        .filter_map(|row| Some((row["dcb_number"].as_str()?, row["name"].as_str()?)))
+        .collect::<HashMap<_, _>>();
+    list.substances()
+        .iter()
+        .filter_map(|substance| {
+            let number = substance.dcb_number.as_deref()?;
+            let same = names
+                .get(number)
+                .is_some_and(|name| normalize_text(name) == normalize_text(&substance.name));
+            (!same).then(|| format!("{}.{}", substance.article, substance.item))
+        })
+        .collect()
+}
+
 /// [`build`] with the cap of the output as a parameter.
 fn build_with_cap(
     inputs: &[Value],
@@ -1367,6 +1414,7 @@ fn build_with_cap(
     let index = SubstanceIndex::new(rules.matching(), dcb);
     let mut summary = Summary {
         dcb_conflicts: index.conflicting_numbers().len(),
+        retention_dcb_mismatches: retention_dcb_mismatches(RetentionList::embedded()?, dcb),
         ..Summary::default()
     };
     let mut registrations = Vec::with_capacity(inputs.len());
@@ -1563,6 +1611,7 @@ impl GroupFacts<'_> {
 fn group_facts<'a>(
     classifier: &PortariaClassifier,
     matching: &MatchRules,
+    retention: &RetentionList,
     key: &'a str,
     id: &'a str,
     builder: &'a GroupBuilder,
@@ -1611,12 +1660,30 @@ fn group_facts<'a>(
         form: &builder.form,
         dose_mg,
     };
-    let mut base_rule = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
+    let mut portaria_base = portaria_rule(&lists, &ingredients, &forms, &evidence(None));
     if substances.is_empty() {
         // Nothing to check against the Portaria 344: `no_rule` would claim a check.
-        base_rule.basis = NO_SUBSTANCE_BASIS;
+        portaria_base.basis = NO_SUBSTANCE_BASIS;
     }
-    let has_no_list = base_rule.status == Status::None;
+    // "Retenção de receita" is an SNCR-less type only outside the Portaria 344: the
+    // condition is the lack of a list, not the status of the rule, which the
+    // IN 360/2025 may turn into `RET`.
+    let has_no_list = lists.is_empty();
+    // The listed substances of the IN 360/2025, by the name of the group's
+    // substances or by their DCB number (ADR 0009, decision 2).
+    let items = retention.matches(
+        ingredients.iter().map(String::as_str),
+        substances
+            .iter()
+            .filter_map(|substance| substance.number.as_deref()),
+    );
+    let signals_of = |registrations_of_scope: &mut dyn Iterator<Item = usize>| {
+        registrations_of_scope
+            .map(|registration| registrations[registration].signals)
+            .collect::<Vec<_>>()
+    };
+    let group_scope = signals_of(&mut builder.members.iter().map(|member| member.registration));
+    let base_rule = retention_rule(portaria_base.clone(), &items, &group_scope);
     let dose_group = base_rule.dose_dependent;
 
     // Concentrations of the group.
@@ -1665,7 +1732,12 @@ fn group_facts<'a>(
     };
     let presentation_rule = |key: &str| {
         if dose_group {
-            portaria_rule(&lists, &ingredients, &forms, &evidence(dose_mg(key)))
+            let scope = signals_of(&mut aggregates[key].registrations.iter().copied());
+            retention_rule(
+                portaria_rule(&lists, &ingredients, &forms, &evidence(dose_mg(key))),
+                &items,
+                &scope,
+            )
         } else {
             base_rule.clone()
         }
@@ -1805,6 +1877,14 @@ fn group_facts<'a>(
                     group_rule.rules.clone(),
                 )
             }
+        } else if !items.is_empty()
+            && registration.signals.prescription_exempt
+            && group_rule.basis == retention::BASIS
+        {
+            // The registration sold without prescription of a group that is `RET`
+            // by the norm (a group mixed with registrations under prescription):
+            // its brand gets the rule of its own registration, as `medicines` does.
+            retention_rule(portaria_base.clone(), &items, &[registration.signals])
         } else {
             group_rule.clone()
         };
@@ -2501,6 +2581,8 @@ mod tests {
             dcb_row("2900", "paracetamol", &[]),
             dcb_row("2050", "fenobarbital", &["B1"]),
             dcb_row("100", "amoxicilina", &[]),
+            // C2 only to exercise a topical route (the IN 360/2025 gives it RET).
+            dcb_row("37", "clindamicina", &["C2"]),
             dcb_row("4100", "lenalidomida", &["C3"]),
             dcb_row("5000", "cloridrato de oxicodona", &["A1"]),
             dcb_row("2557", "fosfato de codeína", &["A2"]),
@@ -3450,7 +3532,7 @@ mod tests {
             medicine(
                 "registration:r1",
                 "R1",
-                "amoxicilina",
+                "paracetamol",
                 &["COMPRIMIDO"],
                 &[RET_TEXT],
                 &[],
@@ -3460,7 +3542,7 @@ mod tests {
             medicine(
                 "registration:r2",
                 "R2",
-                "amoxicilina",
+                "paracetamol",
                 &["COMPRIMIDO"],
                 &[RET_TEXT],
                 &[],
@@ -3491,7 +3573,7 @@ mod tests {
             ),
         ];
         let groups = legacy_groups_of(&rows);
-        let amoxicillin = group(&groups, "dcb:100|COMPRIMIDO");
+        let amoxicillin = group(&groups, "dcb:2900|COMPRIMIDO");
         assert_eq!(amoxicillin["portaria_rule"]["status"], "none");
         assert_eq!(amoxicillin["portaria_rule"]["basis"], "no_rule");
         let r1 = registration(amoxicillin, "registration:r1");
@@ -4371,6 +4453,20 @@ mod tests {
         row
     }
 
+    /// A registration of `paracetamol` (no Portaria list and not in the IN 360/2025)
+    /// with the given offers: the fixture of "a substance with no rule".
+    fn paracetamol(
+        id: &str,
+        name: &str,
+        manufacturer: &str,
+        tarja: &[&str],
+        offers: Vec<Value>,
+    ) -> Value {
+        let mut row = amoxicillin(id, name, manufacturer, tarja, offers);
+        row["active_ingredients"] = "paracetamol".into();
+        row
+    }
+
     fn tablet_offer(description: &str, hospital: Value) -> Value {
         offer("500 MG", "Comprimido", description, hospital)
     }
@@ -4691,14 +4787,14 @@ mod tests {
     #[test]
     fn summary_lists_manufacturers_doses_and_tarjas() {
         let groups = groups_of(&[
-            amoxicillin(
+            paracetamol(
                 "registration:a",
                 "A",
                 "LAB B",
                 &["Vermelha"],
                 vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
             ),
-            amoxicillin(
+            paracetamol(
                 "registration:b",
                 "B",
                 "LAB A",
@@ -4710,7 +4806,7 @@ mod tests {
                     false.into(),
                 )],
             ),
-            amoxicillin(
+            paracetamol(
                 "registration:c",
                 "C",
                 "LAB A",
@@ -4718,7 +4814,7 @@ mod tests {
                 vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
             ),
         ]);
-        let summary = &group(&groups, "dcb:100|COMPRIMIDO")["summary"];
+        let summary = &group(&groups, "dcb:2900|COMPRIMIDO")["summary"];
         assert_eq!(
             summary["manufacturers"],
             serde_json::json!(["LAB A", "LAB B"])
@@ -4728,8 +4824,8 @@ mod tests {
         assert_eq!(summary["sncr_suggestion"]["status"], "none");
         assert!(summary["sncr_suggestion"].get("votes").is_none());
         // A group without offers has no doses and, with no tarja, an empty list.
-        let groups = groups_of(&[amoxicillin("registration:d", "D", "LAB D", &[], vec![])]);
-        let empty = group(&groups, "dcb:100|COMPRIMIDO");
+        let groups = groups_of(&[paracetamol("registration:d", "D", "LAB D", &[], vec![])]);
+        let empty = group(&groups, "dcb:2900|COMPRIMIDO");
         assert_eq!(empty["summary"]["doses"], serde_json::json!([]));
         assert_eq!(empty["summary"]["tarjas"], serde_json::json!([]));
         assert_eq!(empty["doses"], serde_json::json!([]));
@@ -5947,14 +6043,14 @@ mod tests {
 
     #[test]
     fn a_group_with_a_substance_and_no_list_keeps_the_no_rule_basis() {
-        let groups = groups_of(&[amoxicillin(
+        let groups = groups_of(&[paracetamol(
             "registration:a",
             "A",
             "LAB",
             &[],
             vec![tablet_offer("500 MG COM CT BL X 30", false.into())],
         )]);
-        let group = group(&groups, "dcb:100|COMPRIMIDO");
+        let group = group(&groups, "dcb:2900|COMPRIMIDO");
         assert_eq!(group["summary"]["sncr_suggestion"]["basis"], "no_rule");
         assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_rule");
     }
@@ -5992,5 +6088,667 @@ mod tests {
         assert!(error.contains("campo synonyms"), "{error}");
         assert!(error.contains("registration:syn"), "{error}");
         assert!(!error.contains('\u{1}'), "{error:?}");
+    }
+
+    // IN 360/2025 in the clinical catalog (ADR 0009, decision 5).
+
+    const SOLD_UNDER_PRESCRIPTION: &str = "Venda sob Prescrição Médica";
+    const SOLD_WITHOUT_PRESCRIPTION: &str = "Venda sem Prescrição Médica";
+    const NOTICE_A: &str = "Venda Sob Prescrição Médica Sujeita a Notificação de Receita \"A\"";
+
+    /// A registration of `ingredient` in the given form, with one presentation of
+    /// retail (`hospital` false) or of hospital use.
+    fn scoped(
+        id: &str,
+        ingredient: &str,
+        restrictions: &[&str],
+        hospital: bool,
+        lists: &[&str],
+    ) -> Value {
+        let (form, presentation_form) = if lists.contains(&"C2") {
+            ("GEL", "Gel")
+        } else {
+            ("COMPRIMIDO", "Comprimido")
+        };
+        let mut row = medicine(
+            id,
+            id,
+            ingredient,
+            &[form],
+            restrictions,
+            lists,
+            &[],
+            &[("500 MG", presentation_form)],
+        );
+        for presentation in row["presentations"].as_array_mut().unwrap() {
+            presentation["hospital_restricted"] = hospital.into();
+        }
+        row
+    }
+
+    fn group_of<'a>(groups: &'a [Value], substance: &str) -> &'a Value {
+        groups
+            .iter()
+            .find(|group| {
+                group["key"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains(substance)
+            })
+            .unwrap_or_else(|| panic!("no group of {substance}"))
+    }
+
+    fn brand_of<'a>(group: &'a Value, id: &str) -> &'a Value {
+        group["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|brand| brand["source_identifier"] == id)
+            .unwrap_or_else(|| panic!("no brand {id}"))
+    }
+
+    /// `(status, types, basis)` of a suggestion.
+    fn decision(suggestion: &Value) -> (String, Vec<String>, String) {
+        (
+            suggestion["status"].as_str().unwrap().into(),
+            suggestion["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap().into())
+                .collect(),
+            suggestion["basis"].as_str().unwrap().into(),
+        )
+    }
+
+    fn is(suggestion: &Value, status: &str, types: &[&str], basis: &str) {
+        assert_eq!(
+            decision(suggestion),
+            (
+                status.to_string(),
+                types.iter().map(|t| t.to_string()).collect(),
+                basis.to_string()
+            ),
+            "{suggestion}"
+        );
+    }
+
+    fn rules_of(suggestion: &Value) -> Vec<&str> {
+        suggestion["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| rule.as_str().unwrap())
+            .collect()
+    }
+
+    fn group_rules(group: &Value) -> Vec<&str> {
+        rules_of(&group["audit"]["sncr_suggestion"])
+    }
+
+    fn portaria_rules(group: &Value) -> Vec<&str> {
+        rules_of(&group["audit"]["portaria_rule"])
+    }
+
+    /// Every suggestion of a group (group, doses, brands and their doses).
+    fn suggestions(group: &Value) -> Vec<&Value> {
+        let mut out = vec![&group["summary"]["sncr_suggestion"]];
+        for dose in group["doses"].as_array().unwrap() {
+            out.push(&dose["sncr_suggestion"]);
+        }
+        for brand in group["brands"].as_array().unwrap() {
+            out.push(&brand["sncr_suggestion"]);
+            for dose in brand["doses"].as_array().unwrap() {
+                out.push(&dose["sncr_suggestion"]);
+            }
+        }
+        out
+    }
+
+    /// The bases of the IN 360/2025 only come in the pairs of the contract.
+    fn assert_contract(groups: &[Value]) {
+        for group in groups {
+            for suggestion in suggestions(group) {
+                let (status, types, basis) = decision(suggestion);
+                match basis.as_str() {
+                    "in_360_2025" => assert_eq!(
+                        (status.as_str(), types),
+                        ("resolved", vec!["RET".to_string()])
+                    ),
+                    "in_360_2025_excluded" | "in_360_2025_prescription_exempt" => {
+                        assert_eq!((status.as_str(), types.is_empty()), ("none", true))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_listed_antimicrobial_group_with_no_text_is_ret_by_the_norm() {
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "amoxicilina",
+                &[SOLD_UNDER_PRESCRIPTION],
+                false,
+                &[],
+            ),
+            scoped(
+                "registration:b",
+                "amoxicilina",
+                &[SOLD_UNDER_PRESCRIPTION],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "dcb:100|");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_eq!(group_rules(group), ["IN 360/2025 art. 1º"]);
+        is(
+            &group["audit"]["portaria_rule"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        for brand in group["brands"].as_array().unwrap() {
+            is(
+                &brand["sncr_suggestion"],
+                "resolved",
+                &["RET"],
+                "in_360_2025",
+            );
+            for dose in brand["doses"].as_array().unwrap() {
+                assert_eq!(dose["sncr_suggestion"], brand["sncr_suggestion"]);
+            }
+        }
+        // No registration declares a type: nothing is a vote, the rule is the suggestion.
+        assert_eq!(group["audit"]["sncr_suggestion"]["counts"]["with_type"], 0);
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_group_with_the_retention_text_and_a_registration_without_it_is_unanimous() {
+        let groups = groups_of(&[
+            scoped("registration:a", "amoxicilina", &[RET_TEXT], false, &[]),
+            scoped(
+                "registration:b",
+                "amoxicilina",
+                &[SOLD_UNDER_PRESCRIPTION],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "dcb:100|");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "registrations_unanimous",
+        );
+        // The registration without a type votes with the rule of the norm.
+        assert_eq!(
+            group["audit"]["sncr_suggestion"]["counts"]["portaria_fallback"],
+            1
+        );
+        let audit = |id: &str| {
+            group["audit"]["brands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|brand| brand["source_identifier"] == id)
+                .unwrap()
+        };
+        // The declared type is still the text only.
+        assert_eq!(
+            audit("registration:a")["declared_prescription_types"],
+            serde_json::json!(["RET"])
+        );
+        assert_eq!(
+            audit("registration:b")["declared_prescription_types"],
+            serde_json::json!([])
+        );
+        // The check against the rule now exists for the declared brand.
+        assert_eq!(
+            brand_of(group, "registration:a")["sncr_suggestion"]["portaria_check"]["result"],
+            "agrees"
+        );
+        is(
+            &brand_of(group, "registration:b")["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_text_that_names_another_type_wins_for_the_brand_and_is_flagged() {
+        let groups = groups_of(&[
+            scoped("registration:a", "amoxicilina", &[NOTICE_A], false, &[]),
+            scoped(
+                "registration:b",
+                "amoxicilina",
+                &[SOLD_UNDER_PRESCRIPTION],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "dcb:100|");
+        let brand = brand_of(group, "registration:a");
+        is(
+            &brand["sncr_suggestion"],
+            "resolved",
+            &["NRA"],
+            "registration",
+        );
+        assert_eq!(
+            brand["sncr_suggestion"]["portaria_check"]["result"],
+            "differs"
+        );
+        assert_eq!(
+            brand["sncr_suggestion"]["portaria_check"]["expected"],
+            serde_json::json!(["RET"])
+        );
+        // The vote is NRA against the reserve RET, and the norm breaks the tie.
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "registrations_portaria_tiebreak",
+        );
+        let differs = &group["audit"]["divergences"]["sncr_types"]["differs_from_portaria"];
+        assert_eq!(differs.as_array().unwrap().len(), 1);
+        assert_eq!(differs[0]["registration"], "registration:a");
+        assert_eq!(group["audit"]["divergences"]["has_divergence"], true);
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_group_of_exclusive_hospital_use_is_excluded_without_a_type() {
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "meropenem",
+                &[SOLD_UNDER_PRESCRIPTION, "Hospitalar"],
+                true,
+                &[],
+            ),
+            scoped("registration:b", "meropenem", &["Hospitalar"], true, &[]),
+        ]);
+        let group = group_of(&groups, "meropenem");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "none",
+            &[],
+            "in_360_2025_excluded",
+        );
+        assert_eq!(group_rules(group), ["IN 360/2025 art. 1º § 1º"]);
+        for brand in group["brands"].as_array().unwrap() {
+            is(
+                &brand["sncr_suggestion"],
+                "none",
+                &[],
+                "in_360_2025_excluded",
+            );
+        }
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_hospital_brand_in_a_group_with_a_commercial_one_follows_the_group() {
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "meropenem",
+                &[SOLD_UNDER_PRESCRIPTION, "Hospitalar"],
+                true,
+                &[],
+            ),
+            scoped(
+                "registration:b",
+                "meropenem",
+                &[SOLD_UNDER_PRESCRIPTION, "Comercial"],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "meropenem");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        for id in ["registration:a", "registration:b"] {
+            is(
+                &brand_of(group, id)["sncr_suggestion"],
+                "resolved",
+                &["RET"],
+                "in_360_2025",
+            );
+        }
+        // A hospital registration with a retail presentation is not exclusive.
+        let groups = groups_of(&[scoped(
+            "registration:c",
+            "meropenem",
+            &["Hospitalar"],
+            false,
+            &[],
+        )]);
+        is(
+            &group_of(&groups, "meropenem")["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+    }
+
+    #[test]
+    fn a_group_sold_without_prescription_has_no_type_and_says_why() {
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "neomicina",
+                &[SOLD_WITHOUT_PRESCRIPTION, "Comercial"],
+                false,
+                &[],
+            ),
+            scoped(
+                "registration:b",
+                "neomicina",
+                &[SOLD_WITHOUT_PRESCRIPTION],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "neomicina");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "none",
+            &[],
+            "in_360_2025_prescription_exempt",
+        );
+        assert_eq!(
+            group_rules(group),
+            ["IN 360/2025 art. 1º, caput (uso sob prescrição)"]
+        );
+        for brand in group["brands"].as_array().unwrap() {
+            is(
+                &brand["sncr_suggestion"],
+                "none",
+                &[],
+                "in_360_2025_prescription_exempt",
+            );
+        }
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_mixed_group_is_ret_and_only_the_exempt_brand_has_no_type() {
+        let groups = groups_of(&[
+            scoped(
+                "registration:exempt",
+                "neomicina",
+                &[SOLD_WITHOUT_PRESCRIPTION, "Comercial"],
+                false,
+                &[],
+            ),
+            scoped(
+                "registration:rx",
+                "neomicina",
+                &[SOLD_UNDER_PRESCRIPTION, "Comercial"],
+                false,
+                &[],
+            ),
+            scoped(
+                "registration:no_text",
+                "neomicina",
+                &["Comercial"],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "neomicina");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        // The exempt registration, with no declared type, votes the reserve.
+        assert_eq!(
+            group["audit"]["sncr_suggestion"]["counts"]["portaria_fallback"],
+            3
+        );
+        let exempt = brand_of(group, "registration:exempt");
+        is(
+            &exempt["sncr_suggestion"],
+            "none",
+            &[],
+            "in_360_2025_prescription_exempt",
+        );
+        assert!(exempt["sncr_suggestion"].get("portaria_check").is_none());
+        for dose in exempt["doses"].as_array().unwrap() {
+            assert_eq!(dose["sncr_suggestion"], exempt["sncr_suggestion"]);
+        }
+        for id in ["registration:rx", "registration:no_text"] {
+            is(
+                &brand_of(group, id)["sncr_suggestion"],
+                "resolved",
+                &["RET"],
+                "in_360_2025",
+            );
+        }
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_scope_with_hospital_and_exempt_registrations_only_keeps_the_hospital_basis() {
+        let groups = groups_of(&[
+            scoped("registration:a", "neomicina", &["Hospitalar"], true, &[]),
+            scoped(
+                "registration:b",
+                "neomicina",
+                &[SOLD_WITHOUT_PRESCRIPTION, "Comercial"],
+                false,
+                &[],
+            ),
+        ]);
+        let group = group_of(&groups, "neomicina");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "none",
+            &[],
+            "in_360_2025_excluded",
+        );
+        assert_eq!(
+            group_rules(group),
+            [
+                "IN 360/2025 art. 1º § 1º",
+                "IN 360/2025 art. 1º, caput (uso sob prescrição)"
+            ]
+        );
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn the_hospital_exclusion_does_not_reach_the_glp1_article() {
+        let groups = groups_of(&[scoped(
+            "registration:a",
+            "semaglutida",
+            &[SOLD_UNDER_PRESCRIPTION, "Hospitalar"],
+            true,
+            &[],
+        )]);
+        let group = group_of(&groups, "semaglutida");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_eq!(group_rules(group), ["IN 360/2025 art. 2º"]);
+    }
+
+    #[test]
+    fn a_topical_c2_substance_gets_ret_with_the_rules_of_both_norms() {
+        let groups = groups_of(&[scoped(
+            "registration:a",
+            "clindamicina",
+            &[SOLD_UNDER_PRESCRIPTION],
+            false,
+            &["C2"],
+        )]);
+        let group = group_of(&groups, "dcb:37|");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_eq!(group_rules(group), ["C2", "IN 360/2025 art. 1º"]);
+        assert_eq!(portaria_rules(group), ["C2", "IN 360/2025 art. 1º"]);
+    }
+
+    #[test]
+    fn a_topical_c2_scope_with_no_applicable_registration_keeps_the_portaria_rule() {
+        // Only hospital: the norm excludes it, and the Portaria resolves with no type.
+        let groups = groups_of(&[scoped(
+            "registration:a",
+            "clindamicina",
+            &["Hospitalar"],
+            true,
+            &["C2"],
+        )]);
+        let group = group_of(&groups, "dcb:37|");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &[],
+            "portaria_344_list",
+        );
+        // Mixed with an exempt registration: the exempt brand has the Portaria rule too.
+        let groups = groups_of(&[
+            scoped(
+                "registration:a",
+                "clindamicina",
+                &[SOLD_UNDER_PRESCRIPTION],
+                false,
+                &["C2"],
+            ),
+            scoped(
+                "registration:b",
+                "clindamicina",
+                &[SOLD_WITHOUT_PRESCRIPTION],
+                false,
+                &["C2"],
+            ),
+        ]);
+        let group = group_of(&groups, "dcb:37|");
+        is(
+            &group["summary"]["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        is(
+            &brand_of(group, "registration:b")["sncr_suggestion"],
+            "resolved",
+            &[],
+            "portaria_344_list",
+        );
+        is(
+            &brand_of(group, "registration:a")["sncr_suggestion"],
+            "resolved",
+            &["RET"],
+            "in_360_2025",
+        );
+        assert_contract(&groups);
+    }
+
+    #[test]
+    fn a_group_with_a_dose_rule_does_not_change() {
+        // Codeine (A2 addendum by dose) with a listed antimicrobial stays with the Portaria.
+        let mut row = scoped(
+            "registration:a",
+            "fosfato de codeína, amoxicilina",
+            &[SOLD_UNDER_PRESCRIPTION],
+            false,
+            &["A2"],
+        );
+        row["physical_forms"] = serde_json::json!(["COMPRIMIDO"]);
+        let groups = groups_of(&[row]);
+        let group = groups
+            .iter()
+            .find(|group| group["audit"]["portaria_rule"]["basis"] == "portaria_344_dose")
+            .expect("a group with a dose rule");
+        for suggestion in suggestions(group) {
+            assert!(
+                !decision(suggestion).2.starts_with("in_360_2025"),
+                "{suggestion}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_substance_outside_the_list_is_unchanged_and_the_notified_catalog_has_no_effect() {
+        let groups = groups_of(&[scoped(
+            "registration:a",
+            "paracetamol",
+            &[SOLD_UNDER_PRESCRIPTION],
+            false,
+            &[],
+        )]);
+        let group = group_of(&groups, "dcb:2900|");
+        is(&group["summary"]["sncr_suggestion"], "none", &[], "no_rule");
+    }
+
+    #[test]
+    fn a_dcb_number_of_the_list_that_the_dcb_does_not_have_is_one_warning() {
+        let built = build_with(&[scoped(
+            "registration:a",
+            "amoxicilina",
+            &[SOLD_UNDER_PRESCRIPTION],
+            false,
+            &[],
+        )]);
+        // The test DCB has only a few of the numbers of the list.
+        let mismatches = &built.summary.retention_dcb_mismatches;
+        assert!(
+            mismatches.iter().any(|item| item == "1.6"),
+            "{mismatches:?}"
+        );
+        // The item 7 (amoxicilina, DCB 100 here) is not in the warning only when
+        // the name agrees: it is the number 736 in the real DCB, so it is.
+        let line = built.summary.log_line();
+        assert!(
+            line.contains("itens da IN 360/2025 com número DCB ausente"),
+            "{line}"
+        );
+        assert_eq!(line.matches("itens da IN 360/2025").count(), 1);
+        // With the DCB that has every number and name, there is no warning.
+        let list = RetentionList::embedded().unwrap();
+        let complete = list
+            .substances()
+            .iter()
+            .filter_map(|substance| {
+                Some(dcb_row(
+                    substance.dcb_number.as_deref()?,
+                    &substance.name,
+                    &[],
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert!(retention_dcb_mismatches(list, &complete).is_empty());
+        // A number with another name is a mismatch, and the text is never printed.
+        let renamed = vec![dcb_row("736", "outro nome", &[])];
+        assert!(retention_dcb_mismatches(list, &renamed).contains(&"1.7".to_string()));
     }
 }

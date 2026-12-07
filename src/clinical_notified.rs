@@ -402,6 +402,30 @@ mod tests {
         assert_ne!(other["id"], group["id"]);
     }
 
+    /// The IN 360/2025 reads substances, and a notified product has none: a text of
+    /// product that names a listed antimicrobial does not give the group a rule.
+    #[test]
+    fn a_notified_text_that_names_a_listed_antimicrobial_stays_without_substance() {
+        let groups = built(&[notified(
+            "notification:1",
+            "A",
+            Some("AMOXICILINA 500 MG"),
+            &["COMPRIMIDO"],
+        )])
+        .groups;
+        let group = &groups[0];
+        assert_eq!(group["substances"], json!([]));
+        for suggestion in [
+            &group["summary"]["sncr_suggestion"],
+            &group["brands"][0]["sncr_suggestion"],
+        ] {
+            assert_eq!(
+                *suggestion,
+                json!({"status": "none", "types": [], "candidate_types": [], "basis": "no_substance"})
+            );
+        }
+    }
+
     fn group_by_form<'a>(groups: &'a [Value], form: &str) -> &'a Value {
         groups.iter().find(|group| group["form"] == form).unwrap()
     }
