@@ -121,6 +121,7 @@ struct HospitalExclusion {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     article: u8,
     item: u32,
@@ -230,6 +231,16 @@ impl RetentionList {
             }
             for source in prescription_use.quotes.keys() {
                 known(source, &format!("artigo {number}: prescription_use"))?;
+            }
+            // The code applies the hospital exclusion to article 1 and never to
+            // article 2 (the GLP-1 list), so the file has to say the same: a file
+            // without it would give RET to the exclusive hospital use.
+            if (number == 1) != article.hospital_exclusion.is_some() {
+                return Err(if number == 1 {
+                    "artigo 1: sem hospital_exclusion".to_string()
+                } else {
+                    format!("artigo {number}: hospital_exclusion não é aplicado pelo código")
+                });
             }
             if let Some(exclusion) = &article.hospital_exclusion {
                 known(
@@ -938,6 +949,35 @@ mod tests {
         let mut value = raw();
         value["articles"].as_array_mut().unwrap().remove(1);
         assert!(parse_error(&value).contains("artigo 2 ausente"));
+    }
+
+    #[test]
+    fn the_file_is_refused_when_an_entry_has_an_unknown_key() {
+        // A misspelt key (`match_name`) would silently drop a spelling.
+        let mut value = raw();
+        value["substances"][0]["match_name"] = json!(["amoxicilina"]);
+        assert!(parse_error(&value).contains("unknown field"));
+    }
+
+    #[test]
+    fn the_hospital_exclusion_is_required_in_article_1_and_absent_in_article_2() {
+        // Without it, the list would give RET to the exclusive hospital use.
+        let mut value = raw();
+        value["articles"][0]["hospital_exclusion"] = Value::Null;
+        assert!(parse_error(&value).contains("artigo 1: sem hospital_exclusion"));
+
+        let mut value = raw();
+        value["articles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("hospital_exclusion");
+        assert!(parse_error(&value).contains("artigo 1: sem hospital_exclusion"));
+
+        // The code applies the exclusion to article 1 only: article 2 with one is a mismatch.
+        let mut value = raw();
+        value["articles"][1]["hospital_exclusion"] =
+            value["articles"][0]["hospital_exclusion"].clone();
+        assert!(parse_error(&value).contains("artigo 2: hospital_exclusion não é aplicado"));
     }
 
     #[test]
