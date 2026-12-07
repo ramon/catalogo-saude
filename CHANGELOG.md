@@ -99,6 +99,25 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   `d95dca8` (`presentations[]` → `doses[]`, `items[]` → `packages[].offers[]`,
   `registrations[]` → `brands[]`, regra e votos → `audit`) está no README e no
   ADR 0007; o catálogo ainda não saiu numa versão publicada.
+- Catálogo `clinical_notified_medicines` (`--catalog
+  clinical_notified_medicines`), em `clinical-notified-medicines/`, gerado na
+  coleta completa como etapa `[5/10]` (ADR 0008): os medicamentos notificados
+  ativos sem princípio ativo (baixo risco, dinamizados, fitoterápicos), que o
+  `clinical_medicines` não cobre, em um grupo por texto do produto notificado
+  e forma (`key` `notificado:<texto>|<forma>`, `id` `cn-` mais o hash da
+  `key`, `name` o texto como veio), no mesmo formato de grupo do
+  `clinical_medicines` e sem doses nem embalagens (`free_entry: true`: o médico
+  informa a dose e a embalagem), para a aplicação guardar os dois numa tabela
+  só. Em 2026-11-11: 6.861 itens em 1.761 grupos (6.858 `notification:` e os 3
+  radiofármacos `process:`), 9,7 MB em 2 lotes. Sem substância, a sugestão de
+  tipo de receita é `none` com base `no_substance`. Não depende do DCB:
+  falha do DCB derruba só o `clinical_medicines`. Tem os tetos do
+  `clinical_medicines` (1 KiB, caracteres de controle, valores distintos,
+  teto global de 40 MB, 4,1 vezes a saída real) e recusa o catálogo inteiro,
+  sem lotes parciais, ao passá-los.
+- `notified_product` em cada item de `medicines` (aditivo): o
+  `DS_PRODUTO_NOTIFICADO` da primeira linha ativa, sem espaços nas pontas, ou
+  `null`.
 - Catálogo DCB separado (`--catalog dcb`), com as denominações comuns
   brasileiras da Anvisa, em `dcb/`. Cada registro traz `dcb_number`, `name`,
   `cas`, `classification`, `history` (histórico da denominação) e os campos
@@ -120,6 +139,20 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Alterado (incompatível)
 
+- **Os grupos dos dois catálogos clínicos ganham campos (ADR 0008).** Todo
+  grupo traz `catalog` (`clinical_medicines` ou `clinical_notified_medicines`,
+  o nome do catálogo, para distinguir a linha numa tabela única), `free_entry`
+  (`true` quando o grupo não tem doses, 1.098 dos 4.319 grupos) e, em cada
+  marca, `free_entry` (marca sem dose no grupo, 2.961 das 11.925) e `synonyms`
+  (`[]` nos registrados). `id`, `key` e o resto do grupo não mudam. Os
+  sinônimos têm teto de 32 valores e 1 KiB cada, e um caractere de controle
+  neles ou em marca e fabricante recusa o catálogo. Como o formato do grupo
+  ainda não saiu em versão publicada, entra com ele.
+- As mensagens de etapa da coleta completa passam de `[n/9]` a `[n/10]`, com
+  `[5/10]` Medicamentos notificados e as etapas seguintes renumeradas
+  (Cosméticos `[6/10]` a Biomarcadores `[10/10]`); só texto de log. A
+  Portaria 344 e os medicamentos são descartados da memória depois da etapa 5,
+  e as linhas do DCB, depois da etapa 4.
 - **`clinical_medicines` muda de formato do grupo (schema 2, ADR 0007).** Quem
   lê o grupo do master `d95dca8` precisa trocar os campos: `presentations[]`
   → `doses[]`; `presentations[].items[]` → `doses[].packages[].offers[]` (a
