@@ -172,8 +172,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
     tipo das listas da Portaria 344 seguem vencendo, e o vazio que é da
     Portaria (C3, adendo de A1 ou A2 sem dose, C2 e C5 sem via tópica
     comprovada) segue vazio. Isentos de prescrição (`Venda sem Prescrição
-    Médica` como único texto de venda; 34 registros, quase todos neomicina com
-    bacitracina em pomada) e antimicrobianos de uso exclusivo hospitalar
+    Médica` como único texto de venda; 34 registros, 30 com neomicina, 24 deles
+    com bacitracina) e antimicrobianos de uso exclusivo hospitalar
     (art. 1º, § 1º; 59 registros sem tipo) não recebem `RET`.
   - `clinical_medicines`: a regra do escopo (`audit.portaria_rule`) passa a ser
     a da Portaria ajustada pela IN 360/2025, e os registros sem tipo declarado
