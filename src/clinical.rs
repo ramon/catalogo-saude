@@ -5733,6 +5733,48 @@ mod tests {
             group["brands"][0]["sncr_suggestion"]["basis"],
             "registration"
         );
+        // The rule of the Portaria has nothing to check, with a vote or not: the
+        // basis of the rule is `no_substance`, not the one of the vote.
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
+    }
+
+    #[test]
+    fn a_group_of_a_declared_and_an_undeclared_registration_votes_and_keeps_the_rule_basis() {
+        let declared = medicine(
+            "notification:1",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[RCE_TEXT],
+            &[],
+            &[],
+            &[],
+        );
+        let undeclared = medicine(
+            "notification:2",
+            "CINA 1C",
+            "x",
+            &["COMPRIMIDO"],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let groups = untitled_groups_of(&[declared, undeclared], true);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        let basis = |brand: usize| group["brands"][brand]["sncr_suggestion"]["basis"].clone();
+        // Each brand says what it has: the declared one its registration, the other
+        // the missing substance.
+        assert_eq!(basis(0), "registration");
+        assert_eq!(basis(1), "no_substance");
+        // The group follows the vote of the declared registration.
+        assert_eq!(group["summary"]["sncr_suggestion"]["status"], "resolved");
+        assert_eq!(
+            group["summary"]["sncr_suggestion"]["types"],
+            serde_json::json!(["RCE"])
+        );
+        assert_eq!(group["audit"]["portaria_rule"]["basis"], "no_substance");
     }
 
     #[test]
