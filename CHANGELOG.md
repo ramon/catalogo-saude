@@ -121,7 +121,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   de grupo do
   `clinical_medicines` e sem doses nem embalagens (`free_entry: true`: o médico
   informa a dose e a embalagem), para a aplicação guardar os dois numa tabela
-  só. Em 2026-11-11: 6.861 itens em 1.761 grupos (6.858 `notification:` e os 3
+  só. Na base da consulta de 2026-11-11: 6.861 itens em 1.761 grupos (6.858 `notification:` e os 3
   radiofármacos `process:`), 9,7 MB em 2 lotes. Sem substância, a sugestão de
   tipo de receita é `none` com base `no_substance`. Não depende do DCB:
   falha do DCB derruba só o `clinical_medicines`. Tem os tetos do
