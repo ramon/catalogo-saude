@@ -33,6 +33,9 @@ const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 pub(crate) const NOTIFIED: Identity = Identity {
     catalog: "clinical_notified_medicines",
     id_prefix: "cn-",
+    // The text of the key is written by the notifier, so a collision chosen on
+    // purpose would refuse the catalog; 128 bits make it unreachable.
+    id_digits: 32,
     refusal: "Medicamentos notificados recusados",
     adr: "ADR 0008",
     text_fields: &["name", "manufacturer", "notified_product"],
@@ -340,7 +343,7 @@ mod tests {
         let group = group(&groups, "notificado:CINA 1C|GLOBULO");
         // The expected id is the SHA-256 of the key, computed outside the program:
         // printf '%s' 'notificado:CINA 1C|GLOBULO' | sha256sum
-        assert_eq!(group["id"], "cn-8dc2395d33a81a2b");
+        assert_eq!(group["id"], "cn-8dc2395d33a81a2b7ca724ae92943c1f");
         assert_eq!(group["catalog"], "clinical_notified_medicines");
         // The title is the text of the first registration, in the order of the
         // trade name and then of the identifier: `A` comes before `B`.
@@ -385,7 +388,7 @@ mod tests {
             groups[0]["key"],
             "notificado:SIMETICONA 75 MG ML EMULSAO ORAL C|EMULSAO ORAL"
         );
-        assert_eq!(groups[0]["id"], "cn-788ba26475e63f4b");
+        assert_eq!(groups[0]["id"], "cn-788ba26475e63f4b49ea36daaca50422");
     }
 
     #[test]
@@ -674,6 +677,9 @@ mod tests {
         // The ids of the two catalogs never meet.
         assert!(a["id"].as_str().unwrap().starts_with("cm-"));
         assert!(b["id"].as_str().unwrap().starts_with("cn-"));
+        // 16 hexadecimals of the hash for the registered catalog, 32 for this one.
+        assert_eq!(a["id"].as_str().unwrap().len(), "cm-".len() + 16);
+        assert_eq!(b["id"].as_str().unwrap().len(), "cn-".len() + 32);
         assert_eq!(a["catalog"], "clinical_medicines");
         assert_eq!(b["catalog"], "clinical_notified_medicines");
     }

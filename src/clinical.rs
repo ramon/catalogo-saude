@@ -397,6 +397,8 @@ pub(crate) struct Identity {
     pub(crate) catalog: &'static str,
     /// Prefix of the `id` of a group; no two catalogs share one.
     pub(crate) id_prefix: &'static str,
+    /// Hexadecimals of the SHA-256 of the `key` in the `id` of a group.
+    pub(crate) id_digits: usize,
     /// Start of the message of a refusal, before the colon.
     pub(crate) refusal: &'static str,
     /// The ADR a refusal cites.
@@ -413,6 +415,7 @@ pub(crate) struct Identity {
 pub(crate) const CLINICAL: Identity = Identity {
     catalog: "clinical_medicines",
     id_prefix: "cm-",
+    id_digits: 16,
     refusal: "Medicamentos clínicos recusados",
     adr: "ADR 0007",
     text_fields: &["name", "manufacturer"],
@@ -723,15 +726,15 @@ fn compare_concentrations(a: &str, b: &str) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-/// The `id` of a group: the prefix of its catalog and 16 hexadecimals of the
-/// SHA-256 of its `key`.
-pub(crate) fn group_id(prefix: &str, key: &str) -> String {
+/// The `id` of a group: the prefix of its catalog and the first `digits`
+/// hexadecimals of the SHA-256 of its `key`.
+pub(crate) fn group_id(prefix: &str, digits: usize, key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    format!("{prefix}{}", &hex[..16])
+    format!("{prefix}{}", &hex[..digits])
 }
 
 /// One registration inside a group, with the presentations that go to the group.
@@ -1247,7 +1250,7 @@ pub(crate) fn assemble(
     let mut ids = BTreeSet::new();
     let mut output_bytes = 0usize;
     for (key, builder) in builders {
-        let id = group_id(identity.id_prefix, key);
+        let id = group_id(identity.id_prefix, identity.id_digits, key);
         if !ids.insert(id.clone()) {
             return Err(format!(
                 "Identificador de grupo duplicado: {id} ({})",
@@ -4148,15 +4151,20 @@ mod tests {
     #[test]
     fn group_id_is_a_stable_hash_of_the_key() {
         assert_eq!(
-            group_id("cm-", "dcb:1|COMPRIMIDO"),
-            group_id("cm-", "dcb:1|COMPRIMIDO")
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO"),
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO")
         );
         assert_ne!(
-            group_id("cm-", "dcb:1|COMPRIMIDO"),
-            group_id("cm-", "dcb:1|CAPSULA")
+            group_id("cm-", 16, "dcb:1|COMPRIMIDO"),
+            group_id("cm-", 16, "dcb:1|CAPSULA")
         );
         // SHA-256 of the key, first 16 hexadecimal digits.
-        assert_eq!(group_id("cm-", "a"), "cm-ca978112ca1bbdca");
+        assert_eq!(group_id("cm-", 16, "a"), "cm-ca978112ca1bbdca");
+        // The notified catalog takes 32 digits: the same hash, a longer prefix of it.
+        assert_eq!(
+            group_id("cn-", 32, "a"),
+            "cn-ca978112ca1bbdcafac231b39a23dc4d"
+        );
     }
 
     #[test]
@@ -5462,15 +5470,18 @@ mod tests {
     fn group_ids_and_keys_do_not_change_with_the_layout() {
         // The id and the key of the tirzepatide group in the output of `master` d95dca8.
         assert_eq!(
-            group_id("cm-", "dcb:12651|SOLUCAO INJETAVEL"),
+            group_id("cm-", 16, "dcb:12651|SOLUCAO INJETAVEL"),
             "cm-1679be8ed55ced45"
         );
         assert_eq!(
-            group_id("cm-", "dcb:2300|COMPRIMIDO"),
+            group_id("cm-", 16, "dcb:2300|COMPRIMIDO"),
             "cm-3a4a2199bfafe465"
         );
         for group in groups_of(&escitalopram_rows()) {
-            assert_eq!(group["id"], group_id("cm-", group["key"].as_str().unwrap()));
+            assert_eq!(
+                group["id"],
+                group_id("cm-", 16, group["key"].as_str().unwrap())
+            );
         }
     }
 
