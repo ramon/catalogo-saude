@@ -8,6 +8,29 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Catálogo `tuss` (`--catalog tuss`, etapa `[12/12]`, ADR 0011): um documento por
+  código da TUSS 22 (5.969 em 2026-12-08), cruzado com o SIGTAP, em
+  `tuss/procedures/batch-*.json`, com `counts.tuss_procedures` e o relatório
+  `tuss-report.json`. A tabela vem da API da OCL da ANS
+  (`consulta-ocl.apps.sa-1a.mendixcloud.com`, 239 páginas lidas em série, com
+  prazo total de 10 minutos), é conferida e preservada em `sources/` como
+  `ans_tuss22` (`--reuse-sources` a lê sem rede); sem pino de SHA, por ser uma
+  fonte viva em HTTPS. Cada documento traz `code`, `display`, `valid_from`,
+  `valid_until`, `implementation_until`, `area` (`medical`, `other_professionals`
+  ou `dental`), `category` (o grupo pelo prefixo do código, 35 categorias com
+  nomes do projeto aprovados em 2026-12-08, não os da CBHPM), `exam` (marca por
+  subgrupo: 2.809 exames, com a odontologia toda como exame, provisoriamente) e
+  `sigtap`: a lista, vazia quando não há, dos vínculos "Mapeado" da planilha da
+  ANS de 2017 com um SIGTAP do pacote **de qualquer grupo** (3.068 códigos com
+  SIGTAP, 4.137 vínculos), com o código, o nome, o grupo, o subgrupo e a forma de
+  organização, o grau de equivalência (`"1"` a `"5"`, `"dúvida"` ou `null`) e
+  `ms_validated`. Um subgrupo que a referência não conhece sai como não exame e
+  vai para `unclassified_subgroups`; um grupo desconhecido, ou grau ou situação
+  fora do conhecido, recusa só o catálogo `tuss`. Referência nova:
+  `references/tuss_categories.json` (formato do ADR 0002). Tetos novos em
+  `src/source_limits.rs`: `ans_tuss22` 8 MiB, `OCL_PAGE_LIMIT` 256 KiB e
+  `OCL_MAX_PAGES` 300. Atribuição: a TUSS 22 é publicada pela ANS sob a licença
+  CC BY-ND 3.0 (README, "TUSS 22").
 - Catálogo `cid10` (`--catalog cid10`, etapa `[11/11]`, ADR 0010): 14.465
   códigos da CID-10 (2.065 categorias e 12.400 subcategorias) em
   `cid10/batch-*.json`, com `counts.cid10`, ordenados por `code`. O código e o
@@ -36,6 +59,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   repetir também `WouldBlock` (o tempo esgotado de leitura no Unix) e
   `ConnectionRefused`, que antes falhavam na primeira tentativa.
 - Os rótulos das etapas da coleta completa passam de `/10` a `/11`.
+- Os rótulos das etapas da coleta completa passam de `/11` a `/12` (a etapa nova é a `[12/12]`, que depende da `[8/12]`).
+- `src/sigtap.rs` expõe o índice de procedimentos do pacote (com o nome do grupo, do subgrupo e da forma) e as linhas "Mapeado" da planilha da ANS, que o `normalize_sigtap_and_inputs` também usa. A saída de `sigtap/*` não muda (mesmo SHA-256 de cada arquivo, com as mesmas fontes). Numa coleta completa o catálogo `tuss` reaproveita o que a etapa do SIGTAP leu (ADR 0001).
 - Leitura da lista PMC da CMED (`src/cmed.rs`): o link da lista mais recente é
   descoberto na página da CMED (só `https://www.gov.br`, na pasta
   `/anvisa/pt-br/assuntos/medicamentos/cmed/precos/`, com data de calendário
