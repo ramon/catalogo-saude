@@ -1,5 +1,6 @@
 mod anvisa;
 mod biomarkers;
+mod cid10;
 mod clinical;
 mod clinical_notified;
 mod cmed;
