@@ -14,8 +14,11 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   nome vêm das tabelas do SIM v2019 (`OBITOS_CID10_TAB.zip`, `tabdo/CID10_01..22.CNV`,
   por FTP anônimo em modo passivo); quando o nome chega ao limite do campo (98
   caracteres ou mais), o nome completo vem do CSV DATASUS 2008 (`CID10CSV.zip`,
-  por HTTP) pelo mesmo código. O documento traz `code`, `code_dotted`, `kind`,
-  `display`, `display_source`, `truncated` e `sim_marker` (`@`, `&` ou `#`, bruto). O
+  por HTTP) pelo mesmo código. O documento traz 9 campos: `code`, `code_dotted`,
+  `kind`, `display`, `display_source`, `truncated`, `sim_marker` (`@`, `&` ou `#`,
+  bruto) e `replaced_by` (`null` ou o código, sem ponto, para o qual o SIM remete
+  o código: A90 e A91 a A97, e 11 códigos U8x a U82; o gerador tira o ` >> <código>`
+  do `display`, que também sai sem espaço repetido). O
   `cid10-report.json` lista os nomes cortados (6), os que continuam na cauda
   (1) e os avisos de prefixo (1). O SHA-256 de cada uma das 22 tabelas CNV e do
   `CID10CSV.zip` está fixado em `src/cid10.rs`: hash diferente recusa a fonte
@@ -26,7 +29,12 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Transporte FTP (`src/ftp.rs`, crate `suppaftp` sem TLS): download anônimo,
   passivo e binário, dentro de `fetch_file_limited`, com o mesmo teto (por `SIZE`
   e pelo corpo), a mesma gravação, o mesmo `download-control.json` e o mesmo
-  `--reuse-sources`. A coleta passa a precisar de saída FTP (porta 21).
+  `--reuse-sources`. A coleta passa a precisar de saída FTP (porta 21). O
+  download tem prazo total de 10 minutos por tentativa, com erro claro e sem nova
+  tentativa.
+- O laço de nova tentativa de download de todas as fontes (não só do FTP) passa a
+  repetir também `WouldBlock` (o tempo esgotado de leitura no Unix) e
+  `ConnectionRefused`, que antes falhavam na primeira tentativa.
 - Os rótulos das etapas da coleta completa passam de `/10` a `/11`.
 - Leitura da lista PMC da CMED (`src/cmed.rs`): o link da lista mais recente é
   descoberto na página da CMED (só `https://www.gov.br`, na pasta

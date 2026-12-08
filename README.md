@@ -366,19 +366,20 @@ O catálogo `cid10` (ADR 0010) publica os códigos da CID-10 usada no Brasil, s�
 - **SIM, tabelas TabWin v2019** (`cid10_sim`): `ftp://ftp.datasus.gov.br/dissemin/publicos/SIM/CID10/TAB/OBITOS_CID10_TAB.zip`, os 22 arquivos `OBITOS_CID10_TAB/tabdo/CID10_01..22.CNV`. Dão todos os códigos (inclusive U07.1 e U09.9) e o nome de cada um. O rótulo cabe num campo de largura fixa, e o nome mais longo chega cortado.
 - **CSV DATASUS 2008** (`cid10_datasus_2008`): `http://www2.datasus.gov.br/cid10/V2008/downloads/CID10CSV.zip` (`CID-10-CATEGORIAS.CSV` e `CID-10-SUBCATEGORIAS.CSV`), com os nomes completos, mas sem os códigos novos. O servidor só responde em HTTP.
 
-O FTP é anônimo, em modo passivo (porta 21 de saída), pelo crate `suppaftp` sem TLS. Como o transporte das duas fontes é texto aberto, o **SHA-256 de cada fonte está fixado no código** (`src/cid10.rs`): o de cada um dos 22 CNV (o do ZIP não, porque ele muda com as outras tabelas) e o do `CID10CSV.zip`. Hash diferente recusa a fonte, e a mensagem cita o arquivo. Nenhuma flag nem variável de ambiente relaxa os pinos.
+O FTP é anônimo, em modo passivo (porta 21 de saída), pelo crate `suppaftp` sem TLS, com prazo total de 10 minutos por tentativa (conexão, login e corpo; passado o prazo, o erro cita a fonte e o prazo, e a coleta não tenta de novo). Como o transporte das duas fontes é texto aberto, o **SHA-256 de cada fonte está fixado no código** (`src/cid10.rs`): o de cada um dos 22 CNV (o do ZIP não, porque ele muda com as outras tabelas) e o do `CID10CSV.zip`. Hash diferente recusa a fonte, e a mensagem cita o arquivo. Nenhuma flag nem variável de ambiente relaxa os pinos.
 
-**Documento.** Cada código é um objeto com exatamente estes campos:
+**Documento.** Cada código é um objeto com exatamente estes 9 campos, nesta ordem:
 
 ```json
-{"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio cholerae 01, biótipo cholerae","display_source":"sim_2019","truncated":false,"sim_marker":null}
+{"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio cholerae 01, biótipo cholerae","display_source":"sim_2019","truncated":false,"sim_marker":null,"replaced_by":null}
 ```
 
 - `code`: sem ponto, `^[A-Z][0-9]{2}[0-9]?$` (`A00`, `A000`). `code_dotted`: igual ao `code` na categoria e `A00.0` na subcategoria.
 - `kind`: `category` (3 caracteres) ou `subcategory` (4).
-- `display`: o nome, em Unicode, sem limpeza. `display_source`: `sim_2019` ou `datasus_2008`.
+- `display`: o nome, em Unicode, com os espaços repetidos reduzidos a um e sem espaço nas pontas (7 nomes tinham espaço duplo, como A32.7, J09 e G04.1); fora isso, sem limpeza. Nunca traz a remissão `>>` (ver `replaced_by`). `display_source`: `sim_2019` ou `datasus_2008`.
 - `truncated`: `true` quando o nome está no limite do campo do SIM e não há como completá-lo (ver abaixo).
-- `sim_marker`: `null`, `@`, `&` ou `#`, o marcador que precede o código no SIM. O pacote não traz legenda, então o valor vai bruto e nenhum código é descartado por causa dele (os 105 códigos `#` parecem descontinuados pela OMS, como I84 e A90, mas continuam no SIGTAP).
+- `sim_marker`: `null`, `@`, `&` ou `#`, o marcador que precede o código no SIM. O pacote não traz legenda, então o valor vai bruto e nenhum código é descartado por causa dele (os 105 códigos `#` continuam no SIGTAP e na lista; o marcador não é interpretado).
+- `replaced_by`: `null` ou o código para o qual o SIM remete o código, sem ponto, no mesmo formato de `code`. O SIM escreve a remissão no fim do nome (`Dengue [dengue clássico] >> A97`); o gerador a tira do `display` e a publica aqui. São 13 códigos: A90 e A91 apontam para A97, e U80, U800, U801, U808, U81, U810, U818, U88, U89, U898 e U899 apontam para U82. Uma remissão fora do formato ` >> <código>` no fim do nome, ou para um código que não está na lista, recusa o catálogo (a lista é fechada e os pinos garantem a fonte: um destino que não existe é um erro da fonte, não um dado). O código antigo continua na lista.
 
 **Regra do nome.** O nome vem do rótulo do SIM, com `trim`. Se o campo (código mais rótulo) chega a 98 caracteres ou mais, sem continuação na cauda da linha, o nome pode estar cortado: o nome do CSV de 2008 **com o mesmo código** o substitui (`display_source = datasus_2008`). O limite é 98 e não 99 porque o corte também cai num espaço. A comparação dos começos dos nomes não é chave, só conferência: se o nome do SIM não for o começo do nome de 2008 (depois de unificar as aspas `´`, `` ` ``, `"`, `“`, `”`, `‘` e `’`), o código entra em `prefix_warnings` e no `stderr`, e o nome de 2008 vale mesmo assim. Um nome no limite cujo código não está no CSV fica com o nome do SIM e `truncated = true`. Só o C88.4 tem o rótulo continuando depois do código da cauda (o texto é colado sem separador, 116 caracteres).
 
