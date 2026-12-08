@@ -8,7 +8,7 @@ use crate::source_limits::{
 use encoding_rs::WINDOWS_1252;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{Cursor, Read},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -23,6 +23,76 @@ pub fn normalize_sigtap(
     normalize_sigtap_with(bytes, ans_bytes, &ARCHIVE, &SIGTAP_TABLES)
 }
 
+/// A SIGTAP code or name pair: the code of a group, subgroup or form of
+/// organization and its name (empty when the package has no row for it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub code: String,
+    pub name: String,
+}
+
+/// A procedure of the SIGTAP and where it sits in the hierarchy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SigtapProcedure {
+    pub name: String,
+    pub group: Named,
+    pub subgroup: Named,
+    pub form: Named,
+}
+
+/// The procedures of the SIGTAP package by code, of every group.
+pub(crate) type ProcedureIndex = BTreeMap<String, SigtapProcedure>;
+
+/// A row of the ANS spreadsheet whose "Status Final" is "Mapeado", as the
+/// sheet has it: the codes padded to their width (empty when not a number), the
+/// grade and the situation untouched. The reader refuses nothing; whoever
+/// uses a value decides what it may be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MappedRow {
+    pub tuss_code: String,
+    pub tuss_name: String,
+    pub sigtap_code: String,
+    pub grade: String,
+    pub situation: String,
+}
+
+/// What the TUSS 22 catalog reads of the SIGTAP and ANS sources.
+pub(crate) struct TussInputs {
+    pub procedures: ProcedureIndex,
+    pub mapped: Vec<MappedRow>,
+}
+
+/// The SIGTAP tables and the ANS spreadsheet as the TUSS 22 catalog needs
+/// them, without building any of the batches of the `sigtap` catalog.
+pub(crate) fn tuss_inputs(
+    bytes: &[u8],
+    ans_bytes: &[u8],
+) -> Result<TussInputs, Box<dyn std::error::Error>> {
+    let tables = read_tables(bytes, &ARCHIVE, &SIGTAP_TABLES)?;
+    let groups = index(&tables, "tb_grupo", "CO_GRUPO");
+    let subgroups = composite_index(&tables, "tb_sub_grupo", &["CO_GRUPO", "CO_SUB_GRUPO"]);
+    let organizations = composite_index(
+        &tables,
+        "tb_forma_organizacao",
+        &["CO_GRUPO", "CO_SUB_GRUPO", "CO_FORMA_ORGANIZACAO"],
+    );
+    let mut procedures = ProcedureIndex::new();
+    for row in tables.get("tb_procedimento").into_iter().flatten() {
+        let code = get(row, "CO_PROCEDIMENTO");
+        if code.is_empty() {
+            continue;
+        }
+        let hierarchy = hierarchy(row, &groups, &subgroups, &organizations)?;
+        procedures
+            .entry(code)
+            .or_insert_with(|| hierarchy.procedure(row));
+    }
+    Ok(TussInputs {
+        procedures,
+        mapped: read_ans_rows(ans_bytes)?,
+    })
+}
+
 /// `normalize_sigtap` with explicit limits, for the tests.
 fn normalize_sigtap_with(
     bytes: &[u8],
@@ -30,6 +100,19 @@ fn normalize_sigtap_with(
     archive_limits: &ZipLimits,
     table_limits: &TableLimits,
 ) -> Result<Normalized, Box<dyn std::error::Error>> {
+    normalize_sigtap_and_inputs_with(bytes, ans_bytes, archive_limits, table_limits)
+        .map(|(normalized, _)| normalized)
+}
+
+/// The tables of the SIGTAP package by name, each a list of rows by column.
+type Tables = HashMap<String, Vec<HashMap<String, String>>>;
+
+/// Reads the tables that have a layout in the package, within the limits.
+fn read_tables(
+    bytes: &[u8],
+    archive_limits: &ZipLimits,
+    table_limits: &TableLimits,
+) -> Result<Tables, Box<dyn std::error::Error>> {
     let mut z = open_zip(bytes, archive_limits, "sigtap")?;
     let names = (0..z.len())
         .map(|i| z.by_index(i).map(|f| f.name().to_string()))
@@ -127,6 +210,18 @@ fn normalize_sigtap_with(
         );
         tables.insert(t, rows);
     }
+    Ok(tables)
+}
+
+/// The batches of the `sigtap` catalog, and what the TUSS 22 catalog reads of
+/// the same sources.
+fn normalize_sigtap_and_inputs_with(
+    bytes: &[u8],
+    ans_bytes: &[u8],
+    archive_limits: &ZipLimits,
+    table_limits: &TableLimits,
+) -> Result<(Normalized, TussInputs), Box<dyn std::error::Error>> {
+    let tables = read_tables(bytes, archive_limits, table_limits)?;
     let groups = index(&tables, "tb_grupo", "CO_GRUPO");
     let group = groups.get("02").ok_or("Grupo SIGTAP 02 ausente")?;
     if normalize_name(group.get("NO_GRUPO").map(String::as_str).unwrap_or(""))
@@ -146,22 +241,22 @@ fn normalize_sigtap_with(
     let mut health_codes = BTreeSet::new();
     let mut all_codes = BTreeSet::new();
     let mut health_procs = Vec::new();
+    let mut procedure_index = ProcedureIndex::new();
     for p in &all {
         let code = get(p, "CO_PROCEDIMENTO");
         if code.is_empty() {
             continue;
         }
-        let (subgroup, org) = procedure_hierarchy(p)?;
-        let group_code = &code[..2];
-        let group_row = groups.get(group_code).ok_or_else(|| {
-            format!(
-                "Grupo SIGTAP {} ausente para {}",
-                log_text(group_code),
-                log_text(&code)
-            )
-        })?;
-        let subgroup_row = subgroups.get(&subgroup);
-        let organization_row = organizations.get(&org);
+        let place = hierarchy(p, &groups, &subgroups, &organizations)?;
+        let group_code = place.group_code.as_str();
+        let group_row = place.group_row;
+        let subgroup = place.subgroup.clone();
+        let org = place.organization.clone();
+        let subgroup_row = place.subgroup_row;
+        let organization_row = place.organization_row;
+        procedure_index
+            .entry(code.clone())
+            .or_insert_with(|| place.procedure(p));
         all_codes.insert(code.clone());
         if matches!(group_code, "03" | "04") {
             health_codes.insert(code.clone());
@@ -231,7 +326,8 @@ fn normalize_sigtap_with(
             }
         }
     }
-    mappings.extend(parse_ans_crosswalk(ans_bytes, &all_codes, &tuss)?);
+    let mapped = read_ans_rows(ans_bytes)?;
+    mappings.extend(crosswalk_rows(&mapped, &all_codes, &tuss));
     let all_mappings = mappings;
     let catalog_codes = diagnostic_codes
         .union(&health_codes)
@@ -275,7 +371,13 @@ fn normalize_sigtap_with(
         "TUSS: {} vínculos SIGTAP e ANS para os grupos 02, 03 e 04",
         catalog_mappings.len()
     );
-    Ok((procs, catalog_mappings, cids, links, health_procs))
+    Ok((
+        (procs, catalog_mappings, cids, links, health_procs),
+        TussInputs {
+            procedures: procedure_index,
+            mapped,
+        },
+    ))
 }
 
 fn procedure_hierarchy(
@@ -288,11 +390,74 @@ fn procedure_hierarchy(
     Ok((code[..4].to_string(), code[..6].to_string()))
 }
 
-fn parse_ans_crosswalk(
-    bytes: &[u8],
-    diagnostic: &BTreeSet<String>,
-    tuss: &HashMap<String, HashMap<String, String>>,
-) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+/// Where a procedure sits in the hierarchy of the SIGTAP, with the rows that
+/// name each level.
+struct Hierarchy<'a> {
+    group_code: String,
+    group_row: &'a HashMap<String, String>,
+    subgroup: String,
+    subgroup_row: Option<&'a HashMap<String, String>>,
+    organization: String,
+    organization_row: Option<&'a HashMap<String, String>>,
+}
+
+impl Hierarchy<'_> {
+    fn procedure(&self, row: &HashMap<String, String>) -> SigtapProcedure {
+        SigtapProcedure {
+            name: get(row, "NO_PROCEDIMENTO"),
+            group: Named {
+                code: self.group_code.clone(),
+                name: get(self.group_row, "NO_GRUPO"),
+            },
+            subgroup: Named {
+                code: self.subgroup.clone(),
+                name: self
+                    .subgroup_row
+                    .map(|r| get(r, "NO_SUB_GRUPO"))
+                    .unwrap_or_default(),
+            },
+            form: Named {
+                code: self.organization.clone(),
+                name: self
+                    .organization_row
+                    .map(|r| get(r, "NO_FORMA_ORGANIZACAO"))
+                    .unwrap_or_default(),
+            },
+        }
+    }
+}
+
+/// The group, subgroup and form of organization of a procedure row. The code
+/// must have ten digits and its group must exist.
+fn hierarchy<'a>(
+    row: &HashMap<String, String>,
+    groups: &'a HashMap<String, HashMap<String, String>>,
+    subgroups: &'a HashMap<String, HashMap<String, String>>,
+    organizations: &'a HashMap<String, HashMap<String, String>>,
+) -> Result<Hierarchy<'a>, Box<dyn std::error::Error>> {
+    let code = get(row, "CO_PROCEDIMENTO");
+    let (subgroup, organization) = procedure_hierarchy(row)?;
+    let group_code = code[..2].to_string();
+    let group_row = groups.get(&group_code).ok_or_else(|| {
+        format!(
+            "Grupo SIGTAP {} ausente para {}",
+            log_text(&group_code),
+            log_text(&code)
+        )
+    })?;
+    Ok(Hierarchy {
+        group_code,
+        group_row,
+        subgroup_row: subgroups.get(&subgroup),
+        subgroup,
+        organization_row: organizations.get(&organization),
+        organization,
+    })
+}
+
+/// Every row of the sheet "Mapeamento ativos" of the ANS spreadsheet whose
+/// "Status Final" is "Mapeado", in the order of the sheet.
+fn read_ans_rows(bytes: &[u8]) -> Result<Vec<MappedRow>, Box<dyn std::error::Error>> {
     let mut z = open_zip(bytes, &ARCHIVE, "ans_tuss_sigtap")?;
     let names = (0..z.len())
         .map(|i| z.by_index(i).map(|f| f.name().to_string()))
@@ -331,6 +496,28 @@ fn parse_ans_crosswalk(
             .unwrap_or_default()
     };
     let mut out = Vec::new();
+    for row in range.rows().skip(1) {
+        if val(row, "Status Final") != "Mapeado" {
+            continue;
+        }
+        out.push(MappedRow {
+            tuss_code: digits_padded(&val(row, "Código TUSS"), 8),
+            tuss_name: val(row, "Termo TUSS"),
+            sigtap_code: digits_padded(&val(row, "Código Sigtap Final"), 10),
+            grade: val(row, "Grau de equivalencia"),
+            situation: val(row, "Situação do Mapeamento"),
+        });
+    }
+    Ok(out)
+}
+
+/// The rows of the crosswalk of the `sigtap` catalog: the mapped rows whose
+/// SIGTAP code is in `diagnostic` and whose TUSS code is in `tuss`.
+fn crosswalk_rows(
+    mapped: &[MappedRow],
+    diagnostic: &BTreeSet<String>,
+    tuss: &HashMap<String, HashMap<String, String>>,
+) -> Vec<Value> {
     let grade_label = [
         ("1", "Equivalência lexical e conceitual"),
         ("2", "Equivalência conceitual com sinonímia"),
@@ -340,21 +527,15 @@ fn parse_ans_crosswalk(
     ]
     .into_iter()
     .collect::<HashMap<_, _>>();
-    for row in range.rows().skip(1) {
-        let sc = digits_padded(&val(row, "Código Sigtap Final"), 10);
-        if !diagnostic.contains(&sc) || val(row, "Status Final") != "Mapeado" {
+    let mut out = Vec::new();
+    for row in mapped {
+        if !diagnostic.contains(&row.sigtap_code) || !tuss.contains_key(&row.tuss_code) {
             continue;
         }
-        let tc = digits_padded(&val(row, "Código TUSS"), 8);
-        if !tuss.contains_key(&tc) {
-            continue;
-        }
-        let grade = val(row, "Grau de equivalencia")
-            .trim_end_matches(".0")
-            .to_string();
-        out.push(json!({"sigtap_code":sc,"tuss_code":tc,"tuss_name":val(row,"Termo TUSS"),"source":"ANS","source_revision":"","equivalence_grade":grade,"equivalence_label":grade_label.get(grade.as_str()).copied().unwrap_or(""),"mapping_status":"Mapeado","mapping_situation":val(row,"Situação do Mapeamento")}));
+        let grade = row.grade.trim_end_matches(".0");
+        out.push(json!({"sigtap_code":row.sigtap_code,"tuss_code":row.tuss_code,"tuss_name":row.tuss_name,"source":"ANS","source_revision":"","equivalence_grade":grade,"equivalence_label":grade_label.get(grade).copied().unwrap_or(""),"mapping_status":"Mapeado","mapping_situation":row.situation}));
     }
-    Ok(out)
+    out
 }
 fn digits_padded(raw: &str, width: usize) -> String {
     let s = raw.trim().trim_end_matches(".0");
@@ -822,6 +1003,155 @@ mod tests {
         assert!(error.contains("entradas do ZIP"), "{error}");
     }
 
+    /// A SIGTAP package with the hierarchy tables (two groups, two subgroups,
+    /// one form) and the procedures given; the layouts are fixed.
+    fn hierarchy_package(procedures: &[&str]) -> Vec<u8> {
+        let header = "Coluna,Tamanho,Inicio,Fim,Tipo\n";
+        let tables: [(&str, &str, String); 4] = [
+            (
+                "tb_grupo",
+                "CO_GRUPO,2,1,2,CHAR\nNO_GRUPO,58,3,60,CHAR\n",
+                "02Procedimentos com finalidade diagnostica\n03Procedimentos clinicos\n".into(),
+            ),
+            (
+                "tb_sub_grupo",
+                "CO_GRUPO,2,1,2,CHAR\nCO_SUB_GRUPO,2,3,4,CHAR\nNO_SUB_GRUPO,36,5,40,CHAR\n",
+                "0202Diagnostico em laboratorio clinico\n0301Consultas\n".into(),
+            ),
+            (
+                "tb_forma_organizacao",
+                "CO_GRUPO,2,1,2,CHAR\nCO_SUB_GRUPO,2,3,4,CHAR\nCO_FORMA_ORGANIZACAO,2,5,6,CHAR\nNO_FORMA_ORGANIZACAO,34,7,40,CHAR\n",
+                "020201Exames bioquimicos\n".into(),
+            ),
+            (
+                "tb_procedimento",
+                "CO_PROCEDIMENTO,10,1,10,CHAR\nNO_PROCEDIMENTO,30,11,40,CHAR\n",
+                procedures.join("\n") + "\n",
+            ),
+        ];
+        let mut entries = vec![];
+        for name in ["versao", "config.inf"] {
+            entries.push((name.to_string(), b"x".to_vec()));
+        }
+        for table in ["tb_cid", "rl_procedimento_cid"] {
+            entries.push((format!("{table}_layout.txt"), header.as_bytes().to_vec()));
+            entries.push((format!("{table}.txt"), Vec::new()));
+        }
+        for (table, columns, data) in &tables {
+            entries.push((
+                format!("{table}_layout.txt"),
+                format!("{header}{columns}").into_bytes(),
+            ));
+            entries.push((format!("{table}.txt"), data.clone().into_bytes()));
+        }
+        let borrowed = entries
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.clone()))
+            .collect::<Vec<_>>();
+        zip(&borrowed)
+    }
+
+    fn mapping_workbook(rows: &[[Cell; 6]]) -> Vec<u8> {
+        let head = [
+            Cell::Text("Código TUSS"),
+            Cell::Text("Termo TUSS"),
+            Cell::Text("Código Sigtap Final"),
+            Cell::Text("Status Final"),
+            Cell::Text("Grau de equivalencia "),
+            Cell::Text("Situação do Mapeamento"),
+        ];
+        let mut all: Vec<&[Cell]> = vec![&head];
+        all.extend(rows.iter().map(|row| row.as_slice()));
+        zip(&[("mapeamento.xlsx", workbook(&[("Mapeamento ativos", &all)]))])
+    }
+
+    #[test]
+    fn the_procedure_index_names_the_group_the_subgroup_and_the_form() {
+        let bytes = hierarchy_package(&[
+            "0202010732Albumina                       ",
+            "0301010072Consulta medica                ",
+        ]);
+        let (_, inputs) = normalize_sigtap_and_inputs_with(
+            &bytes,
+            &mapping_workbook(&[]),
+            &ARCHIVE,
+            &SIGTAP_TABLES,
+        )
+        .unwrap();
+        assert_eq!(inputs.procedures.len(), 2);
+        let albumin = &inputs.procedures["0202010732"];
+        assert_eq!(albumin.name, "Albumina");
+        assert_eq!(
+            (albumin.group.code.as_str(), albumin.group.name.as_str()),
+            ("02", "Procedimentos com finalidade diagnostica")
+        );
+        assert_eq!(
+            (
+                albumin.subgroup.code.as_str(),
+                albumin.subgroup.name.as_str()
+            ),
+            ("0202", "Diagnostico em laboratorio clinico")
+        );
+        assert_eq!(
+            (albumin.form.code.as_str(), albumin.form.name.as_str()),
+            ("020201", "Exames bioquimicos")
+        );
+        // A form without a row of its own keeps its code and has no name.
+        let visit = &inputs.procedures["0301010072"];
+        assert_eq!(visit.group.name, "Procedimentos clinicos");
+        assert_eq!(visit.subgroup.name, "Consultas");
+        assert_eq!(
+            (visit.form.code.as_str(), visit.form.name.as_str()),
+            ("030101", "")
+        );
+    }
+
+    #[test]
+    fn the_mapped_rows_come_raw_whatever_the_group_or_the_values() {
+        let bytes = hierarchy_package(&["0202010732Albumina                       "]);
+        let ans = mapping_workbook(&[
+            [
+                Cell::Number(40301222.0),
+                Cell::Text("Albumina - pesquisa"),
+                Cell::Number(202010732.0),
+                Cell::Text("Mapeado"),
+                Cell::Text("dúvida"),
+                Cell::Text("Validado pelo MS"),
+            ],
+            // Not mapped: no row.
+            [
+                Cell::Number(40301230.0),
+                Cell::Text("Outro"),
+                Cell::Empty,
+                Cell::Text("Não existe na Sigtap"),
+                Cell::Number(5.0),
+                Cell::Empty,
+            ],
+            // A SIGTAP code that is not in the package, and a grade that is a number.
+            [
+                Cell::Number(40301249.0),
+                Cell::Text("Terceiro"),
+                Cell::Number(999999999.0),
+                Cell::Text("Mapeado"),
+                Cell::Number(2.0),
+                Cell::Text("Ativo"),
+            ],
+        ]);
+        let (_, inputs) =
+            normalize_sigtap_and_inputs_with(&bytes, &ans, &ARCHIVE, &SIGTAP_TABLES).unwrap();
+        assert_eq!(inputs.mapped.len(), 2);
+        let first = &inputs.mapped[0];
+        assert_eq!(first.tuss_code, "40301222");
+        assert_eq!(first.sigtap_code, "0202010732");
+        assert_eq!(first.grade, "dúvida");
+        assert_eq!(first.situation, "Validado pelo MS");
+        // Nothing is refused here: the catalog of the SIGTAP never read these values.
+        let second = &inputs.mapped[1];
+        assert_eq!(second.sigtap_code, "0999999999");
+        assert_eq!(second.grade, "2");
+        assert_eq!(second.situation, "Ativo");
+    }
+
     #[test]
     fn ans_crosswalk_reads_the_mapped_rows_through_the_guarded_reader() {
         let book = workbook(&[(
@@ -848,7 +1178,7 @@ mod tests {
         let bytes = zip(&[("mapeamento.xlsx", book)]);
         let diagnostic = BTreeSet::from(["0301010072".to_string()]);
         let tuss = HashMap::from([("10101012".to_string(), HashMap::new())]);
-        let rows = parse_ans_crosswalk(&bytes, &diagnostic, &tuss).unwrap();
+        let rows = crosswalk_rows(&read_ans_rows(&bytes).unwrap(), &diagnostic, &tuss);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["sigtap_code"], "0301010072");
         assert_eq!(rows[0]["tuss_code"], "10101012");
@@ -856,6 +1186,6 @@ mod tests {
         assert_eq!(rows[0]["mapping_situation"], "Ativo");
         // Another workbook in the ZIP is read the same way and fails on the sheet.
         let other = zip(&[("outra.xlsx", workbook(&[("Outra", &[&[Cell::Text("x")]])]))]);
-        assert!(parse_ans_crosswalk(&other, &diagnostic, &tuss).is_err());
+        assert!(read_ans_rows(&other).is_err());
     }
 }
