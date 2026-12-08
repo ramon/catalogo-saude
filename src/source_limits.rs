@@ -1346,7 +1346,7 @@ mod tests {
                 names.insert(capture[1].to_string());
             }
         }
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(names.len(), 11, "{names:?}");
         for name in &names {
             assert!(
                 DOWNLOAD_LIMITS.iter().any(|(known, _, _)| known == name),

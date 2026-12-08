@@ -7,7 +7,9 @@
 //! by the start of the name). Both sources travel over plain text (FTP and
 //! HTTP), so the SHA-256 of what is read is pinned in this file.
 
+use crate::downloads::Manifest;
 use crate::log_text::log_text;
+use crate::output::{write_atomic, write_batches};
 use crate::source_limits::{ARCHIVE, BoxError, CID10_SIM_ARCHIVE, open_zip};
 use encoding_rs::WINDOWS_1252;
 use regex::Regex;
@@ -16,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    path::Path,
     sync::LazyLock,
 };
 
@@ -193,6 +196,24 @@ pub fn normalize_with(
     let sim = read_sim(pins, sim_zip)?;
     let datasus = read_datasus_2008(pins, csv_zip)?;
     build(ceilings, sim, &datasus)
+}
+
+/// Writes the batches in `cid10/`, `counts.cid10` of the manifest and the
+/// report of the run (`cid10-report.json`, which the consumers do not read).
+pub fn publish(
+    normalized: Normalized,
+    output: &Path,
+    batch_size: usize,
+    manifest: &mut Manifest,
+) -> Result<(), BoxError> {
+    let Normalized { documents, report } = normalized;
+    let count = write_batches(output, "cid10", documents, batch_size)?;
+    manifest.counts.insert("cid10".into(), count);
+    write_atomic(
+        &output.join("cid10-report.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(())
 }
 
 /// One data line of a CNV table.
@@ -1197,6 +1218,45 @@ mod tests {
         ceilings.max_prefix_warnings = 0;
         let error = error_of(normalize_with(&f.pins(), &ceilings, &f.sim, &f.csv));
         assert!(error.contains("avisos de prefixo"), "{error}");
+    }
+
+    #[test]
+    fn publish_writes_the_batches_the_count_and_the_report() {
+        let f = fixture(
+            &[
+                ("A00 Cólera".into(), "A00"),
+                ("A000 Cólera devida".into(), "A000"),
+                ("A001 Cólera El Tor".into(), "A001"),
+            ],
+            &["A00|Cólera"],
+            &[],
+        );
+        let mut ceilings = SMALL;
+        ceilings.min_subcategories = 2;
+        let normalized = normalize_with(&f.pins(), &ceilings, &f.sim, &f.csv).unwrap();
+        let documents = normalized.documents.clone();
+        let report = normalized.report.clone();
+        let output =
+            std::env::temp_dir().join(format!("catalogo-cid10-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&output);
+        let mut manifest = Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: Default::default(),
+            counts: Default::default(),
+            timings_ms: Default::default(),
+            total_elapsed_ms: 0,
+            catalog_errors: Default::default(),
+        };
+        publish(normalized, &output, 2, &mut manifest).unwrap();
+        assert_eq!(manifest.counts["cid10"], 3);
+        let read = |path: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(output.join(path)).unwrap()).unwrap()
+        };
+        assert_eq!(read("cid10/batch-000001.json"), json!(documents[..2]));
+        assert_eq!(read("cid10/batch-000002.json"), json!(documents[2..]));
+        assert_eq!(read("cid10-report.json"), report);
+        std::fs::remove_dir_all(&output).unwrap();
     }
 
     #[test]

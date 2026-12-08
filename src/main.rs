@@ -30,9 +30,9 @@ use clap::{Parser, ValueEnum};
 use cmed::PmcList;
 use cosmetics::normalize_cosmetics;
 use downloads::{
-    ANS, CANNABIS, CMED_PRICE_LISTS_PAGE, COSMETICS, DownloadControl, MED_CONSULT, Manifest,
-    PORTARIA, fetch, fetch_file, has_preserved_source, latest_cmed_pmc_url, latest_sigtap_url,
-    record_phase,
+    ANS, CANNABIS, CID10_DATASUS_2008, CID10_SIM, CMED_PRICE_LISTS_PAGE, COSMETICS,
+    DownloadControl, MED_CONSULT, Manifest, PORTARIA, fetch, fetch_file, has_preserved_source,
+    latest_cmed_pmc_url, latest_sigtap_url, record_phase,
 };
 use log_text::log_escape;
 use output::{remove_stale_batches, write_atomic, write_batches, write_batches_by_status};
@@ -83,6 +83,8 @@ enum Catalog {
     ClinicalMedicines,
     #[value(name = "clinical_notified_medicines")]
     ClinicalNotifiedMedicines,
+    #[value(name = "cid10")]
+    Cid10,
 }
 
 impl Catalog {
@@ -98,6 +100,7 @@ impl Catalog {
             Self::Dcb => "dcb",
             Self::ClinicalMedicines => "clinical_medicines",
             Self::ClinicalNotifiedMedicines => "clinical_notified_medicines",
+            Self::Cid10 => "cid10",
         }
     }
 }
@@ -384,7 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[1/10] Portaria 344: obtenção e gravação das listas");
+            eprintln!("[1/11] Portaria 344: obtenção e gravação das listas");
             let rows = load_portaria_rows(
                 &client,
                 args.reuse_sources,
@@ -421,7 +424,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/10] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
+            eprintln!("[2/11] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -481,7 +484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clinical_inputs = StageData::Failed(error.clone());
     }
     run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/10] Denominações Comuns Brasileiras da Farmacopeia");
+        eprintln!("[3/11] Denominações Comuns Brasileiras da Farmacopeia");
         let project_root = reference_root()?;
         let legend = dcb::load_classification_legend(&project_root)?;
         let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
@@ -536,7 +539,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[4/10] Medicamentos clínicos: agrupamento por substância DCB e forma");
+            eprintln!("[4/11] Medicamentos clínicos: agrupamento por substância DCB e forma");
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
             let rules = clinical::load_rules(&project_root).map_err(|error| {
@@ -623,7 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut manifest,
         |manifest| {
             eprintln!(
-                "[5/10] Medicamentos notificados: agrupamento por produto notificado e forma"
+                "[5/11] Medicamentos notificados: agrupamento por produto notificado e forma"
             );
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
@@ -699,7 +702,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[6/10] Cosméticos");
+            eprintln!("[6/11] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -717,7 +720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[7/10] Produtos de cannabis");
+        eprintln!("[7/11] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -746,7 +749,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     });
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[8/10] SIGTAP, TUSS e CID-10");
+        eprintln!("[8/11] SIGTAP, TUSS e CID-10");
         let sigtap_url = latest_sigtap_url(&client)?;
         let sigtap = fetch(
             &client,
@@ -822,7 +825,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[9/10] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[9/11] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -853,7 +856,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[10/10] Biomarcadores e faixas de referência");
+            eprintln!("[10/11] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
@@ -874,6 +877,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         },
     );
+    run_catalog(Catalog::Cid10, args.catalog, &mut manifest, |manifest| {
+        eprintln!("[11/11] CID-10 (SIM 2019 + DATASUS 2008)");
+        let sim = fetch(
+            &client,
+            "cid10_sim",
+            CID10_SIM,
+            args.reuse_sources,
+            &args.output,
+            manifest,
+            &mut download_control,
+        )?;
+        let datasus = fetch(
+            &client,
+            "cid10_datasus_2008",
+            CID10_DATASUS_2008,
+            args.reuse_sources,
+            &args.output,
+            manifest,
+            &mut download_control,
+        )?;
+        let phase_started = Instant::now();
+        let normalized = cid10::normalize(&sim, &datasus)?;
+        drop((sim, datasus));
+        cid10::publish(normalized, &args.output, args.batch_size, manifest)?;
+        record_phase(manifest, "normalize_and_write.cid10", phase_started);
+        Ok(())
+    });
     manifest.total_elapsed_ms = run_started.elapsed().as_millis();
     eprintln!(
         "Tempo total da coleta: {:.3}s",

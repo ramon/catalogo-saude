@@ -212,6 +212,10 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
         ),
         ("sigtap", text("INVALID ZIP")),
         ("ans_tuss_sigtap", text("INVALID ZIP")),
+        // The CID-10 sources are preserved and invalid, so the stage fails
+        // without the network (its pins refuse any real source anyway).
+        ("cid10_sim", text("INVALID ZIP")),
+        ("cid10_datasus_2008", text("INVALID ZIP")),
         ("dcb", dcb),
     ];
     let mut files = Vec::new();
@@ -282,6 +286,9 @@ fn assert_isolation(corrupt: Option<&str>) {
     let manifest = manifest_of(&fixture, &logs);
     assert!(manifest["catalog_errors"]["cosmetics"].is_string());
     assert!(manifest["catalog_errors"]["sigtap"].is_string());
+    assert!(manifest["catalog_errors"]["cid10"].is_string(), "{logs}");
+    assert!(manifest["counts"].get("cid10").is_none());
+    assert!(!fixture.0.join("cid10").exists());
     assert_eq!(manifest["counts"]["cannabis"], 1, "{logs}");
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("cosmetics").is_none());
@@ -454,18 +461,18 @@ fn assert_isolation(corrupt: Option<&str>) {
         .collect();
     assert_eq!(
         stages,
-        (1..=10).map(|stage| (stage, 10)).collect::<Vec<_>>(),
+        (1..=11).map(|stage| (stage, 11)).collect::<Vec<_>>(),
         "Stages must run in order of their dependencies"
     );
     assert!(
-        position(&logs, "[1/10] Portaria 344") < position(&logs, "[2/10] Medicamentos")
-            && position(&logs, "[2/10] Medicamentos") < position(&logs, "[3/10] Denominações")
-            && position(&logs, "[3/10] Denominações")
-                < position(&logs, "[4/10] Medicamentos clínicos")
-            && position(&logs, "[4/10] Medicamentos clínicos")
-                < position(&logs, "[5/10] Medicamentos notificados")
-            && position(&logs, "[5/10] Medicamentos notificados")
-                < position(&logs, "[6/10] Cosméticos")
+        position(&logs, "[1/11] Portaria 344") < position(&logs, "[2/11] Medicamentos")
+            && position(&logs, "[2/11] Medicamentos") < position(&logs, "[3/11] Denominações")
+            && position(&logs, "[3/11] Denominações")
+                < position(&logs, "[4/11] Medicamentos clínicos")
+            && position(&logs, "[4/11] Medicamentos clínicos")
+                < position(&logs, "[5/11] Medicamentos notificados")
+            && position(&logs, "[5/11] Medicamentos notificados")
+                < position(&logs, "[6/11] Cosméticos")
     );
     let cosmetics_stage = position(&logs, "Cosméticos");
     let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
@@ -474,9 +481,10 @@ fn assert_isolation(corrupt: Option<&str>) {
         "Later stages must run after the cosmetics failure"
     );
     assert!(
-        position(&logs, "[10/10] Biomarcadores") > sigtap_stage,
-        "The last stage must run after the failed ones"
+        position(&logs, "[10/11] Biomarcadores") > sigtap_stage,
+        "The last stages must run after the failed ones"
     );
+    assert!(position(&logs, "[11/11] CID-10") > position(&logs, "[10/11] Biomarcadores"));
     // Each source is obtained once and shared in memory by its consumers.
     let mut shared = vec!["portaria_344", "dcb"];
     if corrupt != Some("medicines_pmc") {
@@ -503,7 +511,7 @@ fn assert_isolation(corrupt: Option<&str>) {
                 .extension()
                 .is_some_and(|extension| extension == "raw"))
             .count(),
-        8
+        10
     );
 }
 
