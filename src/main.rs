@@ -6,6 +6,7 @@ mod cmed;
 mod cosmetics;
 mod dcb;
 mod downloads;
+mod ftp;
 mod log_text;
 mod mapa;
 mod output;

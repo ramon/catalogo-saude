@@ -10,7 +10,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufReader, Cursor, Read, Write},
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -26,6 +26,15 @@ pub const SIGTAP: &str = "https://api.github.com/repos/RenatoKR/SIGTAP/contents/
 pub const DCB_COLLECTION: &str =
     "https://bibliotecadigital.anvisa.gov.br/jspui/handle/anvisa/11933";
 pub const ANS: &str = "https://www.gov.br/ans/pt-br/arquivos/assuntos/prestadores/padrao-para-troca-de-informacao-de-saude-suplementar-tiss/padrao-tiss-tabelas-relacionadas/padraotiss_mapeamento_tuss_sigtap.zip";
+
+/// The deaths tables of the SIM (DATASUS), with the CID-10 CNV tables of 2019
+/// in `tabdo/`. FTP only (ADR 0010).
+pub const CID10_SIM: &str =
+    "ftp://ftp.datasus.gov.br/dissemin/publicos/SIM/CID10/TAB/OBITOS_CID10_TAB.zip";
+/// The CID-10 tables of 2008 in CSV (DATASUS). It answers on HTTP only: HTTPS
+/// refuses the connection (ADR 0010).
+pub const CID10_DATASUS_2008: &str =
+    "http://www2.datasus.gov.br/cid10/V2008/downloads/CID10CSV.zip";
 
 /// The page of the CMED where the lists of prices are published; the PMC list
 /// is found there (ADR 0006).
@@ -509,7 +518,7 @@ fn fetch_file_limited(
     let downloaded_at = Utc::now();
     let extension = match name {
         "portaria_344" => "html",
-        "sigtap" | "ans_tuss_sigtap" => "zip",
+        "sigtap" | "ans_tuss_sigtap" | "cid10_sim" | "cid10_datasus_2008" => "zip",
         "dcb" | "medicines_pmc" => "xlsx",
         _ => "csv",
     };
@@ -527,6 +536,15 @@ fn fetch_file_limited(
     let (digest, final_url) = loop {
         attempt += 1;
         let result = (|| {
+            if url.starts_with("ftp://") {
+                let bytes = crate::ftp::download(name, url, limit)?;
+                let mut file = File::create(&temporary_path)?;
+                let digest = hash_source(Cursor::new(bytes), Some(&mut file), name, limit)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&temporary_path, &path)?;
+                return Ok::<_, Box<dyn std::error::Error>>((digest, url.to_string()));
+            }
             let response = client.get(url).send()?.error_for_status()?;
             // Where the bytes came from after the redirects.
             let final_url = response.url().to_string();
@@ -685,6 +703,10 @@ fn retryable_download_error(error: &(dyn std::error::Error + 'static)) -> bool {
                 | std::io::ErrorKind::ConnectionAborted
                 | std::io::ErrorKind::UnexpectedEof
                 | std::io::ErrorKind::TimedOut
+                // What the FTP download reports: a read timeout is
+                // `WouldBlock` on Unix, and a server that is down refuses.
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionRefused
         ) {
             return true;
         }
@@ -758,7 +780,6 @@ pub fn record_phase(manifest: &mut Manifest, name: &str, started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     fn download_fixture(
         responses: Vec<Option<&'static str>>,
@@ -1565,6 +1586,96 @@ mod tests {
         let (result, manifest) = reuse(&mut control, &output, 1000);
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(manifest.sources["example"].sha256, hex(b"fixture", true));
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn an_ftp_source_is_downloaded_hashed_and_preserved_like_any_other() {
+        let body = b"PK-ftp-fixture".to_vec();
+        let (url, server) = crate::ftp::tests::server(body.clone(), Some(body.len()));
+        let output = temporary_output("ftp-download");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let mut manifest = empty_manifest();
+        let path = fetch_file_limited(
+            &reqwest::blocking::Client::new(),
+            "cid10_sim",
+            &url,
+            1000,
+            false,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(path.extension().is_some_and(|extension| extension == "zip"));
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(manifest.sources["cid10_sim"].sha256, hex(&body, true));
+        assert_eq!(manifest.sources["cid10_sim"].url, url);
+        assert_eq!(control.files[0].sha256, Some(hex(&body, true)));
+        assert!(!path.with_extension("zip.tmp").exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn an_ftp_source_over_the_limit_fails_once_without_leftovers() {
+        let (url, server) = crate::ftp::tests::server(vec![1; 500], Some(500));
+        let output = temporary_output("ftp-over-limit");
+        let mut control = DownloadControl {
+            schema_version: 1,
+            files: vec![],
+        };
+        let mut manifest = empty_manifest();
+        let error = fetch_file_limited(
+            &reqwest::blocking::Client::new(),
+            "cid10_sim",
+            &url,
+            100,
+            false,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.is::<LimitExceeded>(), "{error:?}");
+        assert!(control.files.is_empty() && manifest.sources.is_empty());
+        assert_eq!(fs::read_dir(output.join("sources")).unwrap().count(), 0);
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn a_preserved_cid10_sim_is_reused_without_touching_the_network() {
+        let output = temporary_output("reuse-cid10-sim");
+        fs::write(output.join("sources/cid10_sim.zip"), b"zip-bytes").unwrap();
+        // Nothing listens on this address: any attempt to download would fail.
+        let mut control = control_entry(
+            "cid10_sim",
+            "sources/cid10_sim.zip",
+            b"zip-bytes",
+            true,
+            Some(CID10_SIM),
+        );
+        let mut manifest = empty_manifest();
+        let path = fetch_file_limited(
+            &reqwest::blocking::Client::new(),
+            "cid10_sim",
+            "ftp://127.0.0.1:1/never.zip",
+            1000,
+            true,
+            &output,
+            &mut manifest,
+            &mut control,
+        )
+        .unwrap();
+        assert!(path.ends_with("sources/cid10_sim.zip"));
+        let source = &manifest.sources["cid10_sim"];
+        assert!(source.reused_from_disk);
+        assert_eq!(source.url, CID10_SIM);
+        assert_eq!(source.sha256, hex(b"zip-bytes", true));
         fs::remove_dir_all(output).unwrap();
     }
 
