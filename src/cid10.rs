@@ -222,8 +222,11 @@ struct SimRow {
     /// `@`, `&` or `#` before the code, as it came.
     marker: Option<char>,
     code: String,
-    /// The label with `trim`, with what continues in the tail pasted on.
+    /// The label with the spaces collapsed and trimmed, with what continues in
+    /// the tail pasted on and the remission (` >> <code>`) taken out.
     label: String,
+    /// The code the remission points to, without the dot.
+    replaced_by: Option<String>,
     /// The label field is as full as the file format allows, and nothing
     /// continues in the tail: the name may have been cut.
     at_limit: bool,
@@ -244,6 +247,16 @@ static FIELD: LazyLock<Regex> =
 static TAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Z][0-9]{2}[0-9 ]),(.*)$").unwrap());
 static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z][0-9]{2}[0-9]?$").unwrap());
+/// A name that ends in ` >> <code>` (the code with or without the dot): the
+/// SIM points an old code to the one that replaces it. Only one remission, and
+/// only at the end, is accepted.
+static REMISSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([^>]*[^>\s]) >> ([A-Z][0-9]{2}(?:\.?[0-9])?)$").unwrap());
+
+/// Collapses runs of whitespace into one space and trims the ends.
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -343,10 +356,27 @@ fn parse_cnv(name: &str, bytes: &[u8]) -> Result<Vec<SimRow>, BoxError> {
         let continuation = tail_captures[2].to_string();
         let continued = !continuation.is_empty();
         let at_limit = !continued && field.trim_end().chars().count() >= AT_LIMIT_CHARS;
+        let joined = collapse_spaces(&format!("{label}{continuation}"));
+        let (label, replaced_by) = if joined.contains(">>") {
+            let captures = REMISSION.captures(&joined).ok_or_else(|| {
+                bad(
+                    index,
+                    &format!(
+                        "remissão `>>` fora do formato ` >> <código>` no fim do nome de {}",
+                        log_text(&code)
+                    ),
+                )
+            })?;
+            let target = captures[2].replace('.', "");
+            (captures[1].to_string(), Some(target))
+        } else {
+            (joined, None)
+        };
         rows.push(SimRow {
             marker,
             code,
-            label: format!("{label}{continuation}").trim().to_string(),
+            label,
+            replaced_by,
             at_limit,
             continued,
         });
@@ -561,6 +591,16 @@ fn build(
             subcategories += 1;
         }
         let code_dotted = dotted(code);
+        if let Some(target) = &row.replaced_by
+            && !by_code.contains_key(target)
+        {
+            return Err(format!(
+                "Fonte {SOURCE}: o nome de {} remete a {}, que não está na lista",
+                log_text(&code_dotted),
+                log_text(target)
+            )
+            .into());
+        }
         if row.continued {
             continued.push(code_dotted.clone());
         }
@@ -571,6 +611,7 @@ fn build(
             at_limit += 1;
             match datasus.get(code) {
                 Some(full) => {
+                    let full = &collapse_spaces(full);
                     display = full.clone();
                     display_source = "datasus_2008";
                     from_datasus += 1;
@@ -593,6 +634,14 @@ fn build(
                 }
             }
         }
+        if display.contains(">>") {
+            return Err(format!(
+                "Fonte {SOURCE}: o nome de {} ainda traz `>>` ({})",
+                log_text(&code_dotted),
+                log_text(&display)
+            )
+            .into());
+        }
         if display.is_empty() || display.chars().count() > ceilings.max_display_chars {
             return Err(format!(
                 "Fonte {SOURCE}: o nome de {} tem {} caracteres (o aceito é de 1 a {})",
@@ -611,6 +660,7 @@ fn build(
             "display_source": display_source,
             "truncated": is_truncated,
             "sim_marker": row.marker.map(String::from),
+            "replaced_by": row.replaced_by,
         }));
     }
     let refuse = |what: &str, found: usize, limit: String| -> BoxError {
@@ -746,7 +796,9 @@ mod tests {
         // The label is not cleaned.
         assert_eq!(at[0].label, "Fígado (K77.0@)");
         let arrow = parse(&[&line(1, "#A90 Dengue [dengue clássico] >> A97", "A90 ,")]);
-        assert_eq!(arrow[0].label, "Dengue [dengue clássico] >> A97");
+        assert_eq!(arrow[0].label, "Dengue [dengue clássico]");
+        assert_eq!(arrow[0].replaced_by.as_deref(), Some("A97"));
+        assert_eq!(rows[0].replaced_by, None);
     }
 
     #[test]
@@ -975,15 +1027,93 @@ mod tests {
         let result = run(&f).unwrap();
         assert_eq!(
             result.documents[0],
-            json!({"catalog":"cid10","code":"A00","code_dotted":"A00","kind":"category","display":"Cólera","display_source":"sim_2019","truncated":false,"sim_marker":null})
+            json!({"catalog":"cid10","code":"A00","code_dotted":"A00","kind":"category","display":"Cólera","display_source":"sim_2019","truncated":false,"sim_marker":null,"replaced_by":null})
         );
         assert_eq!(
             result.documents[1],
-            json!({"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio","display_source":"sim_2019","truncated":false,"sim_marker":"#"})
+            json!({"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio","display_source":"sim_2019","truncated":false,"sim_marker":"#","replaced_by":null})
         );
+        for document in &result.documents {
+            assert_eq!(document.as_object().unwrap().len(), 9);
+        }
         assert_eq!(
             result.report,
             json!({"schema_version":1,"at_limit":0,"from_datasus_2008":0,"truncated":[],"continued":[],"prefix_warnings":[]})
+        );
+    }
+
+    #[test]
+    fn the_remission_leaves_the_name_and_goes_to_replaced_by_without_the_dot() {
+        let f = fixture(
+            &[
+                ("A00 Cólera".into(), "A00"),
+                ("#A90 Dengue [dengue clássico] >> A97".into(), "A90"),
+                ("A97 Dengue".into(), "A97"),
+                ("A970 Dengue sem sinais de alarme".into(), "A970"),
+                ("#A91 Febre hemorrágica >> A97.0".into(), "A91"),
+            ],
+            &["A00|Cólera", "A97|Dengue"],
+            &["A970|Dengue sem sinais de alarme"],
+        );
+        let result = run(&f).unwrap();
+        assert_eq!(doc(&result, "A90")["display"], "Dengue [dengue clássico]");
+        assert_eq!(doc(&result, "A90")["replaced_by"], "A97");
+        assert_eq!(doc(&result, "A91")["display"], "Febre hemorrágica");
+        assert_eq!(doc(&result, "A91")["replaced_by"], "A970");
+        assert!(doc(&result, "A97")["replaced_by"].is_null());
+    }
+
+    #[test]
+    fn a_remission_to_an_unknown_code_or_out_of_the_format_is_refused() {
+        let unknown = fixture(&[("A90 Dengue >> B99".into(), "A90")], &["A90|Dengue"], &[]);
+        let error = error_of(run(&unknown));
+        assert!(error.contains("A90") && error.contains("B99"), "{error}");
+        for label in [
+            "Dengue >>",
+            "Dengue >> a97",
+            "Dengue >> A97 e A98",
+            "Dengue >> >> A97",
+        ] {
+            let bad = fixture(
+                &[
+                    (format!("A90 {label}"), "A90"),
+                    ("A97 Dengue".into(), "A97"),
+                ],
+                &["A90|Dengue"],
+                &[],
+            );
+            let error = error_of(run(&bad));
+            assert!(
+                error.contains(">>") && error.contains("A90"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_spaces_in_the_name_are_collapsed_in_both_sources() {
+        let cut = long_sim_label("Doença  de");
+        let full = format!("{} resto  do  nome ", cut.replace("  ", " "));
+        let f = fixture(
+            &[
+                ("A00  Cólera   devida a   Vibrio ".into(), "A00"),
+                (format!("A000 {cut}"), "A000"),
+            ],
+            &["A00|Cólera"],
+            &[&format!("A000|{full}")],
+        );
+        let result = run(&f).unwrap();
+        assert_eq!(doc(&result, "A00")["display"], "Cólera devida a Vibrio");
+        assert_eq!(
+            doc(&result, "A000")["display"],
+            full.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        // The double space is not a divergence of the prefix.
+        assert!(
+            result.report["prefix_warnings"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1317,5 +1447,29 @@ mod tests {
         let warnings = result.report["prefix_warnings"].as_array().unwrap();
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0]["code"], "B95.2");
+        let replaced: Vec<(&str, &str)> = result
+            .documents
+            .iter()
+            .filter_map(|document| {
+                Some((
+                    document["code"].as_str()?,
+                    document["replaced_by"].as_str()?,
+                ))
+            })
+            .collect();
+        let mut expected = vec![("A90", "A97"), ("A91", "A97")];
+        expected.extend(
+            [
+                "U80", "U800", "U801", "U808", "U81", "U810", "U818", "U88", "U89", "U898", "U899",
+            ]
+            .map(|code| (code, "U82")),
+        );
+        assert_eq!(replaced.len(), 13);
+        assert_eq!(replaced, expected);
+        for document in &result.documents {
+            let display = document["display"].as_str().unwrap();
+            assert!(!display.contains(">>") && !display.contains("  "));
+            assert_eq!(display, display.trim());
+        }
     }
 }
