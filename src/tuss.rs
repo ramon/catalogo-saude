@@ -6,6 +6,7 @@
 //! the shape the program knows, and are preserved as one JSON document in
 //! `sources/` so that `--reuse-sources` needs no network.
 
+use crate::dcb::LegendSource;
 use crate::downloads::{
     ANS_OCL, ANS_OCL_HOST, ANS_OCL_SOURCE, DownloadControl, Manifest, check_source_url, fetch_file,
     has_preserved_source, retryable_download_error, save_source_bytes,
@@ -20,7 +21,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     time::{Duration, Instant},
@@ -420,6 +421,298 @@ fn parse_concepts(
         .into());
     }
     Ok(concepts)
+}
+
+/// The reference of the categories, in `references/` (ADR 0002 and 0011).
+const REFERENCE_FILE: &str = "references/tuss_categories.json";
+
+/// The first digits of the codes that belong to a subgroup of the medical
+/// structure (chapters 1 to 4). The other codes are told apart by prefix.
+const SUBGROUP_CHAPTERS: &str = "1234";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceFile {
+    schema_version: u32,
+    sources: Vec<LegendSource>,
+    areas: Vec<Area>,
+    categories: Vec<Category>,
+    subgroups: Vec<Subgroup>,
+    exam_prefixes_other: ExamPrefixesOther,
+}
+
+/// A field of the TUSS: the first digit of the code says which.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Area {
+    pub code: String,
+    pub display: String,
+    digits: Vec<String>,
+}
+
+/// A group of the codes, told apart by the start of the code.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Category {
+    pub code: String,
+    pub display: String,
+    prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subgroup {
+    prefix: String,
+    exam: bool,
+    /// The subgroup is not in the structure that was published: it was
+    /// inferred from the codes around it.
+    inferred: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExamPrefixesOther {
+    prefixes: Vec<String>,
+    /// The rule is a first choice that someone is to refine (the dentistry).
+    provisional: bool,
+}
+
+/// The categories, the subgroups and the exam rule of the TUSS 22.
+#[derive(Debug)]
+pub struct Categories {
+    pub sources: Vec<LegendSource>,
+    areas: Vec<Area>,
+    categories: Vec<Category>,
+    subgroups: BTreeMap<String, Subgroup>,
+    exam_prefixes_other: Vec<String>,
+    pub exam_other_provisional: bool,
+}
+
+/// Where a code falls in the categories.
+#[derive(Debug)]
+pub struct Classified<'a> {
+    pub area: &'a Area,
+    pub category: &'a Category,
+    pub exam: bool,
+    /// The subgroup of the code when it is a medical code whose subgroup the
+    /// reference does not know: the code is published as not an exam.
+    pub unknown_subgroup: Option<String>,
+    /// The subgroup of the code was inferred, not published.
+    pub inferred_subgroup: bool,
+}
+
+impl Categories {
+    /// Every category, in the order of the file.
+    pub fn categories(&self) -> &[Category] {
+        &self.categories
+    }
+
+    /// Every area, in the order of the file.
+    pub fn areas(&self) -> &[Area] {
+        &self.areas
+    }
+
+    /// The area, the category and the exam mark of `code`, or `None` when no
+    /// category starts the code: its group is unknown.
+    pub fn classify(&self, code: &str) -> Option<Classified<'_>> {
+        let category = self.categories.iter().find(|category| {
+            category
+                .prefixes
+                .iter()
+                .any(|prefix| code.starts_with(prefix))
+        })?;
+        let area = self.area_of(code)?;
+        let (exam, unknown_subgroup, inferred_subgroup) =
+            if code.len() >= 5 && SUBGROUP_CHAPTERS.contains(&code[..1]) {
+                match self.subgroups.get(&code[..5]) {
+                    Some(subgroup) => (subgroup.exam, None, subgroup.inferred),
+                    None => (false, Some(code[..5].to_string()), false),
+                }
+            } else {
+                (
+                    self.exam_prefixes_other
+                        .iter()
+                        .any(|prefix| code.starts_with(prefix)),
+                    None,
+                    false,
+                )
+            };
+        Some(Classified {
+            area,
+            category,
+            exam,
+            unknown_subgroup,
+            inferred_subgroup,
+        })
+    }
+
+    fn area_of(&self, code: &str) -> Option<&Area> {
+        let digit = code.get(..1)?;
+        self.areas
+            .iter()
+            .find(|area| area.digits.iter().any(|known| known == digit))
+    }
+}
+
+/// Reads and validates the reference of the categories of `root`.
+pub fn load_categories(root: &Path) -> Result<Categories, BoxError> {
+    let path = root.join(REFERENCE_FILE);
+    let text = fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "Categorias da TUSS 22 ilegíveis ({}): {error}",
+            path.display()
+        )
+    })?;
+    parse_categories(&text).map_err(|error| {
+        format!(
+            "Categorias da TUSS 22 inválidas ({}): {error}",
+            path.display()
+        )
+        .into()
+    })
+}
+
+fn is_digits(text: &str, length: Option<usize>) -> bool {
+    !text.is_empty()
+        && length.is_none_or(|length| text.len() == length)
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_categories(text: &str) -> Result<Categories, BoxError> {
+    let file: ReferenceFile = serde_json::from_str(text)?;
+    if file.schema_version != 1 {
+        return Err(format!("schema_version {} não suportada", file.schema_version).into());
+    }
+    let mut source_ids = BTreeSet::new();
+    for source in &file.sources {
+        if !matches!(source.kind.as_str(), "primary" | "secondary") {
+            return Err(
+                format!("fonte {} com tipo desconhecido: {}", source.id, source.kind).into(),
+            );
+        }
+        if !source_ids.insert(source.id.as_str()) {
+            return Err(format!("fonte {} repetida", source.id).into());
+        }
+    }
+    let mut area_codes = BTreeSet::new();
+    let mut digits = BTreeSet::new();
+    for area in &file.areas {
+        if area.code.is_empty() || area.display.trim().is_empty() {
+            return Err("área sem código ou sem nome".to_string().into());
+        }
+        if !area_codes.insert(area.code.as_str()) {
+            return Err(format!("área {} repetida", area.code).into());
+        }
+        if area.digits.is_empty() {
+            return Err(format!("área {} sem dígitos", area.code).into());
+        }
+        for digit in &area.digits {
+            if !is_digits(digit, Some(1)) {
+                return Err(format!("área {}: dígito inválido {}", area.code, digit).into());
+            }
+            if !digits.insert(digit.as_str()) {
+                return Err(format!("dígito {digit} em mais de uma área").into());
+            }
+        }
+    }
+    let area_of_digit = |prefix: &str| {
+        file.areas.iter().find(|area| {
+            area.digits
+                .iter()
+                .any(|digit| prefix.starts_with(digit.as_str()))
+        })
+    };
+    let mut category_codes = BTreeSet::new();
+    let mut prefixes: Vec<(&str, &str)> = Vec::new();
+    for category in &file.categories {
+        if category.code.is_empty() || category.display.trim().is_empty() {
+            return Err("categoria sem código ou sem nome".to_string().into());
+        }
+        if !category_codes.insert(category.code.as_str()) {
+            return Err(format!("categoria {} repetida", category.code).into());
+        }
+        if category.prefixes.is_empty() {
+            return Err(format!("categoria {} sem prefixos", category.code).into());
+        }
+        let mut area_of_category = None;
+        for prefix in &category.prefixes {
+            if !is_digits(prefix, None) {
+                return Err(
+                    format!("categoria {}: prefixo inválido {}", category.code, prefix).into(),
+                );
+            }
+            let Some(area) = area_of_digit(prefix) else {
+                return Err(format!(
+                    "categoria {} sem área: nenhuma área tem o dígito de {}",
+                    category.code, prefix
+                )
+                .into());
+            };
+            if *area_of_category.get_or_insert(area.code.as_str()) != area.code {
+                return Err(format!(
+                    "categoria {} com prefixos de mais de uma área",
+                    category.code
+                )
+                .into());
+            }
+            prefixes.push((prefix.as_str(), category.code.as_str()));
+        }
+    }
+    for (index, (prefix, category)) in prefixes.iter().enumerate() {
+        for (other, other_category) in &prefixes[index + 1..] {
+            if prefix.starts_with(other) || other.starts_with(prefix) {
+                return Err(format!(
+                    "prefixos que se sobrepõem: {prefix} ({category}) e {other} ({other_category})"
+                )
+                .into());
+            }
+        }
+    }
+    let covered = |prefix: &str| prefixes.iter().any(|(known, _)| prefix.starts_with(known));
+    let mut subgroups = BTreeMap::new();
+    for subgroup in &file.subgroups {
+        if !is_digits(&subgroup.prefix, Some(5))
+            || !SUBGROUP_CHAPTERS.contains(&subgroup.prefix[..1])
+        {
+            return Err(format!(
+                "subgrupo {} fora do formato de 5 dígitos dos capítulos 1 a 4",
+                subgroup.prefix
+            )
+            .into());
+        }
+        if !covered(&subgroup.prefix) {
+            return Err(format!("subgrupo {} sem categoria", subgroup.prefix).into());
+        }
+        if subgroups
+            .insert(subgroup.prefix.clone(), subgroup.clone())
+            .is_some()
+        {
+            return Err(format!("subgrupo {} repetido", subgroup.prefix).into());
+        }
+    }
+    let mut exam_prefixes_other = BTreeSet::new();
+    for prefix in &file.exam_prefixes_other.prefixes {
+        if !is_digits(prefix, None) || SUBGROUP_CHAPTERS.contains(&prefix[..1]) {
+            return Err(format!(
+                "prefixo de exame {prefix} inválido para os capítulos 5 em diante"
+            )
+            .into());
+        }
+        if !covered(prefix) {
+            return Err(format!("prefixo de exame {prefix} sem categoria").into());
+        }
+        if !exam_prefixes_other.insert(prefix.clone()) {
+            return Err(format!("prefixo de exame {prefix} repetido").into());
+        }
+    }
+    Ok(Categories {
+        sources: file.sources,
+        areas: file.areas,
+        categories: file.categories,
+        subgroups,
+        exam_prefixes_other: exam_prefixes_other.into_iter().collect(),
+        exam_other_provisional: file.exam_prefixes_other.provisional,
+    })
 }
 
 #[cfg(test)]
@@ -1135,5 +1428,337 @@ mod tests {
         assert_eq!(ANS_OCL_SOURCE, format!("{ANS_OCL}/concepts/{TABLE}"));
         assert!(ANS_OCL.starts_with(&format!("https://{ANS_OCL_HOST}/")));
         assert_eq!(download_limit(SOURCE), 8 * 1024 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    fn real() -> Categories {
+        load_categories(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// The names the human approved on 2026-12-08, written apart from the file.
+    const APPROVED: [(&str, &str); 35] = [
+        ("1.01", "Consultas e acompanhamento"),
+        ("2.01-2.02", "Procedimentos clínicos"),
+        ("3.01", "Cirurgia de pele e tecido subcutâneo"),
+        ("3.02", "Cirurgia de cabeça e pescoço"),
+        ("3.03", "Cirurgia dos olhos"),
+        ("3.04", "Cirurgia da orelha"),
+        ("3.05", "Cirurgia do nariz e seios paranasais"),
+        ("3.06", "Cirurgia da parede torácica e mama"),
+        ("3.07", "Cirurgia musculoesquelética"),
+        ("3.08", "Cirurgia do sistema respiratório e mediastino"),
+        ("3.09", "Cirurgia cardiovascular"),
+        ("3.10", "Cirurgia do aparelho digestivo"),
+        ("3.11", "Cirurgia do sistema urinário"),
+        ("3.12", "Cirurgia genital masculina"),
+        ("3.13", "Cirurgia ginecológica e obstétrica"),
+        ("3.14", "Neurocirurgia"),
+        ("3.15", "Transplantes"),
+        ("3.16", "Acupuntura, bloqueios e anestesia"),
+        ("4.01", "Exames por especialidade"),
+        ("4.02", "Endoscopia"),
+        ("4.03", "Medicina laboratorial"),
+        ("4.04", "Transfusão e imuno-hematologia"),
+        ("4.05", "Genética"),
+        ("4.06", "Anatomia patológica"),
+        ("4.07", "Medicina nuclear"),
+        ("4.08", "Radiologia"),
+        ("4.09", "Ultrassonografia"),
+        ("4.10", "Tomografia"),
+        ("4.11", "Ressonância magnética"),
+        ("4.12", "Radioterapia"),
+        ("4.13", "Exames especializados"),
+        ("4.14", "Testes funcionais e alérgicos"),
+        ("4.15", "Exames diversos"),
+        ("5", "Outros profissionais"),
+        ("81-87", "Odontologia"),
+    ];
+
+    #[test]
+    fn the_reference_has_the_categories_the_human_approved() {
+        let categories = real();
+        let found: Vec<(&str, &str)> = categories
+            .categories()
+            .iter()
+            .map(|category| (category.code.as_str(), category.display.as_str()))
+            .collect();
+        assert_eq!(found, APPROVED);
+        let areas: Vec<(&str, &str)> = categories
+            .areas()
+            .iter()
+            .map(|area| (area.code.as_str(), area.display.as_str()))
+            .collect();
+        assert_eq!(
+            areas,
+            [
+                ("medical", "Médica"),
+                ("other_professionals", "Outros profissionais"),
+                ("dental", "Odontológica")
+            ]
+        );
+        assert!(categories.exam_other_provisional);
+        assert_eq!(categories.sources.len(), 3);
+    }
+
+    /// (code, area, category, exam) of the cases of the brief and of the plan.
+    #[test]
+    fn the_cases_of_the_brief_are_classified() {
+        let categories = real();
+        let cases = [
+            ("40316424", "medical", "4.03", true),
+            ("40301222", "medical", "4.03", true),
+            ("40808122", "medical", "4.08", true),
+            ("40808130", "medical", "4.08", true),
+            ("40808149", "medical", "4.08", true),
+            ("30205034", "medical", "3.02", false),
+            ("40710041", "medical", "4.07", false),
+            ("40814017", "medical", "4.08", false),
+            ("20102038", "medical", "2.01-2.02", true),
+            ("20201010", "medical", "2.01-2.02", false),
+            ("10101012", "medical", "1.01", false),
+            ("81000421", "dental", "81-87", true),
+            ("87000000", "dental", "81-87", true),
+            ("50000462", "other_professionals", "5", false),
+        ];
+        for (code, area, category, exam) in cases {
+            let found = categories
+                .classify(code)
+                .unwrap_or_else(|| panic!("{code}"));
+            assert_eq!(
+                (
+                    found.area.code.as_str(),
+                    found.category.code.as_str(),
+                    found.exam
+                ),
+                (area, category, exam),
+                "{code}"
+            );
+            assert_eq!(found.unknown_subgroup, None, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_subgroups_that_are_not_exams_are_the_ones_of_the_plan() {
+        let categories = real();
+        assert_eq!(categories.subgroups.len(), 252);
+        let not_exam_cap4: Vec<&str> = categories
+            .subgroups
+            .values()
+            .filter(|subgroup| subgroup.prefix.starts_with('4') && !subgroup.exam)
+            .map(|subgroup| subgroup.prefix.as_str())
+            .collect();
+        assert_eq!(
+            not_exam_cap4,
+            [
+                "40202", "40401", "40402", "40403", "40404", "40499", "40710", "40813", "40814",
+                "40902", "41002", "41102", "41203", "41204", "41205", "41206"
+            ]
+        );
+        let exams_outside_cap4: Vec<&str> = categories
+            .subgroups
+            .values()
+            .filter(|subgroup| !subgroup.prefix.starts_with('4') && subgroup.exam)
+            .map(|subgroup| subgroup.prefix.as_str())
+            .collect();
+        assert_eq!(exams_outside_cap4, ["20102"]);
+        let inferred: Vec<&str> = categories
+            .subgroups
+            .values()
+            .filter(|subgroup| subgroup.inferred)
+            .map(|subgroup| subgroup.prefix.as_str())
+            .collect();
+        assert_eq!(
+            inferred,
+            [
+                "30102", "31603", "40325", "40602", "40903", "41003", "41103"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subgroup_the_reference_does_not_know_is_published_as_not_an_exam() {
+        let categories = real();
+        // 4.03.99 is not in the structure: the category is the group's.
+        let found = categories.classify("40399001").unwrap();
+        assert_eq!(found.category.code, "4.03");
+        assert!(!found.exam);
+        assert_eq!(found.unknown_subgroup.as_deref(), Some("40399"));
+        assert!(!found.inferred_subgroup);
+        let inferred = categories.classify("40325012").unwrap();
+        assert!(inferred.exam && inferred.inferred_subgroup);
+    }
+
+    #[test]
+    fn a_group_nothing_starts_is_not_classified() {
+        let categories = real();
+        for code in [
+            "88000000", "60000000", "41600000", "31700000", "90000000", "10201010",
+        ] {
+            assert!(categories.classify(code).is_none(), "{code}");
+        }
+    }
+
+    /// A reference that is valid, as a document to be broken.
+    fn valid() -> Value {
+        json!({
+            "schema_version": 1,
+            "sources": [{"id": "a", "kind": "primary", "title": "t", "url": "u", "accessed_at": "2026-12-08"}],
+            "areas": [
+                {"code": "medical", "display": "Médica", "digits": ["1", "4"]},
+                {"code": "dental", "display": "Odontológica", "digits": ["8"]}
+            ],
+            "categories": [
+                {"code": "1.01", "display": "Consultas", "prefixes": ["101"]},
+                {"code": "4.03", "display": "Laboratório", "prefixes": ["403"]},
+                {"code": "81-82", "display": "Odontologia", "prefixes": ["81", "82"]}
+            ],
+            "subgroups": [
+                {"prefix": "10101", "exam": false, "inferred": false},
+                {"prefix": "40301", "exam": true, "inferred": false}
+            ],
+            "exam_prefixes_other": {"prefixes": ["81", "82"], "provisional": true}
+        })
+    }
+
+    fn refused(document: Value) -> String {
+        parse_categories(&document.to_string())
+            .expect_err("expected an error")
+            .to_string()
+    }
+
+    #[test]
+    fn a_valid_reference_is_read() {
+        let categories = parse_categories(&valid().to_string()).unwrap();
+        assert_eq!(categories.categories().len(), 3);
+        assert!(categories.classify("40301001").unwrap().exam);
+        assert!(categories.classify("82000001").unwrap().exam);
+    }
+
+    #[test]
+    fn the_schema_version_must_be_one() {
+        let mut document = valid();
+        document["schema_version"] = json!(2);
+        assert!(refused(document).contains("schema_version 2"));
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let mut document = valid();
+        document["categories"][0]["name"] = json!("x");
+        assert!(refused(document).contains("name"));
+        let mut document = valid();
+        document["extra"] = json!(1);
+        assert!(refused(document).contains("extra"));
+    }
+
+    #[test]
+    fn the_sources_follow_the_rules_of_the_legend() {
+        let mut document = valid();
+        document["sources"][0]["kind"] = json!("official");
+        assert!(refused(document).contains("tipo desconhecido"));
+        let mut document = valid();
+        let copy = document["sources"][0].clone();
+        document["sources"].as_array_mut().unwrap().push(copy);
+        assert!(refused(document).contains("fonte a repetida"));
+    }
+
+    #[test]
+    fn the_prefixes_are_unique_and_do_not_overlap() {
+        for (first, second) in [("101", "101"), ("101", "1010"), ("10", "101")] {
+            let mut document = valid();
+            document["categories"][0]["prefixes"] = json!([first]);
+            document["categories"][1]["prefixes"] = json!([second]);
+            document["categories"][1]["code"] = json!("1.02");
+            document["subgroups"] = json!([]);
+            let error = refused(document);
+            assert!(error.contains("se sobrepõem"), "{first} {second}: {error}");
+        }
+        // Inside one category too.
+        let mut document = valid();
+        document["categories"][2]["prefixes"] = json!(["81", "81"]);
+        assert!(refused(document).contains("se sobrepõem"));
+    }
+
+    #[test]
+    fn a_category_needs_an_area_and_only_one() {
+        let mut document = valid();
+        document["categories"][0]["prefixes"] = json!(["901"]);
+        let error = refused(document);
+        assert!(error.contains("categoria 1.01 sem área"), "{error}");
+        let mut document = valid();
+        document["categories"][2]["prefixes"] = json!(["81", "401"]);
+        document["categories"][1]["prefixes"] = json!(["402"]);
+        let error = refused(document);
+        assert!(error.contains("mais de uma área"), "{error}");
+        let mut document = valid();
+        document["categories"][0]["prefixes"] = json!([]);
+        assert!(refused(document).contains("sem prefixos"));
+        let mut document = valid();
+        document["categories"][0]["prefixes"] = json!(["1a1"]);
+        assert!(refused(document).contains("prefixo inválido"));
+    }
+
+    #[test]
+    fn the_codes_of_categories_and_areas_do_not_repeat() {
+        let mut document = valid();
+        document["categories"][1]["code"] = json!("1.01");
+        assert!(refused(document).contains("categoria 1.01 repetida"));
+        let mut document = valid();
+        document["areas"][1]["code"] = json!("medical");
+        assert!(refused(document).contains("área medical repetida"));
+        let mut document = valid();
+        document["areas"][1]["digits"] = json!(["8", "4"]);
+        assert!(refused(document).contains("dígito 4 em mais de uma área"));
+        let mut document = valid();
+        document["categories"][0]["display"] = json!(" ");
+        assert!(refused(document).contains("sem nome"));
+    }
+
+    #[test]
+    fn the_subgroups_are_five_digits_of_the_first_chapters_with_a_category() {
+        for (prefix, reason) in [
+            ("1010", "fora do formato"),
+            ("101011", "fora do formato"),
+            ("8100a", "fora do formato"),
+            ("81000", "fora do formato"),
+            ("10201", "sem categoria"),
+            ("10101", "repetido"),
+        ] {
+            let mut document = valid();
+            document["subgroups"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"prefix": prefix, "exam": false, "inferred": false}));
+            let error = refused(document);
+            assert!(error.contains(reason), "{prefix}: {error}");
+        }
+        let mut document = valid();
+        document["subgroups"][0]["exam"] = json!("yes");
+        assert!(refused(document).contains("invalid type"));
+    }
+
+    #[test]
+    fn the_exam_prefixes_of_the_other_chapters_have_a_category() {
+        let mut document = valid();
+        document["exam_prefixes_other"]["prefixes"] = json!(["83"]);
+        assert!(refused(document).contains("sem categoria"));
+        let mut document = valid();
+        document["exam_prefixes_other"]["prefixes"] = json!(["403"]);
+        assert!(refused(document).contains("inválido para os capítulos 5"));
+        let mut document = valid();
+        document["exam_prefixes_other"]["prefixes"] = json!(["81", "81"]);
+        assert!(refused(document).contains("repetido"));
+    }
+
+    #[test]
+    fn a_missing_file_fails_alone() {
+        let error = load_categories(Path::new("/nonexistent-root"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ilegíveis"), "{error}");
     }
 }
