@@ -368,7 +368,7 @@ O catálogo `cid10` (ADR 0010) publica os códigos da CID-10 usada no Brasil, s�
 
 O FTP é anônimo, em modo passivo (porta 21 de saída), pelo crate `suppaftp` sem TLS, com prazo total de 10 minutos por tentativa (conexão, login e corpo; passado o prazo, o erro cita a fonte e o prazo, e a coleta não tenta de novo). Como o transporte das duas fontes é texto aberto, o **SHA-256 de cada fonte está fixado no código** (`src/cid10.rs`): o de cada um dos 22 CNV (o do ZIP não, porque ele muda com as outras tabelas) e o do `CID10CSV.zip`. Hash diferente recusa a fonte, e a mensagem cita o arquivo. Nenhuma flag nem variável de ambiente relaxa os pinos.
 
-**Documento.** Cada código é um objeto com exatamente estes 9 campos, nesta ordem:
+**Documento.** Cada código é um objeto com exatamente estes 9 campos (o JSON sai com as chaves em ordem alfabética):
 
 ```json
 {"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio cholerae 01, biótipo cholerae","display_source":"sim_2019","truncated":false,"sim_marker":null,"replaced_by":null}
