@@ -161,6 +161,10 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     ("mapa_veterinary_pharmaceutical_products", 64 * MIB, None),
     // 0,58 MB
     ("dcb", 32 * MIB, None),
+    // 10,27 MB: the deaths tables of the SIM, with the CNV of the CID-10
+    ("cid10_sim", 48 * MIB, None),
+    // 306 KB: the CID-10 of 2008 in CSV
+    ("cid10_datasus_2008", 2 * MIB, None),
     // 0,37 MB (the page of the Portaria is parsed as HTML, so it is held to a
     // small size) and 20 KB
     ("portaria_344", 2 * MIB, None),
@@ -327,6 +331,16 @@ pub const ARCHIVE: ZipLimits = ZipLimits {
     max_entries: 1000,
     max_entry_bytes: 256 * MIB,
     max_total_bytes: 512 * MIB,
+};
+
+/// The ZIP of the deaths tables of the SIM (`OBITOS_CID10_TAB.zip`), which
+/// holds many tables besides the CID-10 CNV. Measured: 1.032 entries, 77,9 MB in
+/// total and 2,9 MB in the largest entry. Limits: 4.096 entries, 16 MiB for an
+/// entry and 384 MiB in total. [`ARCHIVE`] (1.000 entries) would refuse it.
+pub const CID10_SIM_ARCHIVE: ZipLimits = ZipLimits {
+    max_entries: 4096,
+    max_entry_bytes: 16 * MIB,
+    max_total_bytes: 384 * MIB,
 };
 
 /// XLSX workbooks (DCB, MAPA and the ANS workbook). Measured: 22 entries at
@@ -1332,7 +1346,7 @@ mod tests {
                 names.insert(capture[1].to_string());
             }
         }
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert_eq!(names.len(), 11, "{names:?}");
         for name in &names {
             assert!(
                 DOWNLOAD_LIMITS.iter().any(|(known, _, _)| known == name),
