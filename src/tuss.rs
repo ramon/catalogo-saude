@@ -2535,6 +2535,15 @@ mod build_tests {
         let inputs =
             crate::sigtap::tuss_inputs(&read("CATALOGO_SIGTAP_ZIP"), &read("CATALOGO_ANS_ZIP"))
                 .unwrap();
+        // The full run takes the inputs from the SIGTAP stage: both paths must
+        // read the same procedures and the same mapped rows.
+        let (_, from_stage) = crate::sigtap::normalize_sigtap_and_inputs(
+            &read("CATALOGO_SIGTAP_ZIP"),
+            &read("CATALOGO_ANS_ZIP"),
+        )
+        .unwrap();
+        assert_eq!(inputs.procedures, from_stage.procedures);
+        assert_eq!(inputs.mapped, from_stage.mapped);
         let built = build(&concepts, &categories(), &inputs).unwrap();
         let counts = &built.report["counts"];
         assert_eq!(counts["procedures"], 5_969);

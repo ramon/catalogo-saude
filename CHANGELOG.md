@@ -29,8 +29,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   fora do conhecido, recusa só o catálogo `tuss`. Referência nova:
   `references/tuss_categories.json` (formato do ADR 0002). Tetos novos em
   `src/source_limits.rs`: `ans_tuss22` 8 MiB, `OCL_PAGE_LIMIT` 256 KiB e
-  `OCL_MAX_PAGES` 300. Atribuição: a TUSS 22 é publicada pela ANS sob a licença
-  CC BY-ND 3.0 (README, "TUSS 22").
+  `OCL_MAX_PAGES` 300. Licença: o site da ANS declara o seu conteúdo sob
+  CC BY-ND 3.0, e o README ("TUSS 22") pede a citação da fonte.
 - Catálogo `cid10` (`--catalog cid10`, etapa `[11/11]`, ADR 0010): 14.465
   códigos da CID-10 (2.065 categorias e 12.400 subcategorias) em
   `cid10/batch-*.json`, com `counts.cid10`, ordenados por `code`. O código e o
