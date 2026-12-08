@@ -9,6 +9,7 @@ O Catálogo Saúde reúne dados públicos de medicamentos e outros catálogos de
 - **Portaria 344:** listas de substâncias sujeitas a controle especial.
 - **SIGTAP, TUSS e CID-10:** procedimentos de saúde dos grupos 03 e 04, procedimentos diagnósticos do grupo 02, vínculos com a TUSS e códigos CID-10.
 - **Produtos farmacêuticos veterinários:** catálogo público do MAPA exportado do painel Qlik Sense.
+- **CID-10:** os 14.465 códigos da CID-10 (categorias e subcategorias), com o nome completo, a partir das tabelas do SIM v2019 e do CSV DATASUS de 2008, com o SHA-256 das fontes fixado no código.
 - **Biomarcadores:** definições, códigos LOINC, unidades, faixas de referência e bibliografia do fhir-brasil.
 - **DCB da Farmacopeia:** denominações comuns brasileiras, número DCB, CAS, classificação e histórico, a partir da lista vigente da Anvisa, com o significado da sigla de classificação e as listas da Portaria 344 de cada denominação.
 - **Medicamentos clínicos:** um grupo por medicamento (substâncias DCB e forma farmacêutica), organizado para a tela de prescrição: resumo, doses, embalagens (quantidade e unidade lidas da descrição) e ofertas com preço, as marcas vinculadas e o tipo de receita SNCR sugerido. Derivado de Medicamentos, DCB e Portaria 344.
@@ -27,9 +28,9 @@ mise exec -- cargo run --release -- --output ./runs/minha-coleta
 
 O comando exibe o andamento de cada fonte e etapa. Para escolher outro tamanho de lote, use `--batch-size` (o padrão é `1000`).
 
-Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers`, `dcb`, `clinical_medicines` ou `clinical_notified_medicines`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB; como o DCB indica as listas da Portaria 344, essa execução também obtém (ou reutiliza, com `--reuse-sources`) a fonte da Portaria 344, sem gravar `portaria-344/`. O mesmo vale para `--catalog medicines`, que obtém a consulta e a lista PMC (o link da lista é descoberto na página da CMED; com `--reuse-sources` e a lista preservada, a página não é consultada). `--catalog clinical_medicines` obtém uma vez as listas da Portaria 344, a consulta, a lista PMC e a lista DCB, sem gravar `portaria-344/`, `medicines/` nem `dcb/`. `--catalog clinical_notified_medicines` obtém uma vez as listas da Portaria 344, a consulta e a lista PMC, sem o DCB e sem gravar `portaria-344/` nem `medicines/`.
+Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`, `cosmetics`, `cannabis`, `portaria_344`, `sigtap`, `mapa_veterinary`, `biomarkers`, `dcb`, `clinical_medicines`, `clinical_notified_medicines` ou `cid10`. Por exemplo, `--catalog dcb` processa apenas a lista vigente de DCB; como o DCB indica as listas da Portaria 344, essa execução também obtém (ou reutiliza, com `--reuse-sources`) a fonte da Portaria 344, sem gravar `portaria-344/`. O mesmo vale para `--catalog medicines`, que obtém a consulta e a lista PMC (o link da lista é descoberto na página da CMED; com `--reuse-sources` e a lista preservada, a página não é consultada). `--catalog clinical_medicines` obtém uma vez as listas da Portaria 344, a consulta, a lista PMC e a lista DCB, sem gravar `portaria-344/`, `medicines/` nem `dcb/`. `--catalog clinical_notified_medicines` obtém uma vez as listas da Portaria 344, a consulta e a lista PMC, sem o DCB e sem gravar `portaria-344/` nem `medicines/`.
 
-Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/10]` Portaria 344, `[2/10]` Medicamentos, `[3/10]` DCB, `[4/10]` Medicamentos clínicos, `[5/10]` Medicamentos notificados, `[6/10]` Cosméticos, `[7/10]` Cannabis, `[8/10]` SIGTAP, TUSS e CID-10, `[9/10]` MAPA e `[10/10]` Biomarcadores.
+Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/11]` Portaria 344, `[2/11]` Medicamentos, `[3/11]` DCB, `[4/11]` Medicamentos clínicos, `[5/11]` Medicamentos notificados, `[6/11]` Cosméticos, `[7/11]` Cannabis, `[8/11]` SIGTAP, TUSS e CID-10, `[9/11]` MAPA, `[10/11]` Biomarcadores e `[11/11]` CID-10.
 
 Também é possível baixar o executável da [versão v0.7.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.7.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.7.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
 
@@ -93,7 +94,7 @@ Se a fonte da Portaria 344 não puder ser obtida, o catálogo `dcb` falha inteir
 
 ## Medicamentos clínicos agrupados
 
-O catálogo `clinical_medicines` agrupa os registros de `medicines` por medicamento clínico: o mesmo medicamento deixa de aparecer uma vez por fabricante. Gera `clinical-medicines/batch-*.json`: cada lote é um array JSON de grupos. Na coleta completa é a etapa `[4/10]`: reutiliza em memória as listas da Portaria 344 (etapa 1), os medicamentos (etapa 2) e as linhas DCB (etapa 3), sem obter nenhuma fonte de novo. Com `--catalog clinical_medicines`, essas fontes são obtidas uma vez, sem gravar os lotes dos outros catálogos. Se uma das três etapas falhar, `clinical_medicines` falha com o erro da dependência, sem nova tentativa; os demais catálogos seguem. Os registros vêm de `medicines` no formato do ADR 0006 (identificadores `registration:`, `notification:` e `process:`; preço no objeto `pmc`). O formato do grupo é o mesmo do catálogo `clinical_notified_medicines` (seção "Medicamentos notificados clínicos"): a aplicação pode guardar os dois numa tabela só, e cada grupo traz o campo `catalog` (`clinical_medicines` aqui) e o prefixo `cm-` no `id`.
+O catálogo `clinical_medicines` agrupa os registros de `medicines` por medicamento clínico: o mesmo medicamento deixa de aparecer uma vez por fabricante. Gera `clinical-medicines/batch-*.json`: cada lote é um array JSON de grupos. Na coleta completa é a etapa `[4/11]`: reutiliza em memória as listas da Portaria 344 (etapa 1), os medicamentos (etapa 2) e as linhas DCB (etapa 3), sem obter nenhuma fonte de novo. Com `--catalog clinical_medicines`, essas fontes são obtidas uma vez, sem gravar os lotes dos outros catálogos. Se uma das três etapas falhar, `clinical_medicines` falha com o erro da dependência, sem nova tentativa; os demais catálogos seguem. Os registros vêm de `medicines` no formato do ADR 0006 (identificadores `registration:`, `notification:` e `process:`; preço no objeto `pmc`). O formato do grupo é o mesmo do catálogo `clinical_notified_medicines` (seção "Medicamentos notificados clínicos"): a aplicação pode guardar os dois numa tabela só, e cada grupo traz o campo `catalog` (`clinical_medicines` aqui) e o prefixo `cm-` no `id`.
 
 A sugestão de tipo de receita é apoio à decisão do médico, que pode alterá-la. Ela não substitui a Portaria 344 nem o texto de restrição do registro, e o catálogo preserva em cada registro os campos de origem para conferência.
 
@@ -347,7 +348,7 @@ O catálogo `clinical_notified_medicines` (ADR 0008) leva à busca os medicament
 - **Campos.** Os mesmos do `clinical_medicines`: `substances: []`, `dcb_complete: false`, `doses: []`, `free_entry: true` no grupo e em cada marca, `summary.manufacturers: []`, `brands[].synonyms` (2.307 notificados têm sinônimos: 2.756 no total, 87 textos distintos), `catalog` `clinical_notified_medicines`. Um teste confere que os dois catálogos publicam o mesmo conjunto de campos.
 - **Tipo de receita.** Sem substância não há o que conferir na Portaria 344 nem na lista da IN 360/2025 (o texto do produto notificado não é lido como substância; uma saída idêntica à anterior à regra da IN 360/2025): a sugestão é `status` `none` e `types` `[]` com `basis` `no_substance` (no grupo, nas marcas e em `audit.portaria_rule`), no lugar de `no_rule`, que afirmaria uma conferência que não houve. O tipo de receita fica com o médico. Se um texto de restrição declarasse um tipo, a sugestão do grupo e das marcas seguiria a votação do `clinical_medicines`, e só `audit.portaria_rule`, que é vazia, continuaria `no_substance`; num grupo misto, cada marca diz o que tem (`registration` a que declara, `no_substance` a que não) e o grupo segue a votação (só os dois `Fluordopa (18F)` têm restrições, `Adulto`, `Hospitalar` e `Venda sob Prescrição Médica`, e nenhuma declara tipo; um teste cobre o caso declarado e o misto). **Ressalva:** a Portaria proscreve da homeopatia plantas da lista E e substâncias da lista F (Art. 61), e o catálogo não lê o texto do produto, então não detecta `ANHALONIUM 4C` (nome latino que sugere o peiote, lista E) nem `STRYCHNINUM 3C` (sugere a estricnina, lista F4), três notificações cada em 2026-11-11, sem correspondência confirmada em fonte; ficam sem sugestão.
 - **Rótulo da forma.** `form_label` usa o mapa de rótulos dos registrados (o mesmo do `clinical_medicines`): a mesma forma tem o mesmo rótulo nas duas listas (`Glóbulo`, `Comprimido`, `Solução Oral`, não `GLOBULO`). Uma forma que os registrados não tenham usa os textos dos notificados, e `NAO INFORMADA` dá `null` (todo baixo risco e fitoterápico: a forma está no texto do produto; 255 dos 1.761 grupos). Os textos dos notificados nunca mudam um rótulo do `clinical_medicines`.
-- **Dependências.** Etapa `[5/10]`, depois do `clinical_medicines`. Reutiliza em memória a Portaria 344 e os medicamentos, e lê as regras de forma de `references/clinical_medicines.json`; **não depende do DCB** nem do `clinical_medicines`. Falha do DCB derruba só o `clinical_medicines`; falha da Portaria 344 ou de `medicines` derruba os dois; um notificado fora dos tetos derruba só este catálogo, e um registrado, só o outro. Catálogo sem linhas no escopo é erro (`Nenhum medicamento notificado ativo para agrupar`). A execução isolada, com `--catalog clinical_notified_medicines`, carrega os medicamentos pela mesma função do `clinical_medicines` e não obtém o DCB.
+- **Dependências.** Etapa `[5/11]`, depois do `clinical_medicines`. Reutiliza em memória a Portaria 344 e os medicamentos, e lê as regras de forma de `references/clinical_medicines.json`; **não depende do DCB** nem do `clinical_medicines`. Falha do DCB derruba só o `clinical_medicines`; falha da Portaria 344 ou de `medicines` derruba os dois; um notificado fora dos tetos derruba só este catálogo, e um registrado, só o outro. Catálogo sem linhas no escopo é erro (`Nenhum medicamento notificado ativo para agrupar`). A execução isolada, com `--catalog clinical_notified_medicines`, carrega os medicamentos pela mesma função do `clinical_medicines` e não obtém o DCB.
 - **Tetos.** Os do `clinical_medicines` (ADR 0007, decisões 10 a 12; a 13, de substâncias, não se aplica), com a mesma forma de mensagem (`Medicamentos notificados recusados: ...`) e sem lotes parciais: 1 KiB em `name` e `manufacturer` e 2 KiB em `notified_product` (teto próprio, porque o texto nomeia o grupo; o maior texto real tem 352 bytes, 5,8 vezes de folga), caractere de controle nesses campos e em cada sinônimo, valores distintos por registro e 1 KiB por valor nas formas, classes, restrições e tarjas, sinônimos (32 e 1 KiB), os tetos de referência, categoria, CNPJ e identificadores e a recusa por grupos e marcas (acima). O teto global é próprio: a saída tem no máximo 40.000.000 bytes (a real tem 9.723.224 bytes contados, 9.723.228 nos arquivos de lote, 4,1 vezes de folga); o log traz o tamanho e o teto. O teto limita os bytes de saída, não a memória (ver a recusa por grupos e marcas, acima, para o que a limita antes dele).
 
 Medido em 2026-12-07 (fontes de 2026-11-11 e a lista PMC de 2026-11-09, binário `--release`, `--catalog clinical_notified_medicines`): 6.861 itens em 1.761 grupos, 2 lotes (4,6 e 5,1 MB, 9,7 MB; 9.723.224 bytes contados para o teto), maior grupo `ÓLEO MINERAL 100% C` (`cn-d47cf7662cece8ba0214180d660b781c`, 177 marcas, 172 KB), 13,3 s e pico de 696 mil KiB (cerca de 680 MiB; o carregamento dos medicamentos, 11,9 s, domina; a etapa leva 0,8 s). Duas repetições deram 15,2 e 16,0 s, com a etapa em 0,7 s; uma medida anterior, do mesmo catálogo antes dos tetos novos, deu 9,7 s, 8,9 s e 0,4 s: a máquina variou entre as medidas, e o tempo é só uma ordem de grandeza.
@@ -356,12 +357,54 @@ Para o `clinical_medicines`, `catalog`, `free_entry` (grupo e marca) e `brands[]
 
 **Textos da fonte.** Os textos dos dois catálogos clínicos (nome, fabricante, produto notificado, sinônimos, referência) vêm da Anvisa e de quem notifica e não são confiáveis: o catálogo recusa só caractere de controle, tamanho e contagem acima dos tetos, e entidade HTML (`&amp;`, `&#39;`) e caractere bidirecional saem como vieram. O consumidor escapa o que exibe. Dois valores são reparados, só quando o valor inteiro é o quebrado: a fonte escreve o nome `NÃO DECLARADO` como `N?O DECLARADO` e a categoria `FITOTERÁPICO` como `FITOTER?PICO` (o byte `0x3F` está no arquivo, não é a decodificação, que lê certo os acentos de todos os outros campos). `medicines` publica `NÃO DECLARADO` em `name` e em `notified_product` (2.817 itens ativos, todos notificados; a ordem das marcas muda em 4 grupos) e `FITOTERÁPICO` em `regulatory_category` (61 notificados ativos; nenhum registrado tem o valor, e a saída do `clinical_medicines` não muda). Nenhum outro valor do arquivo da consulta tem `?` entre letras; as planilhas da lista PMC e do DCB não têm nenhum, e na página da Portaria 344 os `?` entre letras são de endereços (`?acao=`).
 
+## CID-10
+
+O catálogo `cid10` (ADR 0010) publica os códigos da CID-10 usada no Brasil, só com código e nome: 14.465 documentos (2.065 categorias e 12.400 subcategorias), em `cid10/batch-*.json`, ordenados por `code`, com `counts.cid10` no `manifest.json`. É a etapa `[11/11]` da coleta completa; `--catalog cid10` gera só ele. Não tem relação com `sigtap/cid10` (`cid10_codes`), que continua como está: aquele traz os códigos que o SIGTAP cita, com os nomes abreviados dele.
+
+**Fontes.** Não existe uma publicação oficial única, completa e atual do CID-10 brasileiro. O catálogo junta duas fontes do DATASUS:
+
+- **SIM, tabelas TabWin v2019** (`cid10_sim`): `ftp://ftp.datasus.gov.br/dissemin/publicos/SIM/CID10/TAB/OBITOS_CID10_TAB.zip`, os 22 arquivos `OBITOS_CID10_TAB/tabdo/CID10_01..22.CNV`. Dão todos os códigos (inclusive U07.1 e U09.9) e o nome de cada um. O rótulo cabe num campo de largura fixa, e o nome mais longo chega cortado.
+- **CSV DATASUS 2008** (`cid10_datasus_2008`): `http://www2.datasus.gov.br/cid10/V2008/downloads/CID10CSV.zip` (`CID-10-CATEGORIAS.CSV` e `CID-10-SUBCATEGORIAS.CSV`), com os nomes completos, mas sem os códigos novos. O servidor só responde em HTTP.
+
+O FTP é anônimo, em modo passivo (porta 21 de saída), pelo crate `suppaftp` sem TLS. Como o transporte das duas fontes é texto aberto, o **SHA-256 de cada fonte está fixado no código** (`src/cid10.rs`): o de cada um dos 22 CNV (o do ZIP não, porque ele muda com as outras tabelas) e o do `CID10CSV.zip`. Hash diferente recusa a fonte, e a mensagem cita o arquivo. Nenhuma flag nem variável de ambiente relaxa os pinos.
+
+**Documento.** Cada código é um objeto com exatamente estes campos:
+
+```json
+{"catalog":"cid10","code":"A000","code_dotted":"A00.0","kind":"subcategory","display":"Cólera devida a Vibrio cholerae 01, biótipo cholerae","display_source":"sim_2019","truncated":false,"sim_marker":null}
+```
+
+- `code`: sem ponto, `^[A-Z][0-9]{2}[0-9]?$` (`A00`, `A000`). `code_dotted`: igual ao `code` na categoria e `A00.0` na subcategoria.
+- `kind`: `category` (3 caracteres) ou `subcategory` (4).
+- `display`: o nome, em Unicode, sem limpeza. `display_source`: `sim_2019` ou `datasus_2008`.
+- `truncated`: `true` quando o nome está no limite do campo do SIM e não há como completá-lo (ver abaixo).
+- `sim_marker`: `null`, `@`, `&` ou `#`, o marcador que precede o código no SIM. O pacote não traz legenda, então o valor vai bruto e nenhum código é descartado por causa dele (os 105 códigos `#` parecem descontinuados pela OMS, como I84 e A90, mas continuam no SIGTAP).
+
+**Regra do nome.** O nome vem do rótulo do SIM, com `trim`. Se o campo (código mais rótulo) chega a 98 caracteres ou mais, sem continuação na cauda da linha, o nome pode estar cortado: o nome do CSV de 2008 **com o mesmo código** o substitui (`display_source = datasus_2008`). O limite é 98 e não 99 porque o corte também cai num espaço. A comparação dos começos dos nomes não é chave, só conferência: se o nome do SIM não for o começo do nome de 2008 (depois de unificar as aspas `´`, `` ` ``, `"`, `“`, `”`, `‘` e `’`), o código entra em `prefix_warnings` e no `stderr`, e o nome de 2008 vale mesmo assim. Um nome no limite cujo código não está no CSV fica com o nome do SIM e `truncated = true`. Só o C88.4 tem o rótulo continuando depois do código da cauda (o texto é colado sem separador, 116 caracteres).
+
+**Relatório.** `cid10-report.json`, na raiz da execução (os consumidores dos lotes não o leem), com `schema_version` 1:
+
+- `at_limit`: quantos nomes chegaram ao limite do campo (número);
+- `from_datasus_2008`: quantos deles foram completados pelo CSV (número);
+- `truncated`: os códigos, com ponto, que ficaram cortados (lista);
+- `continued`: os códigos, com ponto, cujo rótulo continuava na cauda (lista);
+- `prefix_warnings`: lista de `{code, sim, datasus_2008}` (código com ponto).
+
+Medido em 2026-12-08: 14.465 códigos; 2.199 nomes no limite, 2.193 deles completados pelo CSV; 6 `truncated` (B98, O96.0, O96.1, R65.2, R65.3 e X59.2; quatro parecem completos, mas a regra não tem como saber); 1 `continued` (C88.4); 1 aviso de prefixo (B95.2, em que o SIM tem o nome mais novo). O teste `the_real_sources_give_the_measured_catalog` (ignorado) confere esses números com as fontes reais: `CATALOGO_CID10_SIM_ZIP=<OBITOS_CID10_TAB.zip> CATALOGO_CID10_CSV_ZIP=<CID10CSV.zip> mise exec -- cargo test -- --ignored the_real_sources`.
+
+**Leitura dos CNV.** Windows-1252 (byte sem caractere é erro), só CRLF, cabeçalho `N <registros> 4 L` (com qualquer número de espaços), linhas vazias puladas, e qualquer outra linha que não seja de dado é erro. A quantidade de linhas tem de ser a do cabeçalho, os códigos são únicos entre os arquivos e toda subcategoria tem a sua categoria. No CSV, os cabeçalhos são literais, e as 263 categorias que também aparecem em `SUBCATEGORIAS` valem como uma entrada só se o nome for igual (nome diferente, ou repetição dentro de um arquivo, é erro).
+
+**Tetos de sanidade** (`src/cid10.rs`, `CEILINGS`, com o valor medido): total de 14.000 a 20.000 (14.465), ao menos 2.000 categorias (2.065) e 12.000 subcategorias (12.400), presentes A00, A00.0, U07.1, U09.9 e Z99, no máximo 3.000 nomes no limite (2.199), 20 `truncated` (6), 2 `continued` (1) e 50 avisos de prefixo (1), nome com 1 a 300 caracteres (o maior tem 264). Fora deles, o catálogo falha com o teto na mensagem. Os tetos de bytes: `cid10_sim` 48 MiB (10,27 MB) e `cid10_datasus_2008` 2 MiB (306 KB); o ZIP do SIM tem 1.032 entradas, 77,9 MB descompactados e a maior entrada com 2,9 MB, e por isso tem os tetos próprios `CID10_SIM_ARCHIVE` (4.096 entradas, 16 MiB por entrada, 384 MiB no total).
+
+**Atualizar os pinos.** Se o DATASUS publicar outra versão, a coleta recusa a fonte. O operador: (1) baixa a fonte; (2) compara o conteúdo novo com o anterior (`diff` dos CNV decodificados de Windows-1252); (3) revisa a leitura e a regra do nome, se for preciso; (4) só então atualiza o hash em `src/cid10.rs`. Detalhes e a lista dos 22 hashes estão no ADR 0010.
+
 ## Arquivos gerados
 
 Cada coleta cria um diretório com os lotes JSON por catálogo, os arquivos brutos usados e dois arquivos de controle:
 
 - `manifest.json`: fontes e URLs, SHA-256, quantidade de registros e tempo de cada etapa.
 - `download-control.json`: nome e data de cada download, caminho do arquivo (sempre `sources/<arquivo>`), `url` de origem, e os hashes `sha256` (o que a reutilização valida) e `sha1` (mantido para binários antigos e validado só nas entradas sem `sha256`).
+- `cid10-report.json`: só na coleta do catálogo `cid10`, com os nomes completados, cortados e com aviso (veja "CID-10"); os consumidores dos lotes não o leem.
 - `sources/`: cópias dos arquivos baixados, preservadas para consulta e reprocessamento.
 
 Os lotes de medicamentos, cosméticos e cannabis são separados por situação regulatória. Os medicamentos publicam só os ativos, mais o arquivo de apoio dos inativos (veja "Medicamentos: identificador, situação e apresentações"):
@@ -375,6 +418,7 @@ cannabis/ativo/batch-000001.json
 cannabis/inativos/batch-000001.json
 clinical-medicines/batch-000001.json
 clinical-notified-medicines/batch-000001.json
+cid10/batch-000001.json
 ```
 
 Os dois catálogos clínicos (`clinical-medicines/` e `clinical-notified-medicines/`) não são separados por situação: têm só os lotes, `batch-*.json`, no formato de grupo da seção "Medicamentos clínicos".
@@ -491,6 +535,8 @@ Toda fonte externa é medida antes de ser materializada em memória (ADR 0005, `
 | `medicines_pmc` (`lista_pmc_<data>.xlsx` da CMED) | 12.844.990 B (referência, 2026-12-04; lista de 2026-11-09) | 25 MiB (2× a referência) |
 | `sigtap`, `ans_tuss_sigtap`, `mapa_veterinary_pharmaceutical_products` | 2,2 / 1,1 / 1,3 MB (2026-11-11) | 64 MiB |
 | `dcb` | 0,58 MB (2026-11-30) | 32 MiB |
+| `cid10_sim` (`OBITOS_CID10_TAB.zip`, FTP) | 10,27 MB (2026-12-08) | 48 MiB |
+| `cid10_datasus_2008` (`CID10CSV.zip`) | 306 KB (2026-12-08) | 2 MiB |
 | `portaria_344` | 0,37 MB (2026-11-11) | 2 MiB (a página é lida como HTML) |
 | `cannabis` | 20 KB (2026-11-11) | 16 MiB |
 | Páginas da DCB (coleção e item) | 127.781 e 119.645 B (2026-12-04) | 1 MiB |
@@ -582,6 +628,7 @@ O script usa as mesmas fontes preservadas e lotes de 1.000 registros. Registra t
 - [Portaria SVS/MS nº 344/1998](https://anvisalegis.datalegis.net/)
 - IN nº 360/2025 da Anvisa (listas de antimicrobianos e de agonistas do GLP-1 de uso sob prescrição e retenção da receita): [tradução oficial em inglês](https://www.gov.br/anvisa/en/rules-and-regulations/arquivos/in-360-2025-e.pdf), [texto em português](https://anvisalegis.datalegis.net/action/ActionDatalegis.php?acao=abrirTextoAto&link=S&tipo=INM&numeroAto=00000360&seqAto=000&valorAno=2025&orgao=DC/ANVISA/MS&cod_modulo=310&cod_menu=9431) (base de normas da Anvisa, fonte secundária), com a [retificação de 02/06/2025](https://anvisalegis.datalegis.net/action/ActionDatalegis.php?acao=abrirTextoAto&link=S&tipo=INM&numeroAto=00000360&seqAto=RET&valorAno=2025&orgao=DC/ANVISA/MS&cod_modulo=310&cod_menu=9429) (só o § 2º do art. 2º); RDC nº 471/2021 e RDC nº 973/2025 (sais, éteres, ésteres e isômeros)
 - [Tabelas SIGTAP](https://github.com/RenatoKR/SIGTAP)
+- [Tabelas do SIM (CID-10, v2019)](ftp://ftp.datasus.gov.br/dissemin/publicos/SIM/CID10/TAB/) e [CID-10 de 2008 em CSV](http://www2.datasus.gov.br/cid10/V2008/downloads/CID10CSV.zip) (DATASUS)
 - [Tabelas TISS da ANS](https://www.gov.br/ans/pt-br/assuntos/prestadores/padrao-para-troca-de-informacao-de-saude-suplementar-tiss)
 - [Produtos farmacêuticos veterinários do MAPA](https://mapa-indicadores.agricultura.gov.br/publico/extensions/Produtos_Farmaceuticos/Produtos_Farmaceuticos.html)
 
