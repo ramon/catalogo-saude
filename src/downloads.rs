@@ -36,6 +36,15 @@ pub const CID10_SIM: &str =
 pub const CID10_DATASUS_2008: &str =
     "http://www2.datasus.gov.br/cid10/V2008/downloads/CID10CSV.zip";
 
+/// The OCL service of the ANS, where the TUSS tables are published (ADR 0011).
+pub const ANS_OCL: &str = "https://consulta-ocl.apps.sa-1a.mendixcloud.com/rest/oclservice/ANS";
+/// The TUSS 22 (procedures) in the OCL of the ANS: what the preserved source
+/// records as its origin (the pages are `?page=N` of it).
+pub const ANS_OCL_SOURCE: &str =
+    "https://consulta-ocl.apps.sa-1a.mendixcloud.com/rest/oclservice/ANS/concepts/tuss-22";
+/// The only host the OCL requests may have.
+pub const ANS_OCL_HOST: &str = "consulta-ocl.apps.sa-1a.mendixcloud.com";
+
 /// The page of the CMED where the lists of prices are published; the PMC list
 /// is found there (ADR 0006).
 pub const CMED_PRICE_LISTS_PAGE: &str =
@@ -688,7 +697,7 @@ pub fn save_source_bytes(
     Ok(path)
 }
 
-fn retryable_download_error(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn retryable_download_error(error: &(dyn std::error::Error + 'static)) -> bool {
     if let Some(error) = error.downcast_ref::<reqwest::Error>() {
         if let Some(status) = error.status() {
             return matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);

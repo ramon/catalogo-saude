@@ -18,6 +18,7 @@ mod retention;
 mod sigtap;
 mod source_limits;
 mod substance_match;
+mod tuss;
 
 /// XLSX fixtures shared by the unit tests of the readers.
 #[cfg(test)]
