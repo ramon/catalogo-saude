@@ -771,7 +771,8 @@ struct Link {
 /// What the spreadsheet says, once crossed with the table and the package.
 struct Links {
     by_tuss: BTreeMap<String, Vec<Link>>,
-    repeated_pairs: Vec<(String, String)>,
+    /// Each pair that came more than once, with the rows that were left out.
+    repeated_pairs: BTreeMap<(String, String), usize>,
     tuss_outside_ocl: BTreeSet<String>,
     sigtap_outside_package: BTreeSet<String>,
     invalid_codes: usize,
@@ -784,7 +785,7 @@ struct Links {
 fn link_rows(concepts: &BTreeMap<&str, &Concept>, inputs: &TussInputs) -> Result<Links, BoxError> {
     let mut links = Links {
         by_tuss: BTreeMap::new(),
-        repeated_pairs: Vec::new(),
+        repeated_pairs: BTreeMap::new(),
         tuss_outside_ocl: BTreeSet::new(),
         sigtap_outside_package: BTreeSet::new(),
         invalid_codes: 0,
@@ -824,9 +825,10 @@ fn link_rows(concepts: &BTreeMap<&str, &Concept>, inputs: &TussInputs) -> Result
         let grade = parse_grade(&row.grade).map_err(&refuse)?;
         let validated = parse_validated(&row.situation).map_err(&refuse)?;
         if !pairs.insert((row.tuss_code.clone(), row.sigtap_code.clone())) {
-            links
+            *links
                 .repeated_pairs
-                .push((row.tuss_code.clone(), row.sigtap_code.clone()));
+                .entry((row.tuss_code.clone(), row.sigtap_code.clone()))
+                .or_default() += 1;
             continue;
         }
         links
@@ -951,7 +953,7 @@ pub fn build(
         "mapping": {
             "mapped_rows": links.rows,
             "rows_with_invalid_codes": links.invalid_codes,
-            "repeated_pairs": links.repeated_pairs.iter().map(|(tuss, sigtap)| json!({"tuss": tuss, "sigtap": sigtap})).collect::<Vec<_>>(),
+            "repeated_pairs": links.repeated_pairs.iter().map(|((tuss, sigtap), left_out)| json!({"tuss": tuss, "sigtap": sigtap, "rows_left_out": left_out})).collect::<Vec<_>>(),
             "tuss_outside_ocl": links.tuss_outside_ocl,
             "sigtap_outside_package": links.sigtap_outside_package,
         },
@@ -2371,7 +2373,7 @@ mod build_tests {
         assert_eq!(mapping["mapped_rows"], 9);
         assert_eq!(
             mapping["repeated_pairs"],
-            json!([{"tuss": "40808130", "sigtap": "0204060044"}])
+            json!([{"tuss": "40808130", "sigtap": "0204060044", "rows_left_out": 1}])
         );
         assert_eq!(mapping["tuss_outside_ocl"], json!(["40999999"]));
         assert_eq!(mapping["sigtap_outside_package"], json!(["0999999999"]));
@@ -2520,5 +2522,40 @@ mod build_tests {
             serde_json::from_slice(&fs::read(output.join("tuss-report.json")).unwrap()).unwrap();
         assert_eq!(report["counts"]["procedures"], 12);
         fs::remove_dir_all(output).unwrap();
+    }
+
+    /// The sources of the run of 2026-12-08 (the SIGTAP 202611 package).
+    #[test]
+    #[ignore = "needs the real sources: CATALOGO_TUSS22_OCL=<ans_tuss22-*.json> CATALOGO_SIGTAP_ZIP=<sigtap-*.zip> CATALOGO_ANS_ZIP=<ans_tuss_sigtap-*.zip>"]
+    fn the_real_sources_give_the_measured_catalog() {
+        let read = |name: &str| std::fs::read(std::env::var(name).unwrap()).unwrap();
+        let document: Document = serde_json::from_slice(&read("CATALOGO_TUSS22_OCL")).unwrap();
+        let concepts =
+            parse_concepts(document.total_sources, document.concepts, MIN_CONCEPTS).unwrap();
+        let inputs =
+            crate::sigtap::tuss_inputs(&read("CATALOGO_SIGTAP_ZIP"), &read("CATALOGO_ANS_ZIP"))
+                .unwrap();
+        let built = build(&concepts, &categories(), &inputs).unwrap();
+        let counts = &built.report["counts"];
+        assert_eq!(counts["procedures"], 5_969);
+        assert_eq!(
+            counts["by_area"],
+            json!({"dental": 370, "medical": 5_502, "other_professionals": 97})
+        );
+        assert_eq!(counts["with_sigtap"], 3_068);
+        assert_eq!(counts["exam"], 2_809);
+        assert_eq!(built.report["unclassified_subgroups"], json!({}));
+        for (code, exam) in [
+            ("40316424", true),
+            ("40301222", true),
+            ("40808122", true),
+            ("40808130", true),
+            ("40808149", true),
+            ("30205034", false),
+            ("20102038", true),
+            ("81000421", true),
+        ] {
+            assert_eq!(doc(&built, code)["exam"], exam, "{code}");
+        }
     }
 }

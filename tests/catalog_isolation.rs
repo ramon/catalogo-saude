@@ -1211,7 +1211,7 @@ fn the_tuss_catalog_crosses_the_preserved_table_with_the_sigtap_without_the_netw
     assert_eq!(report["counts"]["with_sigtap"], 2);
     assert_eq!(
         report["mapping"]["repeated_pairs"],
-        json!([{"tuss": "40316424", "sigtap": "0202060217"}])
+        json!([{"tuss": "40316424", "sigtap": "0202060217", "rows_left_out": 1}])
     );
     assert_eq!(
         report["mapping"]["sigtap_outside_package"],
