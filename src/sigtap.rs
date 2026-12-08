@@ -16,11 +16,13 @@ use zip::ZipArchive;
 
 type Normalized = (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>);
 
-pub fn normalize_sigtap(
+/// The batches of the `sigtap` catalog and what the TUSS 22 catalog reads of
+/// the same sources, read once (ADR 0001).
+pub fn normalize_sigtap_and_inputs(
     bytes: &[u8],
     ans_bytes: &[u8],
-) -> Result<Normalized, Box<dyn std::error::Error>> {
-    normalize_sigtap_with(bytes, ans_bytes, &ARCHIVE, &SIGTAP_TABLES)
+) -> Result<(Normalized, TussInputs), Box<dyn std::error::Error>> {
+    normalize_sigtap_and_inputs_with(bytes, ans_bytes, &ARCHIVE, &SIGTAP_TABLES)
 }
 
 /// A SIGTAP code or name pair: the code of a group, subgroup or form of
@@ -93,7 +95,8 @@ pub(crate) fn tuss_inputs(
     })
 }
 
-/// `normalize_sigtap` with explicit limits, for the tests.
+/// The batches of the `sigtap` catalog with explicit limits, for the tests.
+#[cfg(test)]
 fn normalize_sigtap_with(
     bytes: &[u8],
     ans_bytes: &[u8],

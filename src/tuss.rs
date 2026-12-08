@@ -11,7 +11,9 @@ use crate::downloads::{
     ANS_OCL, ANS_OCL_HOST, ANS_OCL_SOURCE, DownloadControl, Manifest, check_source_url, fetch_file,
     has_preserved_source, retryable_download_error, save_source_bytes,
 };
-use crate::log_text::log_text;
+use crate::log_text::{log_list, log_text};
+use crate::output::{write_atomic, write_batches};
+use crate::sigtap::TussInputs;
 use crate::source_limits::{
     BoxError, DISCOVERY_LIMIT, LimitExceeded, OCL_MAX_PAGES, OCL_PAGE_LIMIT, bounded_bytes,
     download_limit,
@@ -26,6 +28,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use unicode_normalization::UnicodeNormalization;
 
 /// Name of the source in the download control and in the manifest.
 const SOURCE: &str = "ans_tuss22";
@@ -503,11 +506,13 @@ pub struct Classified<'a> {
 
 impl Categories {
     /// Every category, in the order of the file.
+    #[cfg(test)]
     pub fn categories(&self) -> &[Category] {
         &self.categories
     }
 
     /// Every area, in the order of the file.
+    #[cfg(test)]
     pub fn areas(&self) -> &[Area] {
         &self.areas
     }
@@ -715,6 +720,268 @@ fn parse_categories(text: &str) -> Result<Categories, BoxError> {
     })
 }
 
+/// The documents of the catalog and the report of the run.
+#[derive(Debug)]
+pub struct Built {
+    pub documents: Vec<Value>,
+    pub report: Value,
+}
+
+/// Grades of equivalence the spreadsheet of the ANS uses, besides a blank.
+const GRADES: [&str; 6] = ["1", "2", "3", "4", "5", "dúvida"];
+/// The situation of a mapping the Ministry of Health has validated.
+const VALIDATED: &str = "Validado pelo MS";
+
+/// The grade of a mapping: `None` when the cell is blank. Anything but the
+/// grades the sheet is known to use is refused.
+fn parse_grade(raw: &str) -> Result<Option<String>, String> {
+    let grade = raw.trim().trim_end_matches(".0").nfc().collect::<String>();
+    if grade.is_empty() {
+        return Ok(None);
+    }
+    if GRADES.contains(&grade.as_str()) {
+        return Ok(Some(grade));
+    }
+    Err(format!(
+        "grau de equivalência desconhecido: {}",
+        log_text(raw)
+    ))
+}
+
+/// Whether the Ministry of Health validated the mapping: the situation is
+/// blank or "Validado pelo MS". Anything else is refused.
+fn parse_validated(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "" => Ok(false),
+        VALIDATED => Ok(true),
+        _ => Err(format!(
+            "situação do mapeamento desconhecida: {}",
+            log_text(raw)
+        )),
+    }
+}
+
+/// A link between a procedure of the TUSS 22 and one of the SIGTAP.
+struct Link {
+    sigtap_code: String,
+    grade: Option<String>,
+    validated: bool,
+}
+
+/// What the spreadsheet says, once crossed with the table and the package.
+struct Links {
+    by_tuss: BTreeMap<String, Vec<Link>>,
+    repeated_pairs: Vec<(String, String)>,
+    tuss_outside_ocl: BTreeSet<String>,
+    sigtap_outside_package: BTreeSet<String>,
+    invalid_codes: usize,
+    rows: usize,
+}
+
+/// The links of the mapped rows that enter the catalog: the TUSS code is in
+/// the table and the SIGTAP code in the package (of any group). A pair that
+/// repeats keeps its first row.
+fn link_rows(concepts: &BTreeMap<&str, &Concept>, inputs: &TussInputs) -> Result<Links, BoxError> {
+    let mut links = Links {
+        by_tuss: BTreeMap::new(),
+        repeated_pairs: Vec::new(),
+        tuss_outside_ocl: BTreeSet::new(),
+        sigtap_outside_package: BTreeSet::new(),
+        invalid_codes: 0,
+        rows: inputs.mapped.len(),
+    };
+    let mut pairs = BTreeSet::new();
+    for row in &inputs.mapped {
+        if row.tuss_code.is_empty() || row.sigtap_code.is_empty() {
+            links.invalid_codes += 1;
+            continue;
+        }
+        if !concepts.contains_key(row.tuss_code.as_str()) {
+            links.tuss_outside_ocl.insert(row.tuss_code.clone());
+            continue;
+        }
+        if !inputs.procedures.contains_key(&row.sigtap_code) {
+            links.sigtap_outside_package.insert(row.sigtap_code.clone());
+            continue;
+        }
+        // The API routes a code that starts with 0 to the SIGTAP.
+        if !row.sigtap_code.starts_with('0') {
+            return Err(format!(
+                "código SIGTAP {} não começa com 0 (vinculado ao TUSS {})",
+                log_text(&row.sigtap_code),
+                log_text(&row.tuss_code)
+            )
+            .into());
+        }
+        let refuse = |reason: String| -> BoxError {
+            format!(
+                "vínculo TUSS {} e SIGTAP {}: {reason}",
+                log_text(&row.tuss_code),
+                log_text(&row.sigtap_code)
+            )
+            .into()
+        };
+        let grade = parse_grade(&row.grade).map_err(&refuse)?;
+        let validated = parse_validated(&row.situation).map_err(&refuse)?;
+        if !pairs.insert((row.tuss_code.clone(), row.sigtap_code.clone())) {
+            links
+                .repeated_pairs
+                .push((row.tuss_code.clone(), row.sigtap_code.clone()));
+            continue;
+        }
+        links
+            .by_tuss
+            .entry(row.tuss_code.clone())
+            .or_default()
+            .push(Link {
+                sigtap_code: row.sigtap_code.clone(),
+                grade,
+                validated,
+            });
+    }
+    for list in links.by_tuss.values_mut() {
+        list.sort_by(|a, b| a.sigtap_code.cmp(&b.sigtap_code));
+    }
+    Ok(links)
+}
+
+fn named(code: &str, name: &str) -> Value {
+    json!({"code": code, "display": name})
+}
+
+/// Crosses the table with the SIGTAP and classifies it: one document per
+/// concept, in the order of the code. Fails when a code has a group no
+/// category knows.
+pub fn build(
+    concepts: &[Concept],
+    categories: &Categories,
+    inputs: &TussInputs,
+) -> Result<Built, BoxError> {
+    let by_code: BTreeMap<&str, &Concept> = concepts
+        .iter()
+        .map(|concept| (concept.code.as_str(), concept))
+        .collect();
+    let links = link_rows(&by_code, inputs)?;
+    let mut documents = Vec::with_capacity(by_code.len());
+    let mut unknown_group = Vec::new();
+    let mut unclassified: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut inferred: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_area: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut exams, mut with_sigtap, mut sigtap_links) = (0usize, 0usize, 0usize);
+    for (code, concept) in &by_code {
+        let Some(found) = categories.classify(code) else {
+            unknown_group.push(code.to_string());
+            continue;
+        };
+        if let Some(prefix) = &found.unknown_subgroup {
+            unclassified
+                .entry(prefix.clone())
+                .or_default()
+                .push(code.to_string());
+        }
+        if found.inferred_subgroup {
+            *inferred.entry(code[..5].to_string()).or_default() += 1;
+        }
+        let sigtap: Vec<Value> = links
+            .by_tuss
+            .get(*code)
+            .into_iter()
+            .flatten()
+            .map(|link| {
+                let procedure = &inputs.procedures[&link.sigtap_code];
+                json!({
+                    "code": link.sigtap_code,
+                    "display": procedure.name,
+                    "group": named(&procedure.group.code, &procedure.group.name),
+                    "subgroup": named(&procedure.subgroup.code, &procedure.subgroup.name),
+                    "form": named(&procedure.form.code, &procedure.form.name),
+                    "equivalence_grade": link.grade,
+                    "ms_validated": link.validated,
+                })
+            })
+            .collect();
+        exams += usize::from(found.exam);
+        with_sigtap += usize::from(!sigtap.is_empty());
+        sigtap_links += sigtap.len();
+        *by_area.entry(found.area.code.clone()).or_default() += 1;
+        *by_category.entry(found.category.code.clone()).or_default() += 1;
+        documents.push(json!({
+            "code": concept.code,
+            "display": concept.display,
+            "valid_from": concept.valid_from,
+            "valid_until": concept.valid_until,
+            "implementation_until": concept.implementation_until,
+            "area": named(&found.area.code, &found.area.display),
+            "category": named(&found.category.code, &found.category.display),
+            "exam": found.exam,
+            "sigtap": sigtap,
+        }));
+    }
+    if !unknown_group.is_empty() {
+        return Err(format!(
+            "{} códigos da TUSS 22 sem categoria (grupo desconhecido): {}",
+            unknown_group.len(),
+            log_list(unknown_group.iter(), |code| log_text(code))
+        )
+        .into());
+    }
+    for (prefix, codes) in &unclassified {
+        eprintln!(
+            "TUSS 22: {} códigos do subgrupo {prefix}, que a referência não conhece, saem como não exame: {}",
+            codes.len(),
+            log_list(codes.iter(), |code| log_text(code))
+        );
+    }
+    let report = json!({
+        "schema_version": 1,
+        "counts": {
+            "procedures": documents.len(),
+            "exam": exams,
+            "with_sigtap": with_sigtap,
+            "without_sigtap": documents.len() - with_sigtap,
+            "sigtap_links": sigtap_links,
+            "by_area": by_area,
+            "by_category": by_category,
+        },
+        "exam_dental_provisional": categories.exam_other_provisional,
+        "categories_sources": categories.sources,
+        "unclassified_subgroups": unclassified,
+        "inferred_subgroups": inferred,
+        "mapping": {
+            "mapped_rows": links.rows,
+            "rows_with_invalid_codes": links.invalid_codes,
+            "repeated_pairs": links.repeated_pairs.iter().map(|(tuss, sigtap)| json!({"tuss": tuss, "sigtap": sigtap})).collect::<Vec<_>>(),
+            "tuss_outside_ocl": links.tuss_outside_ocl,
+            "sigtap_outside_package": links.sigtap_outside_package,
+        },
+    });
+    eprintln!(
+        "TUSS 22: {} procedimentos, {exams} exames, {with_sigtap} com SIGTAP ({sigtap_links} vínculos)",
+        documents.len()
+    );
+    Ok(Built { documents, report })
+}
+
+/// Writes the batches in `tuss/procedures/`, `counts.tuss_procedures` of the
+/// manifest and the report of the run (`tuss-report.json`, which the consumers
+/// do not read).
+pub fn publish(
+    built: Built,
+    output: &Path,
+    batch_size: usize,
+    manifest: &mut Manifest,
+) -> Result<(), BoxError> {
+    let Built { documents, report } = built;
+    let count = write_batches(output, "tuss/procedures", documents, batch_size)?;
+    manifest.counts.insert("tuss_procedures".into(), count);
+    write_atomic(
+        &output.join("tuss-report.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,7 +1173,7 @@ mod tests {
         Client::builder().no_proxy().build().unwrap()
     }
 
-    fn empty_manifest() -> Manifest {
+    pub(super) fn empty_manifest() -> Manifest {
         Manifest {
             schema_version: 1,
             generated_at: String::new(),
@@ -925,7 +1192,7 @@ mod tests {
         }
     }
 
-    fn scratch(label: &str) -> std::path::PathBuf {
+    pub(super) fn scratch(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "catalogo-tuss-{label}-{}-{}",
             std::process::id(),
@@ -1760,5 +2027,498 @@ mod reference_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("ilegíveis"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::tests::{empty_manifest, scratch};
+    use super::*;
+    use crate::sigtap::{MappedRow, Named, ProcedureIndex, SigtapProcedure};
+
+    fn categories() -> Categories {
+        load_categories(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn concept(code: &str, display: &str) -> Concept {
+        Concept {
+            code: code.to_string(),
+            display: display.to_string(),
+            valid_from: "2009-02-13".to_string(),
+            valid_until: None,
+            implementation_until: "2010-10-15".to_string(),
+        }
+    }
+
+    fn procedure(name: &str, group: (&str, &str), subgroup: &str, form: &str) -> SigtapProcedure {
+        SigtapProcedure {
+            name: name.to_string(),
+            group: Named {
+                code: group.0.to_string(),
+                name: group.1.to_string(),
+            },
+            subgroup: Named {
+                code: subgroup[..4].to_string(),
+                name: format!("Subgrupo {}", &subgroup[..4]),
+            },
+            form: Named {
+                code: form[..6].to_string(),
+                name: format!("Forma {}", &form[..6]),
+            },
+        }
+    }
+
+    fn row(tuss: &str, sigtap: &str, grade: &str, situation: &str) -> MappedRow {
+        MappedRow {
+            tuss_code: tuss.to_string(),
+            tuss_name: String::new(),
+            sigtap_code: sigtap.to_string(),
+            grade: grade.to_string(),
+            situation: situation.to_string(),
+        }
+    }
+
+    /// The concepts of the cases of the brief and of the plan.
+    fn concepts() -> Vec<Concept> {
+        vec![
+            concept("81000421", "Radiografia periapical"),
+            concept("10101012", "Consulta em consultório"),
+            concept(
+                "20102038",
+                "Monitorização ambulatorial da pressão arterial - MAPA (24 horas)",
+            ),
+            concept("30205034", "Adeno-amigdalectomia"),
+            concept("40301222", "Albumina - pesquisa e/ou dosagem"),
+            concept("40316424", "PTH - pesquisa e/ou dosagem"),
+            concept("40710041", "Tratamento de câncer da tireóide"),
+            concept("40808122", "Densitometria óssea (um segmento)"),
+            concept(
+                "40808130",
+                "Densitometria óssea - rotina: coluna e fêmur (ou dois segmentos)",
+            ),
+            concept("40808149", "Densitometria óssea - corpo inteiro"),
+            concept(
+                "40814017",
+                "Trombectomia medicamentosa para tratamento de TEP",
+            ),
+            concept("50000462", "Atendimento de outro profissional"),
+        ]
+    }
+
+    fn inputs() -> TussInputs {
+        let mut procedures = ProcedureIndex::new();
+        procedures.insert(
+            "0202010732".into(),
+            procedure(
+                "Dosagem de albumina",
+                ("02", "Diagnóstico"),
+                "0202010732",
+                "0202010732",
+            ),
+        );
+        procedures.insert(
+            "0202060217".into(),
+            procedure(
+                "Dosagem de paratormônio",
+                ("02", "Diagnóstico"),
+                "0202060217",
+                "0202060217",
+            ),
+        );
+        procedures.insert(
+            "0204060044".into(),
+            procedure(
+                "Densitometria óssea",
+                ("02", "Diagnóstico"),
+                "0204060044",
+                "0204060044",
+            ),
+        );
+        procedures.insert(
+            "0301010072".into(),
+            procedure(
+                "Consulta médica",
+                ("03", "Clínicos"),
+                "0301010072",
+                "0301010072",
+            ),
+        );
+        procedures.insert(
+            "0802020011".into(),
+            procedure("Outro grupo", ("08", "Órteses"), "0802020011", "0802020011"),
+        );
+        TussInputs {
+            procedures,
+            mapped: vec![
+                row("40301222", "0202010732", "1", ""),
+                row("40316424", "0202060217", "dúvida", "Validado pelo MS"),
+                row("40808130", "0204060044", "3", ""),
+                row("10101012", "0301010072", "1", "Validado pelo MS"),
+                // A group that the old catalog never linked.
+                row("40808122", "0802020011", "", ""),
+                // The same pair twice: the first stays.
+                row("40808130", "0204060044", "4", "Validado pelo MS"),
+                // A SIGTAP code the package does not have, and a TUSS code the table does not.
+                row("40808149", "0999999999", "2", ""),
+                row("40999999", "0202010732", "2", ""),
+                // Codes that are not numbers.
+                row("", "0202010732", "1", ""),
+            ],
+        }
+    }
+
+    fn built() -> Built {
+        build(&concepts(), &categories(), &inputs()).unwrap()
+    }
+
+    fn doc<'a>(built: &'a Built, code: &str) -> &'a Value {
+        built
+            .documents
+            .iter()
+            .find(|document| document["code"] == code)
+            .unwrap_or_else(|| panic!("{code}"))
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn the_documents_have_exactly_the_fields_of_the_contract() {
+        let built = built();
+        let item = doc(&built, "40316424");
+        // The object keeps its keys in alphabetical order.
+        assert_eq!(
+            keys(item),
+            [
+                "area",
+                "category",
+                "code",
+                "display",
+                "exam",
+                "implementation_until",
+                "sigtap",
+                "valid_from",
+                "valid_until"
+            ]
+        );
+        assert_eq!(keys(&item["area"]), ["code", "display"]);
+        assert_eq!(keys(&item["category"]), ["code", "display"]);
+        let link = &item["sigtap"][0];
+        assert_eq!(
+            keys(link),
+            [
+                "code",
+                "display",
+                "equivalence_grade",
+                "form",
+                "group",
+                "ms_validated",
+                "subgroup"
+            ]
+        );
+        for part in ["group", "subgroup", "form"] {
+            assert_eq!(keys(&link[part]), ["code", "display"]);
+        }
+        assert_eq!(item["valid_from"], "2009-02-13");
+        assert!(item["valid_until"].is_null());
+        assert_eq!(item["implementation_until"], "2010-10-15");
+    }
+
+    #[test]
+    fn the_documents_come_in_the_order_of_the_code() {
+        let built = built();
+        let codes: Vec<&str> = built
+            .documents
+            .iter()
+            .map(|document| document["code"].as_str().unwrap())
+            .collect();
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        assert_eq!(codes, sorted);
+        assert_eq!(codes.len(), 12);
+    }
+
+    #[test]
+    fn the_laboratory_cases_are_exams_with_their_sigtap_link() {
+        let built = built();
+        let albumin = doc(&built, "40301222");
+        assert_eq!(albumin["exam"], true);
+        assert_eq!(
+            albumin["area"],
+            json!({"code": "medical", "display": "Médica"})
+        );
+        assert_eq!(
+            albumin["category"],
+            json!({"code": "4.03", "display": "Medicina laboratorial"})
+        );
+        assert_eq!(
+            albumin["sigtap"],
+            json!([{
+                "code": "0202010732",
+                "display": "Dosagem de albumina",
+                "group": {"code": "02", "display": "Diagnóstico"},
+                "subgroup": {"code": "0202", "display": "Subgrupo 0202"},
+                "form": {"code": "020201", "display": "Forma 020201"},
+                "equivalence_grade": "1",
+                "ms_validated": false
+            }])
+        );
+        let pth = doc(&built, "40316424");
+        assert_eq!(pth["exam"], true);
+        assert_eq!(pth["sigtap"][0]["code"], "0202060217");
+    }
+
+    #[test]
+    fn a_doubt_and_a_validation_of_the_ministry_are_kept() {
+        let built = built();
+        let link = &doc(&built, "40316424")["sigtap"][0];
+        assert_eq!(link["equivalence_grade"], "dúvida");
+        assert_eq!(link["ms_validated"], true);
+        // A blank grade is null, not an empty text.
+        let link = &doc(&built, "40808122")["sigtap"][0];
+        assert!(link["equivalence_grade"].is_null());
+        assert_eq!(link["ms_validated"], false);
+    }
+
+    #[test]
+    fn the_three_densitometries_are_three_items_with_their_own_names() {
+        let built = built();
+        let names: Vec<(&str, &str)> = ["40808122", "40808130", "40808149"]
+            .iter()
+            .map(|code| {
+                let item = doc(&built, code);
+                assert_eq!(item["exam"], true, "{code}");
+                (
+                    item["code"].as_str().unwrap(),
+                    item["display"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("40808122", "Densitometria óssea (um segmento)"),
+                (
+                    "40808130",
+                    "Densitometria óssea - rotina: coluna e fêmur (ou dois segmentos)"
+                ),
+                ("40808149", "Densitometria óssea - corpo inteiro")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cases_that_are_not_exams_and_the_other_areas() {
+        let built = built();
+        for code in ["30205034", "40710041", "40814017", "10101012", "50000462"] {
+            assert_eq!(doc(&built, code)["exam"], false, "{code}");
+        }
+        assert_eq!(doc(&built, "20102038")["exam"], true);
+        let dental = doc(&built, "81000421");
+        assert_eq!(dental["exam"], true);
+        assert_eq!(
+            dental["area"],
+            json!({"code": "dental", "display": "Odontológica"})
+        );
+        assert_eq!(
+            dental["category"],
+            json!({"code": "81-87", "display": "Odontologia"})
+        );
+        assert_eq!(
+            doc(&built, "50000462")["area"]["code"],
+            "other_professionals"
+        );
+    }
+
+    #[test]
+    fn a_procedure_without_sigtap_has_an_empty_list() {
+        let built = built();
+        assert_eq!(doc(&built, "30205034")["sigtap"], json!([]));
+        assert_eq!(doc(&built, "81000421")["sigtap"], json!([]));
+    }
+
+    #[test]
+    fn a_link_of_any_group_enters_and_the_list_goes_by_sigtap_code() {
+        let mut inputs = inputs();
+        inputs.mapped = vec![
+            row("40808130", "0802020011", "2", ""),
+            row("40808130", "0204060044", "3", ""),
+        ];
+        let built = build(&concepts(), &categories(), &inputs).unwrap();
+        let codes: Vec<&str> = doc(&built, "40808130")["sigtap"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|link| link["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(codes, ["0204060044", "0802020011"]);
+    }
+
+    #[test]
+    fn the_repeated_pair_keeps_the_first_and_the_report_says_what_did_not_enter() {
+        let built = built();
+        let link = &doc(&built, "40808130")["sigtap"];
+        assert_eq!(link.as_array().unwrap().len(), 1);
+        assert_eq!(link[0]["equivalence_grade"], "3");
+        assert_eq!(link[0]["ms_validated"], false);
+        let mapping = &built.report["mapping"];
+        assert_eq!(mapping["mapped_rows"], 9);
+        assert_eq!(
+            mapping["repeated_pairs"],
+            json!([{"tuss": "40808130", "sigtap": "0204060044"}])
+        );
+        assert_eq!(mapping["tuss_outside_ocl"], json!(["40999999"]));
+        assert_eq!(mapping["sigtap_outside_package"], json!(["0999999999"]));
+        assert_eq!(mapping["rows_with_invalid_codes"], 1);
+        // Nothing of those is published.
+        assert_eq!(doc(&built, "40808149")["sigtap"], json!([]));
+    }
+
+    #[test]
+    fn the_report_counts_what_was_published() {
+        let built = built();
+        let counts = &built.report["counts"];
+        assert_eq!(counts["procedures"], 12);
+        assert_eq!(counts["with_sigtap"], 5);
+        assert_eq!(counts["without_sigtap"], 7);
+        assert_eq!(counts["sigtap_links"], 5);
+        // 4.03 x2, 4.08 x3 (40814017 is 4.08 too, and not an exam), 20102038, 81000421.
+        assert_eq!(counts["exam"], 7);
+        assert_eq!(
+            counts["by_area"],
+            json!({"dental": 1, "medical": 10, "other_professionals": 1})
+        );
+        assert_eq!(counts["by_category"]["4.08"], 4);
+        assert_eq!(built.report["exam_dental_provisional"], true);
+        assert_eq!(built.report["unclassified_subgroups"], json!({}));
+    }
+
+    #[test]
+    fn a_subgroup_that_is_not_known_is_reported_and_published_as_not_an_exam() {
+        let mut concepts = concepts();
+        concepts.push(concept("40399001", "Novo exame"));
+        concepts.push(concept("40399002", "Outro exame"));
+        let built = build(&concepts, &categories(), &inputs()).unwrap();
+        let item = doc(&built, "40399001");
+        assert_eq!(item["exam"], false);
+        assert_eq!(item["category"]["code"], "4.03");
+        assert_eq!(
+            built.report["unclassified_subgroups"],
+            json!({"40399": ["40399001", "40399002"]})
+        );
+    }
+
+    #[test]
+    fn an_inferred_subgroup_is_counted_in_the_report() {
+        let mut concepts = concepts();
+        concepts.push(concept("40325012", "Exame de subgrupo inferido"));
+        let built = build(&concepts, &categories(), &inputs()).unwrap();
+        assert_eq!(doc(&built, "40325012")["exam"], true);
+        assert_eq!(built.report["inferred_subgroups"], json!({"40325": 1}));
+    }
+
+    #[test]
+    fn a_code_of_an_unknown_group_fails_the_catalog_with_the_codes() {
+        for code in ["88000001", "41600001", "60000001"] {
+            let mut concepts = concepts();
+            concepts.push(concept(code, "Sem categoria"));
+            let error = build(&concepts, &categories(), &inputs())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("sem categoria") && error.contains(code),
+                "{code}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grade_or_a_situation_that_is_not_known_fails_with_the_pair() {
+        for (grade, situation, what) in [
+            ("6", "", "grau de equivalência desconhecido: 6"),
+            ("duvida", "", "grau de equivalência desconhecido: duvida"),
+            (
+                "",
+                "Pendente",
+                "situação do mapeamento desconhecida: Pendente",
+            ),
+        ] {
+            let mut inputs = inputs();
+            inputs.mapped = vec![row("40301222", "0202010732", grade, situation)];
+            let error = build(&concepts(), &categories(), &inputs)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("TUSS 40301222 e SIGTAP 0202010732") && error.contains(what),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_grade_is_read_as_the_sheet_writes_it() {
+        assert_eq!(parse_grade("").unwrap(), None);
+        assert_eq!(parse_grade(" ").unwrap(), None);
+        assert_eq!(parse_grade("3").unwrap().as_deref(), Some("3"));
+        assert_eq!(parse_grade("3.0").unwrap().as_deref(), Some("3"));
+        assert_eq!(parse_grade("dúvida").unwrap().as_deref(), Some("dúvida"));
+        // The accent may come as a letter and a mark: it is the same word.
+        assert_eq!(
+            parse_grade("du\u{301}vida").unwrap().as_deref(),
+            Some("dúvida")
+        );
+        assert!(parse_grade("0").is_err());
+        assert!(parse_grade("Dúvida").is_err());
+        assert!(parse_validated(" Validado pelo MS ").unwrap());
+        assert!(!parse_validated("").unwrap());
+        assert!(parse_validated("validado pelo ms").is_err());
+    }
+
+    #[test]
+    fn a_sigtap_code_that_does_not_start_with_zero_fails() {
+        let mut inputs = inputs();
+        inputs.procedures.insert(
+            "1202010732".into(),
+            procedure("Fora do padrão", ("12", "X"), "1202010732", "1202010732"),
+        );
+        inputs.mapped = vec![row("40301222", "1202010732", "1", "")];
+        let error = build(&concepts(), &categories(), &inputs)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("não começa com 0"), "{error}");
+    }
+
+    #[test]
+    fn the_two_codes_that_end_in_2026_keep_the_date() {
+        let mut concepts = concepts();
+        concepts[1].valid_until = Some("2026-12-31".to_string());
+        let built = build(&concepts, &categories(), &inputs()).unwrap();
+        assert_eq!(doc(&built, "10101012")["valid_until"], "2026-12-31");
+        assert!(doc(&built, "30205034")["valid_until"].is_null());
+    }
+
+    #[test]
+    fn publish_writes_the_batches_the_count_and_the_report() {
+        let output = scratch("publish");
+        let mut manifest = empty_manifest();
+        publish(built(), &output, 5, &mut manifest).unwrap();
+        assert_eq!(manifest.counts["tuss_procedures"], 12);
+        let first: Value = serde_json::from_slice(
+            &fs::read(output.join("tuss/procedures/batch-000001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.as_array().unwrap().len(), 5);
+        assert!(output.join("tuss/procedures/batch-000003.json").exists());
+        assert!(!output.join("tuss/procedures/batch-000004.json").exists());
+        let report: Value =
+            serde_json::from_slice(&fs::read(output.join("tuss-report.json")).unwrap()).unwrap();
+        assert_eq!(report["counts"]["procedures"], 12);
+        fs::remove_dir_all(output).unwrap();
     }
 }

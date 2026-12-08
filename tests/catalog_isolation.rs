@@ -214,6 +214,8 @@ fn fixture(corrupt: Option<&str>) -> Fixture {
         ("ans_tuss_sigtap", text("INVALID ZIP")),
         // The CID-10 sources are preserved and invalid, so the stage fails
         // without the network (its pins refuse any real source anyway).
+        // The TUSS 22 table is preserved too, and is not a JSON document.
+        ("ans_tuss22", text("INVALID JSON")),
         ("cid10_sim", text("INVALID ZIP")),
         ("cid10_datasus_2008", text("INVALID ZIP")),
         ("dcb", dcb),
@@ -289,6 +291,15 @@ fn assert_isolation(corrupt: Option<&str>) {
     assert!(manifest["catalog_errors"]["cid10"].is_string(), "{logs}");
     assert!(manifest["counts"].get("cid10").is_none());
     assert!(!fixture.0.join("cid10").exists());
+    // The SIGTAP failed, so the TUSS 22 stage fails without a new attempt and
+    // before it reads its own source.
+    let error = manifest["catalog_errors"]["tuss"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("etapa sigtap falhou"), "{error} {logs}");
+    assert!(manifest["counts"].get("tuss_procedures").is_none());
+    assert!(!fixture.0.join("tuss").exists());
+    assert!(!logs.contains("Reutilizando ans_tuss22"), "{logs}");
     assert_eq!(manifest["counts"]["cannabis"], 1, "{logs}");
     assert_eq!(manifest["counts"]["portaria_344_lists"], 1);
     assert!(manifest["counts"].get("cosmetics").is_none());
@@ -461,18 +472,18 @@ fn assert_isolation(corrupt: Option<&str>) {
         .collect();
     assert_eq!(
         stages,
-        (1..=11).map(|stage| (stage, 11)).collect::<Vec<_>>(),
+        (1..=12).map(|stage| (stage, 12)).collect::<Vec<_>>(),
         "Stages must run in order of their dependencies"
     );
     assert!(
-        position(&logs, "[1/11] Portaria 344") < position(&logs, "[2/11] Medicamentos")
-            && position(&logs, "[2/11] Medicamentos") < position(&logs, "[3/11] Denominações")
-            && position(&logs, "[3/11] Denominações")
-                < position(&logs, "[4/11] Medicamentos clínicos")
-            && position(&logs, "[4/11] Medicamentos clínicos")
-                < position(&logs, "[5/11] Medicamentos notificados")
-            && position(&logs, "[5/11] Medicamentos notificados")
-                < position(&logs, "[6/11] Cosméticos")
+        position(&logs, "[1/12] Portaria 344") < position(&logs, "[2/12] Medicamentos")
+            && position(&logs, "[2/12] Medicamentos") < position(&logs, "[3/12] Denominações")
+            && position(&logs, "[3/12] Denominações")
+                < position(&logs, "[4/12] Medicamentos clínicos")
+            && position(&logs, "[4/12] Medicamentos clínicos")
+                < position(&logs, "[5/12] Medicamentos notificados")
+            && position(&logs, "[5/12] Medicamentos notificados")
+                < position(&logs, "[6/12] Cosméticos")
     );
     let cosmetics_stage = position(&logs, "Cosméticos");
     let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
@@ -481,10 +492,11 @@ fn assert_isolation(corrupt: Option<&str>) {
         "Later stages must run after the cosmetics failure"
     );
     assert!(
-        position(&logs, "[10/11] Biomarcadores") > sigtap_stage,
+        position(&logs, "[10/12] Biomarcadores") > sigtap_stage,
         "The last stages must run after the failed ones"
     );
-    assert!(position(&logs, "[11/11] CID-10") > position(&logs, "[10/11] Biomarcadores"));
+    assert!(position(&logs, "[11/12] CID-10") > position(&logs, "[10/12] Biomarcadores"));
+    assert!(position(&logs, "[12/12] TUSS 22") > position(&logs, "[11/12] CID-10"));
     // Each source is obtained once and shared in memory by its consumers.
     let mut shared = vec!["portaria_344", "dcb"];
     if corrupt != Some("medicines_pmc") {
@@ -511,7 +523,7 @@ fn assert_isolation(corrupt: Option<&str>) {
                 .extension()
                 .is_some_and(|extension| extension == "raw"))
             .count(),
-        10
+        11
     );
 }
 
@@ -924,4 +936,329 @@ fn old_inactive_batches_are_removed_and_the_index_replaces_them() {
     let output = run(&isolated, &["--catalog", "clinical_medicines"]);
     assert!(output.status.success());
     assert!(!isolated.0.join("medicines").exists());
+}
+
+/// A ZIP with the entries given.
+fn zip_of(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, contents) in entries {
+        archive
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(contents).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
+
+/// A SIGTAP package that has two procedures (one of the group 02, one of the
+/// group 03) and the hierarchy tables that name them.
+fn sigtap_package() -> Vec<u8> {
+    let header = "Coluna,Tamanho,Inicio,Fim,Tipo\n";
+    let tables: [(&str, &str, &str); 4] = [
+        (
+            "tb_grupo",
+            "CO_GRUPO,2,1,2,CHAR\nNO_GRUPO,58,3,60,CHAR\n",
+            "02Procedimentos com finalidade diagnostica\n03Procedimentos clinicos\n",
+        ),
+        (
+            "tb_sub_grupo",
+            "CO_GRUPO,2,1,2,CHAR\nCO_SUB_GRUPO,2,3,4,CHAR\nNO_SUB_GRUPO,36,5,40,CHAR\n",
+            "0202Diagnostico em laboratorio clinico\n0301Consultas\n",
+        ),
+        (
+            "tb_forma_organizacao",
+            "CO_GRUPO,2,1,2,CHAR\nCO_SUB_GRUPO,2,3,4,CHAR\nCO_FORMA_ORGANIZACAO,2,5,6,CHAR\nNO_FORMA_ORGANIZACAO,34,7,40,CHAR\n",
+            "020206Hormonios\n030101Consulta medica\n",
+        ),
+        (
+            "tb_procedimento",
+            "CO_PROCEDIMENTO,10,1,10,CHAR\nNO_PROCEDIMENTO,30,11,40,CHAR\n",
+            "0202060217Dosagem de paratormonio\n0301010072Consulta medica\n",
+        ),
+    ];
+    let mut entries = vec![
+        ("versao", b"x".to_vec()),
+        ("config.inf", b"x".to_vec()),
+        ("tb_cid_layout.txt", header.as_bytes().to_vec()),
+        ("tb_cid.txt", Vec::new()),
+        ("rl_procedimento_cid_layout.txt", header.as_bytes().to_vec()),
+        ("rl_procedimento_cid.txt", Vec::new()),
+    ];
+    let layouts: Vec<(String, Vec<u8>)> = tables
+        .iter()
+        .flat_map(|(table, columns, data)| {
+            [
+                (
+                    format!("{table}_layout.txt"),
+                    format!("{header}{columns}").into_bytes(),
+                ),
+                (format!("{table}.txt"), data.as_bytes().to_vec()),
+            ]
+        })
+        .collect();
+    for (name, contents) in &layouts {
+        entries.push((name.as_str(), contents.clone()));
+    }
+    zip_of(&entries)
+}
+
+/// The ANS spreadsheet: a validated mapping, a doubtful one, a pair that
+/// repeats, a SIGTAP code the package does not have and a row that is not mapped.
+fn ans_package() -> Vec<u8> {
+    let head = [
+        Cell::Text("Código TUSS"),
+        Cell::Text("Termo TUSS"),
+        Cell::Text("Código Sigtap Final"),
+        Cell::Text("Procedimento Sigtap Final"),
+        Cell::Text("Status Final"),
+        Cell::Text("Grau de equivalencia "),
+        Cell::Text("Situação do Mapeamento"),
+    ];
+    let row = |tuss: f64,
+               sigtap: f64,
+               status: &'static str,
+               grade: Cell<'static>,
+               situation: Cell<'static>| {
+        [
+            Cell::Number(tuss),
+            Cell::Text("Termo"),
+            Cell::Number(sigtap),
+            Cell::Text("Procedimento"),
+            Cell::Text(status),
+            grade,
+            situation,
+        ]
+    };
+    let rows = [
+        row(
+            40316424.0,
+            202060217.0,
+            "Mapeado",
+            Cell::Text("dúvida"),
+            Cell::Text("Validado pelo MS"),
+        ),
+        row(
+            40316424.0,
+            202060217.0,
+            "Mapeado",
+            Cell::Number(1.0),
+            Cell::Empty,
+        ),
+        row(
+            10101012.0,
+            301010072.0,
+            "Mapeado",
+            Cell::Number(1.0),
+            Cell::Empty,
+        ),
+        row(
+            30205034.0,
+            999999999.0,
+            "Mapeado",
+            Cell::Number(2.0),
+            Cell::Empty,
+        ),
+        row(
+            20102038.0,
+            202060217.0,
+            "Não existe na Sigtap",
+            Cell::Number(5.0),
+            Cell::Empty,
+        ),
+    ];
+    let mut all: Vec<&[Cell]> = vec![&head];
+    all.extend(rows.iter().map(|row| row.as_slice()));
+    zip_of(&[("mapeamento.xlsx", workbook(&[("Mapeamento ativos", &all)]))])
+}
+
+/// The TUSS 22 table as the program preserves it: 6.000 concepts of the
+/// subgroups 4.03.01 to 4.03.06 (the fewest it accepts is 5.500) and the cases.
+fn ocl_document() -> Vec<u8> {
+    let concept = |id: &str, name: &str| {
+        json!({
+            "id": id,
+            "source": "tuss-22",
+            "display_name": name,
+            "extras": {
+                "inicio_vigencia": "2009-02-13",
+                "fim_vigencia": "-",
+                "fim_implantacao": "2010-10-15"
+            }
+        })
+    };
+    let mut concepts: Vec<Value> = (1..=6)
+        .flat_map(|subgroup| (0..1000).map(move |n| format!("4030{subgroup}{n:03}")))
+        .map(|id| concept(&id, &format!("Exame {id} ")))
+        .collect();
+    for (id, name) in [
+        ("10101012", "Consulta em consultório"),
+        (
+            "20102038",
+            "Monitorização ambulatorial da pressão arterial - MAPA (24 horas)",
+        ),
+        ("30205034", "Adeno-amigdalectomia"),
+        ("40316424", "PTH - pesquisa e/ou dosagem"),
+        ("81000421", "Radiografia periapical "),
+    ] {
+        concepts.push(concept(id, name));
+    }
+    serde_json::to_vec(&json!({"total_sources": concepts.len(), "concepts": concepts})).unwrap()
+}
+
+/// A fixture with only the three sources of the TUSS 22 catalog, preserved.
+fn tuss_fixture() -> Fixture {
+    let root = std::env::temp_dir().join(format!(
+        "catalogo-tuss-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(root.join("sources")).unwrap();
+    let mut files = Vec::new();
+    for (name, bytes) in [
+        ("sigtap", sigtap_package()),
+        ("ans_tuss_sigtap", ans_package()),
+        ("ans_tuss22", ocl_document()),
+    ] {
+        let filename = format!("sources/{name}.raw");
+        fs::write(root.join(&filename), &bytes).unwrap();
+        let sha1 = Sha1::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        files.push(json!({"name":name,"filename":filename,"downloaded_at":"2026-12-08T00:00:00Z","sha1":sha1}));
+    }
+    fs::write(
+        root.join("download-control.json"),
+        serde_json::to_vec(&json!({"schema_version":1,"files":files})).unwrap(),
+    )
+    .unwrap();
+    Fixture(root)
+}
+
+fn tuss_documents(fixture: &Fixture) -> Vec<Value> {
+    let mut documents = Vec::new();
+    let mut batches: Vec<PathBuf> = fs::read_dir(fixture.0.join("tuss/procedures"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    batches.sort();
+    for batch in batches {
+        documents.extend(read_json(&batch).as_array().unwrap().iter().cloned());
+    }
+    documents
+}
+
+#[test]
+fn the_tuss_catalog_crosses_the_preserved_table_with_the_sigtap_without_the_network() {
+    let fixture = tuss_fixture();
+    let output = run(&fixture, &["--catalog", "tuss"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{logs}");
+    // Nothing was requested: every source was read from the control.
+    assert!(!logs.contains("Baixando"), "{logs}");
+    assert!(logs.contains("Reutilizando ans_tuss22"), "{logs}");
+    let manifest = manifest_of(&fixture, &logs);
+    assert_eq!(manifest["counts"]["tuss_procedures"], 6005);
+    assert_eq!(manifest["counts"].as_object().unwrap().len(), 1);
+    assert_eq!(manifest["sources"]["ans_tuss22"]["reused_from_disk"], true);
+    assert_eq!(
+        manifest["sources"]["ans_tuss22"]["url"],
+        "https://consulta-ocl.apps.sa-1a.mendixcloud.com/rest/oclservice/ANS/concepts/tuss-22"
+    );
+    // Only the catalog that was asked for is written.
+    assert!(!fixture.0.join("sigtap").exists());
+    let documents = tuss_documents(&fixture);
+    assert_eq!(documents.len(), 6005);
+    let item = |code: &str| {
+        documents
+            .iter()
+            .find(|document| document["code"] == code)
+            .unwrap_or_else(|| panic!("{code}"))
+    };
+    let pth = item("40316424");
+    assert_eq!(pth["exam"], true);
+    assert_eq!(pth["category"]["display"], "Medicina laboratorial");
+    // The pair that repeats keeps the first row: a doubt, validated by the Ministry.
+    assert_eq!(
+        pth["sigtap"],
+        json!([{
+            "code": "0202060217",
+            "display": "Dosagem de paratormonio",
+            "group": {"code": "02", "display": "Procedimentos com finalidade diagnostica"},
+            "subgroup": {"code": "0202", "display": "Diagnostico em laboratorio clinico"},
+            "form": {"code": "020206", "display": "Hormonios"},
+            "equivalence_grade": "dúvida",
+            "ms_validated": true
+        }])
+    );
+    // A group the `sigtap` catalog never linked.
+    assert_eq!(item("10101012")["sigtap"][0]["group"]["code"], "03");
+    assert_eq!(item("10101012")["exam"], false);
+    assert_eq!(item("30205034")["sigtap"], json!([]));
+    assert_eq!(item("30205034")["exam"], false);
+    assert_eq!(item("20102038")["exam"], true);
+    assert_eq!(item("20102038")["sigtap"], json!([]));
+    assert_eq!(item("81000421")["area"]["code"], "dental");
+    assert_eq!(item("81000421")["exam"], true);
+    assert_eq!(item("40301000")["display"], "Exame 40301000");
+    let report = read_json(&fixture.0.join("tuss-report.json"));
+    assert_eq!(report["counts"]["procedures"], 6005);
+    assert_eq!(report["counts"]["exam"], 6003);
+    assert_eq!(report["counts"]["with_sigtap"], 2);
+    assert_eq!(
+        report["mapping"]["repeated_pairs"],
+        json!([{"tuss": "40316424", "sigtap": "0202060217"}])
+    );
+    assert_eq!(
+        report["mapping"]["sigtap_outside_package"],
+        json!(["0999999999"])
+    );
+}
+
+#[test]
+fn a_failed_tuss_stage_leaves_the_other_catalogs_alone() {
+    let fixture = tuss_fixture();
+    // The table preserved is not the one the control hashes.
+    fs::write(fixture.0.join("sources/ans_tuss22.raw"), b"{}").unwrap();
+    let output = run(&fixture, &["--catalog", "tuss"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{logs}");
+    let manifest = manifest_of(&fixture, &logs);
+    let error = manifest["catalog_errors"]["tuss"].as_str().unwrap();
+    assert!(error.contains("SHA-1 diverge"), "{error}");
+    assert!(manifest["counts"].get("tuss_procedures").is_none());
+    assert!(!fixture.0.join("tuss").exists());
+}
+
+#[test]
+fn a_missing_categories_file_fails_only_the_tuss_catalog() {
+    let fixture = tuss_fixture();
+    let package = PackageWithoutClinicalRules(
+        std::env::temp_dir().join(format!("catalogo-tuss-package-{}", std::process::id())),
+    );
+    copy_references(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("references"),
+        &package.0.join("references"),
+    );
+    fs::remove_file(package.0.join("references/tuss_categories.json")).unwrap();
+    // The program looks for `references/` in the folder it runs in, after the
+    // folder of the executable (which has none).
+    let output = Command::new(env!("CARGO_BIN_EXE_catalogo-saude"))
+        .current_dir(&package.0)
+        .arg("--output")
+        .arg(&fixture.0)
+        .arg("--reuse-sources")
+        .args(["--catalog", "tuss"])
+        .output()
+        .unwrap();
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{logs}");
+    let manifest = manifest_of(&fixture, &logs);
+    let error = manifest["catalog_errors"]["tuss"].as_str().unwrap();
+    assert!(error.contains("Categorias da TUSS 22"), "{error}");
+    assert!(!fixture.0.join("tuss").exists());
 }

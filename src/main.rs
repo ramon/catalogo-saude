@@ -32,14 +32,14 @@ use cmed::PmcList;
 use cosmetics::normalize_cosmetics;
 use downloads::{
     ANS, CANNABIS, CID10_DATASUS_2008, CID10_SIM, CMED_PRICE_LISTS_PAGE, COSMETICS,
-    DownloadControl, MED_CONSULT, Manifest, PORTARIA, fetch, fetch_file, has_preserved_source,
-    latest_cmed_pmc_url, latest_sigtap_url, record_phase,
+    DownloadControl, MED_CONSULT, Manifest, PORTARIA, SIGTAP, fetch, fetch_file,
+    has_preserved_source, latest_cmed_pmc_url, latest_sigtap_url, record_phase,
 };
 use log_text::log_escape;
 use output::{remove_stale_batches, write_atomic, write_batches, write_batches_by_status};
 use portaria::PortariaClassifier;
 use serde_json::Value;
-use sigtap::normalize_sigtap;
+use sigtap::{TussInputs, normalize_sigtap_and_inputs};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -86,6 +86,8 @@ enum Catalog {
     ClinicalNotifiedMedicines,
     #[value(name = "cid10")]
     Cid10,
+    #[value(name = "tuss")]
+    Tuss,
 }
 
 impl Catalog {
@@ -102,6 +104,7 @@ impl Catalog {
             Self::ClinicalMedicines => "clinical_medicines",
             Self::ClinicalNotifiedMedicines => "clinical_notified_medicines",
             Self::Cid10 => "cid10",
+            Self::Tuss => "tuss",
         }
     }
 }
@@ -336,6 +339,50 @@ fn load_clinical_inputs(
     Ok(inputs)
 }
 
+/// The only place that obtains the two sources of the SIGTAP: the package of
+/// the SIGTAP and the ANS spreadsheet that maps it to the TUSS.
+///
+/// The package is looked up in the listing of GitHub, which needs the network.
+/// `offline_when_preserved` skips that lookup when `--reuse-sources` finds a
+/// preserved package, as the DCB and the PMC list do: the manifest then records
+/// the listing URL.
+fn fetch_sigtap_sources(
+    client: &reqwest::blocking::Client,
+    reuse_sources: bool,
+    output: &Path,
+    manifest: &mut Manifest,
+    download_control: &mut DownloadControl,
+    offline_when_preserved: bool,
+) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
+    let url = if offline_when_preserved
+        && reuse_sources
+        && has_preserved_source(download_control, output, "sigtap")?
+    {
+        SIGTAP.to_string()
+    } else {
+        latest_sigtap_url(client)?
+    };
+    let sigtap = fetch(
+        client,
+        "sigtap",
+        &url,
+        reuse_sources,
+        output,
+        manifest,
+        download_control,
+    )?;
+    let ans = fetch(
+        client,
+        "ans_tuss_sigtap",
+        ANS,
+        reuse_sources,
+        output,
+        manifest,
+        download_control,
+    )?;
+    Ok((sigtap, ans))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run_started = Instant::now();
     let args = Args::parse();
@@ -383,12 +430,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Kept only by a full collection, until the last clinical stage (ADR 0001, 0008).
     let mut clinical_inputs: StageData<ClinicalInputs> = StageData::NotRun;
     let mut dcb_rows: StageData<Vec<Value>> = StageData::NotRun;
+    // Kept only by a full collection, for the TUSS 22 stage (ADR 0001, 0011).
+    let mut sigtap_inputs: StageData<TussInputs> = StageData::NotRun;
     run_catalog(
         Catalog::Portaria344,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[1/11] Portaria 344: obtenção e gravação das listas");
+            eprintln!("[1/12] Portaria 344: obtenção e gravação das listas");
             let rows = load_portaria_rows(
                 &client,
                 args.reuse_sources,
@@ -425,7 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/11] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
+            eprintln!("[2/12] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -485,7 +534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clinical_inputs = StageData::Failed(error.clone());
     }
     run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/11] Denominações Comuns Brasileiras da Farmacopeia");
+        eprintln!("[3/12] Denominações Comuns Brasileiras da Farmacopeia");
         let project_root = reference_root()?;
         let legend = dcb::load_classification_legend(&project_root)?;
         let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
@@ -540,7 +589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[4/11] Medicamentos clínicos: agrupamento por substância DCB e forma");
+            eprintln!("[4/12] Medicamentos clínicos: agrupamento por substância DCB e forma");
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
             let rules = clinical::load_rules(&project_root).map_err(|error| {
@@ -627,7 +676,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut manifest,
         |manifest| {
             eprintln!(
-                "[5/11] Medicamentos notificados: agrupamento por produto notificado e forma"
+                "[5/12] Medicamentos notificados: agrupamento por produto notificado e forma"
             );
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
@@ -703,7 +752,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[6/11] Cosméticos");
+            eprintln!("[6/12] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -721,7 +770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[7/11] Produtos de cannabis");
+        eprintln!("[7/12] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -750,29 +799,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     });
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[8/11] SIGTAP, TUSS e CID-10");
-        let sigtap_url = latest_sigtap_url(&client)?;
-        let sigtap = fetch(
+        eprintln!("[8/12] SIGTAP, TUSS e CID-10");
+        let (sigtap, ans) = fetch_sigtap_sources(
             &client,
-            "sigtap",
-            &sigtap_url,
             args.reuse_sources,
             &args.output,
             manifest,
             &mut download_control,
-        )?;
-        let ans = fetch(
-            &client,
-            "ans_tuss_sigtap",
-            ANS,
-            args.reuse_sources,
-            &args.output,
-            manifest,
-            &mut download_control,
+            false,
         )?;
         let phase_started = Instant::now();
-        let (procedures, mappings, cids, cid_links, health_procedures) =
-            normalize_sigtap(&sigtap, &ans)?;
+        let ((procedures, mappings, cids, cid_links, health_procedures), inputs) =
+            normalize_sigtap_and_inputs(&sigtap, &ans)?;
         drop((sigtap, ans));
         manifest.counts.insert(
             "health_procedures".into(),
@@ -819,14 +857,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "normalize_and_write.sigtap_tuss_cid10",
             phase_started,
         );
+        // Published last: the data is available only if the stage succeeded.
+        // Only a full collection feeds the TUSS 22 stage.
+        if args.catalog.is_none() {
+            sigtap_inputs = StageData::Ready(inputs);
+        }
         Ok(())
     });
+    if let Some(error) = manifest.catalog_errors.get(Catalog::Sigtap.name()) {
+        sigtap_inputs = StageData::Failed(error.clone());
+    }
     run_catalog(
         Catalog::MapaVeterinary,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[9/11] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[9/12] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -857,7 +903,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[10/11] Biomarcadores e faixas de referência");
+            eprintln!("[10/12] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
@@ -879,7 +925,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cid10, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[11/11] CID-10 (SIM 2019 + DATASUS 2008)");
+        eprintln!("[11/12] CID-10 (SIM 2019 + DATASUS 2008)");
         let sim = fetch(
             &client,
             "cid10_sim",
@@ -903,6 +949,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drop((sim, datasus));
         cid10::publish(normalized, &args.output, args.batch_size, manifest)?;
         record_phase(manifest, "normalize_and_write.cid10", phase_started);
+        Ok(())
+    });
+    run_catalog(Catalog::Tuss, args.catalog, &mut manifest, |manifest| {
+        eprintln!("[12/12] TUSS 22 e SIGTAP");
+        let project_root = reference_root()?;
+        // Local rules first: nothing is downloaded when they are unusable.
+        let categories = tuss::load_categories(&project_root)
+            .map_err(|error| format!("Categorias da TUSS 22 indisponíveis: {error}"))?;
+        // The dependency is checked before any download of its own.
+        let inputs = require_or_load(&mut sigtap_inputs, Catalog::Sigtap, || {
+            eprintln!("SIGTAP e planilha da ANS: obtenção para o cruzamento com a TUSS 22");
+            let (sigtap, ans) = fetch_sigtap_sources(
+                &client,
+                args.reuse_sources,
+                &args.output,
+                manifest,
+                &mut download_control,
+                true,
+            )?;
+            sigtap::tuss_inputs(&sigtap, &ans)
+        })
+        .map_err(|error| format!("SIGTAP indisponível para a TUSS 22: {error}"))?;
+        let concepts = tuss::fetch_concepts(
+            &client,
+            args.reuse_sources,
+            &args.output,
+            manifest,
+            &mut download_control,
+        )?;
+        let phase_started = Instant::now();
+        let built = tuss::build(&concepts, &categories, inputs)?;
+        tuss::publish(built, &args.output, args.batch_size, manifest)?;
+        record_phase(manifest, "normalize_and_write.tuss", phase_started);
         Ok(())
     });
     manifest.total_elapsed_ms = run_started.elapsed().as_millis();
