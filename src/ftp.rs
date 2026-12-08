@@ -6,13 +6,17 @@ use crate::source_limits::{BoxError, LimitExceeded};
 use std::{
     io::Read,
     net::{Shutdown, TcpStream},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use suppaftp::{FtpError, FtpStream, Mode, types::FileType};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_PORT: u16 = 21;
+/// The whole download (connection, login and body), per attempt. The timeouts
+/// above bound each read, so a server that sends one byte every few minutes
+/// would never trip them.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Downloads `url` (an `ftp://host[:port]/path` without credentials) as an
 /// anonymous user, in passive mode and binary type, and returns the bytes.
@@ -22,7 +26,32 @@ const DEFAULT_PORT: u16 = 21;
 /// soon as one byte more than the limit has been read. Both fail with a
 /// [`LimitExceeded`] on the top of the error, so the retry loop of the caller
 /// does not try again. A timeout or a reset is an `io::Error`, which it does.
+/// A download that takes more than [`TOTAL_TIMEOUT`] fails with a plain-text
+/// error, which the retry loop does not try again either.
 pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> {
+    download_within(name, url, limit, TOTAL_TIMEOUT)
+}
+
+/// [`download`] with an explicit total time, for the tests.
+fn download_within(
+    name: &str,
+    url: &str,
+    limit: u64,
+    total: Duration,
+) -> Result<Vec<u8>, BoxError> {
+    let started = Instant::now();
+    let too_slow = || -> BoxError {
+        format!(
+            "{name}: o download por FTP passou de {} s (prazo total); a fonte está lenta ou parada",
+            total.as_secs()
+        )
+        .into()
+    };
+    let remaining = || {
+        total
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+    };
     let parsed = reqwest::Url::parse(url)?;
     if parsed.scheme() != "ftp" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!(
@@ -46,8 +75,9 @@ pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> 
     let control = control.ok_or_else(|| {
         last_error.unwrap_or_else(|| std::io::Error::other("o endereço FTP não resolveu"))
     })?;
-    control.set_read_timeout(Some(IO_TIMEOUT))?;
-    control.set_write_timeout(Some(IO_TIMEOUT))?;
+    control.set_read_timeout(Some(IO_TIMEOUT.min(total)))?;
+    control.set_write_timeout(Some(IO_TIMEOUT.min(total)))?;
+    let control_handle = control.try_clone()?;
     let mut ftp = FtpStream::connect_with_stream(control)
         .map_err(convert)?
         .passive_stream_builder(|address| {
@@ -64,6 +94,9 @@ pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> 
     ftp.set_passive_nat_workaround(true);
     ftp.login("anonymous", "anonymous@").map_err(convert)?;
     ftp.transfer_type(FileType::Binary).map_err(convert)?;
+    if remaining().is_none() {
+        return Err(too_slow());
+    }
     // A server without `SIZE` is fine: the body is bounded anyway.
     if let Ok(size) = ftp.size(path)
         && size as u64 > limit
@@ -78,7 +111,42 @@ pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> 
     }
     let mut stream = ftp.retr_as_stream(path).map_err(convert)?;
     let mut body = Vec::new();
-    let read = (&mut stream).take(limit + 1).read_to_end(&mut body);
+    let mut chunk = [0u8; 64 * 1024];
+    // Dropping the stream of an unfinished transfer waits for the reply of the
+    // server on the control connection. After a failure both connections are
+    // shut first, so that the drop does not wait for a server that is stuck.
+    let data_handle = stream.get_ref().get_ref().try_clone()?;
+    let abort = || {
+        let _ = data_handle.shutdown(Shutdown::Both);
+        let _ = control_handle.shutdown(Shutdown::Both);
+    };
+    while body.len() as u64 <= limit {
+        let Some(left) = remaining() else {
+            abort();
+            return Err(too_slow());
+        };
+        // The wait for one read never goes past the total time.
+        let _ = stream
+            .get_ref()
+            .get_ref()
+            .set_read_timeout(Some(IO_TIMEOUT.min(left)));
+        let wanted = chunk.len().min((limit + 1 - body.len() as u64) as usize);
+        match stream.read(&mut chunk[..wanted]) {
+            Ok(0) => break,
+            Ok(count) => body.extend_from_slice(&chunk[..count]),
+            Err(error) => {
+                let timed_out = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+                abort();
+                if (timed_out && left < IO_TIMEOUT) || remaining().is_none() {
+                    return Err(too_slow());
+                }
+                return Err(error.into());
+            }
+        }
+    }
     if body.len() as u64 > limit {
         // Close the data connection first: the server then ends the transfer
         // and the control connection is not left waiting for a 226.
@@ -92,7 +160,6 @@ pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> 
         )
         .into());
     }
-    read?;
     stream.finish().map_err(convert)?;
     let _ = ftp.quit();
     Ok(body)
@@ -121,6 +188,16 @@ pub(crate) mod tests {
     pub(crate) fn server(
         body: Vec<u8>,
         size_reply: Option<usize>,
+    ) -> (String, JoinHandle<Vec<String>>) {
+        server_pausing(body, size_reply, None)
+    }
+
+    /// [`server`] that sends the first byte of the body, waits `pause` and
+    /// only then sends the rest.
+    fn server_pausing(
+        body: Vec<u8>,
+        size_reply: Option<usize>,
+        pause: Option<Duration>,
     ) -> (String, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ftp://{}/pub/file.zip", listener.local_addr().unwrap());
@@ -164,7 +241,17 @@ pub(crate) mod tests {
                         let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
                         let _ = writer.write_all(b"150 opening\r\n");
                         // The client may close early on a limit: not an error here.
-                        let _ = data.write_all(&body);
+                        match pause {
+                            Some(pause) => {
+                                let _ = data.write_all(&body[..1]);
+                                let _ = data.flush();
+                                std::thread::sleep(pause);
+                                let _ = data.write_all(&body[1..]);
+                            }
+                            None => {
+                                let _ = data.write_all(&body);
+                            }
+                        }
                         drop(data);
                         "226 done\r\n".to_string()
                     }
@@ -192,6 +279,33 @@ pub(crate) mod tests {
         assert!(seen.contains(&"TYPE I".to_string()));
         assert!(seen.contains(&"RETR /pub/file.zip".to_string()));
         assert!(seen.contains(&"PASV".to_string()));
+    }
+
+    #[test]
+    fn a_download_that_passes_the_total_time_fails_with_a_clear_error_that_is_not_retried() {
+        let (url, handle) = server_pausing(vec![5; 1000], Some(1000), Some(Duration::from_secs(3)));
+        let started = Instant::now();
+        let error =
+            download_within("cid10_sim", &url, 10_000, Duration::from_millis(400)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("prazo total"), "{error}");
+        assert!(error.to_string().contains("cid10_sim"), "{error}");
+        // Not a limit and not an `io::Error`: the retry loop gives up at once.
+        assert!(!error.is::<LimitExceeded>() && !error.is::<std::io::Error>());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_download_inside_the_total_time_completes() {
+        let (url, handle) =
+            server_pausing(vec![5; 1000], Some(1000), Some(Duration::from_millis(200)));
+        let got = download_within("cid10_sim", &url, 10_000, Duration::from_secs(10)).unwrap();
+        assert_eq!(got.len(), 1000);
+        handle.join().unwrap();
     }
 
     #[test]
