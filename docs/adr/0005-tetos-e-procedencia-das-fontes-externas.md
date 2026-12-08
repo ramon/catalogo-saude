@@ -67,3 +67,7 @@ Na revisão do ciclo 0, o Vingador e o Mestre dos Magos mostraram que tetos de u
 - Guarda léxica de aninhamento antes do parse de HTML: o html5ever interpreta comentários, títulos, scripts e fechamentos de outro jeito, e a contagem léxica subestima a profundidade real.
 - Teto de bytes dos medicamentos com folga de 4,5× ou 9×: o humano decidiu, em 2026-12-04, recusar o que passar de 2× o tamanho atual, para que o crescimento anormal do arquivo apareça como erro claro e não como consumo de memória.
 - Crate de categoria Unicode: dependência nova para cerca de 21 faixas Cf, geradas do UCD 17.0.
+
+## Revisões
+
+- **2026-12-08 — fontes do CID-10 ([0010](0010-fonte-do-cid10.md)).** Entram duas fontes, `cid10_sim` (FTP) e `cid10_datasus_2008` (HTTP), com os tetos de bytes em `DOWNLOAD_LIMITS` e um `ZipLimits` próprio (`CID10_SIM_ARCHIVE`, porque o ZIP tem 1.032 entradas). Como as duas chegam por transporte sem TLS, elas são uma exceção à decisão 7: o SHA-256 do conteúdo fica fixado no código. As regras de `https` da decisão 6 continuam valendo para os links encontrados em páginas, mas não se aplicam a estas duas URLs fixas.
