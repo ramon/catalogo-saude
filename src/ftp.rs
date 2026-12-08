@@ -65,16 +65,16 @@ pub fn download(name: &str, url: &str, limit: u64) -> Result<Vec<u8>, BoxError> 
     ftp.login("anonymous", "anonymous@").map_err(convert)?;
     ftp.transfer_type(FileType::Binary).map_err(convert)?;
     // A server without `SIZE` is fine: the body is bounded anyway.
-    if let Ok(size) = ftp.size(path) {
-        if size as u64 > limit {
-            return Err(LimitExceeded::download(
-                name,
-                "bytes declarados (SIZE do FTP)",
-                size as u64,
-                limit,
-            )
-            .into());
-        }
+    if let Ok(size) = ftp.size(path)
+        && size as u64 > limit
+    {
+        return Err(LimitExceeded::download(
+            name,
+            "bytes declarados (SIZE do FTP)",
+            size as u64,
+            limit,
+        )
+        .into());
     }
     let mut stream = ftp.retr_as_stream(path).map_err(convert)?;
     let mut body = Vec::new();

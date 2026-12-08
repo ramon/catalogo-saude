@@ -857,7 +857,10 @@ mod tests {
         label.chars().take(94).collect()
     }
 
+    #[derive(Clone)]
     struct Fixture {
+        /// The CNV table inside `sim`.
+        table: Vec<u8>,
         sim: Vec<u8>,
         csv: Vec<u8>,
         cnv_pins: Vec<(String, String)>,
@@ -891,6 +894,18 @@ mod tests {
         max_display_chars: 300,
     };
 
+    /// The ZIP of the SIM with `table` as `CID10_01` and the entries that are not read.
+    fn sim_zip(table: &[u8]) -> Vec<u8> {
+        zip(&[
+            ("OBITOS_CID10_TAB/tabdo/CID10_01.cnv", table.to_vec()),
+            (
+                "OBITOS_CID10_TAB/tabdo/CID10_01_ST.CNV",
+                b"ignored".to_vec(),
+            ),
+            ("OBITOS_CID10_TAB/tabinf/CID10_02.CNV", b"ignored".to_vec()),
+        ])
+    }
+
     /// `rows`: `(field, code)`; the first file has them all. `csv`: the lines of
     /// CATEGORIAS and of SUBCATEGORIAS.
     fn fixture(rows: &[(String, &str)], categories: &[&str], subcategories: &[&str]) -> Fixture {
@@ -899,16 +914,14 @@ mod tests {
             .enumerate()
             .map(|(index, (field, code))| line(index + 1, field, &format!("{code:<4},")))
             .collect();
+        fixture_lines(&lines, categories, subcategories)
+    }
+
+    /// [`fixture`] with the data lines of the table as they are.
+    fn fixture_lines(lines: &[String], categories: &[&str], subcategories: &[&str]) -> Fixture {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let table = cnv(&format!("N {} 4 L", rows.len()), &refs);
-        let sim = zip(&[
-            ("OBITOS_CID10_TAB/tabdo/CID10_01.cnv", table.clone()),
-            (
-                "OBITOS_CID10_TAB/tabdo/CID10_01_ST.CNV",
-                b"ignored".to_vec(),
-            ),
-            ("OBITOS_CID10_TAB/tabinf/CID10_02.CNV", b"ignored".to_vec()),
-        ]);
+        let table = cnv(&format!("N {} 4 L", lines.len()), &refs);
+        let sim = sim_zip(&table);
         let mut categories_csv =
             String::from("CAT;CLASSIF;DESCRICAO;DESCRABREV;REFER;EXCLUIDOS;\r\n");
         for (code, name) in categories.iter().map(|pair| pair.split_once('|').unwrap()) {
@@ -931,6 +944,7 @@ mod tests {
         Fixture {
             csv_pin: sha(&csv),
             cnv_pins: vec![("CID10_01.CNV".into(), sha(&table))],
+            table,
             sim,
             csv,
         }
@@ -1080,29 +1094,21 @@ mod tests {
             &["A00|Cólera"],
             &["A000|x"],
         );
-        // A pin that is not the hash of the table.
-        let mut wrong = f.cnv_pins.clone();
-        let hash = wrong[0].1.clone();
-        wrong[0].1 = format!("{}0", &hash[..hash.len() - 1]);
-        let bad = Fixture {
-            cnv_pins: wrong,
-            sim: f.sim.clone(),
-            csv: f.csv.clone(),
-            csv_pin: f.csv_pin.clone(),
-        };
+        assert!(run(&f).is_ok());
+        // One byte of the table changes (the pins stay the ones of the original).
+        let mut bad = f.clone();
+        let at = bad.table.iter().rposition(|byte| *byte == b'x').unwrap();
+        bad.table[at] = b'y';
+        bad.sim = sim_zip(&bad.table);
         let error = error_of(run(&bad));
         assert!(
             error.contains("CID10_01.CNV") && error.contains("diverge do pino"),
             "{error}"
         );
         assert!(error.contains("ADR 0010"), "{error}");
-        // The ZIP of the CSV.
-        let bad = Fixture {
-            csv_pin: format!("{:0<64}", "1"),
-            cnv_pins: f.cnv_pins.clone(),
-            sim: f.sim.clone(),
-            csv: f.csv.clone(),
-        };
+        // One byte of the ZIP of the CSV changes.
+        let mut bad = f.clone();
+        bad.csv[10] ^= 1;
         let error = error_of(run(&bad));
         assert!(
             error.contains("CID10CSV.zip") && error.contains("diverge do pino"),
@@ -1121,9 +1127,7 @@ mod tests {
         more.push(("CID10_02.CNV".into(), sha(b"x")));
         let bad = Fixture {
             cnv_pins: more,
-            sim: f.sim.clone(),
-            csv: f.csv.clone(),
-            csv_pin: f.csv_pin.clone(),
+            ..f.clone()
         };
         let error = error_of(run(&bad));
         assert!(error.contains("faltou CID10_02.CNV"), "{error}");
@@ -1212,12 +1216,30 @@ mod tests {
                 (format!("A000 {cut}"), "A000"),
             ],
             &["A00|Cólera"],
-            &[&format!("A000|Outro nome completo")],
+            &["A000|Outro nome completo"],
         );
         let mut ceilings = SMALL;
         ceilings.max_prefix_warnings = 0;
         let error = error_of(normalize_with(&f.pins(), &ceilings, &f.sim, &f.csv));
         assert!(error.contains("avisos de prefixo"), "{error}");
+    }
+
+    #[test]
+    fn the_ceiling_on_names_that_continue_in_the_tail_refuses_the_catalog() {
+        let lines = [
+            line(1, "A00 Cólera", "A00 ,"),
+            // The label goes on after the code of the tail, as the C88.4 does.
+            line(2, "A001 Cólera [", "A001,El Tor]"),
+        ];
+        let f = fixture_lines(&lines, &["A00|Cólera"], &[]);
+        let mut ceilings = SMALL;
+        ceilings.min_subcategories = 1;
+        let ok = normalize_with(&f.pins(), &ceilings, &f.sim, &f.csv).unwrap();
+        assert_eq!(doc(&ok, "A001")["display"], "Cólera [El Tor]");
+        assert_eq!(ok.report["continued"], json!(["A00.1"]));
+        ceilings.max_continued = 0;
+        let error = error_of(normalize_with(&f.pins(), &ceilings, &f.sim, &f.csv));
+        assert!(error.contains("nomes com continuação"), "{error}");
     }
 
     #[test]
