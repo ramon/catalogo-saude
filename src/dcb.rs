@@ -3,12 +3,13 @@ use crate::downloads::{
 };
 use crate::log_text::{log_list, log_text};
 use crate::portaria::{PortariaClassifier, normalize_text};
+use crate::reference::LegendSource;
 use crate::source_limits::{
     LimitExceeded, SheetBudget, WORKBOOK_LIMITS, WorkbookLimits, open_xlsx, read_sheet,
 };
 use calamine::{Data, Range, Reader};
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -18,18 +19,6 @@ use std::{
 };
 
 const LEGEND_FILE: &str = "references/dcb_classifications.json";
-
-/// Source of a classification definition (ADR 0002).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct LegendSource {
-    pub id: String,
-    pub kind: String,
-    pub title: String,
-    pub url: String,
-    pub accessed_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cites: Option<String>,
-}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Classification {

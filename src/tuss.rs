@@ -6,13 +6,13 @@
 //! the shape the program knows, and are preserved as one JSON document in
 //! `sources/` so that `--reuse-sources` needs no network.
 
-use crate::dcb::LegendSource;
 use crate::downloads::{
     ANS_OCL, ANS_OCL_HOST, ANS_OCL_SOURCE, DownloadControl, Manifest, check_source_url, fetch_file,
     has_preserved_source, retryable_download_error, save_source_bytes,
 };
 use crate::log_text::{log_list, log_text};
 use crate::output::{write_atomic, write_batches};
+use crate::reference::LegendSource;
 use crate::sigtap::TussInputs;
 use crate::source_limits::{
     BoxError, DISCOVERY_LIMIT, LimitExceeded, OCL_MAX_PAGES, OCL_PAGE_LIMIT, bounded_bytes,
