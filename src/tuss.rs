@@ -775,11 +775,19 @@ struct Link {
     validated: bool,
 }
 
+/// A pair that came in more than one row of the spreadsheet.
+struct RepeatedPair {
+    left_out: usize,
+    /// A row that was left out has another grade or situation than the row
+    /// that stayed, so something the spreadsheet says is not published.
+    differs: bool,
+}
+
 /// What the spreadsheet says, once crossed with the table and the package.
 struct Links {
     by_tuss: BTreeMap<String, Vec<Link>>,
     /// Each pair that came more than once, with the rows that were left out.
-    repeated_pairs: BTreeMap<(String, String), usize>,
+    repeated_pairs: BTreeMap<(String, String), RepeatedPair>,
     tuss_outside_ocl: BTreeSet<String>,
     sigtap_outside_package: BTreeSet<String>,
     invalid_codes: usize,
@@ -798,7 +806,8 @@ fn link_rows(concepts: &BTreeMap<&str, &Concept>, inputs: &TussInputs) -> Result
         invalid_codes: 0,
         rows: inputs.mapped.len(),
     };
-    let mut pairs = BTreeSet::new();
+    // The grade and the situation of the row that stayed, by pair.
+    let mut pairs: BTreeMap<(String, String), (Option<String>, bool)> = BTreeMap::new();
     for row in &inputs.mapped {
         if row.tuss_code.is_empty() || row.sigtap_code.is_empty() {
             links.invalid_codes += 1;
@@ -831,13 +840,18 @@ fn link_rows(concepts: &BTreeMap<&str, &Concept>, inputs: &TussInputs) -> Result
         };
         let grade = parse_grade(&row.grade).map_err(&refuse)?;
         let validated = parse_validated(&row.situation).map_err(&refuse)?;
-        if !pairs.insert((row.tuss_code.clone(), row.sigtap_code.clone())) {
-            *links
-                .repeated_pairs
-                .entry((row.tuss_code.clone(), row.sigtap_code.clone()))
-                .or_default() += 1;
+        let pair = (row.tuss_code.clone(), row.sigtap_code.clone());
+        if let Some(kept) = pairs.get(&pair) {
+            let differs = *kept != (grade, validated);
+            let repeated = links.repeated_pairs.entry(pair).or_insert(RepeatedPair {
+                left_out: 0,
+                differs: false,
+            });
+            repeated.left_out += 1;
+            repeated.differs |= differs;
             continue;
         }
+        pairs.insert(pair, (grade.clone(), validated));
         links
             .by_tuss
             .entry(row.tuss_code.clone())
@@ -960,7 +974,7 @@ pub fn build(
         "mapping": {
             "mapped_rows": links.rows,
             "rows_with_invalid_codes": links.invalid_codes,
-            "repeated_pairs": links.repeated_pairs.iter().map(|((tuss, sigtap), left_out)| json!({"tuss": tuss, "sigtap": sigtap, "rows_left_out": left_out})).collect::<Vec<_>>(),
+            "repeated_pairs": links.repeated_pairs.iter().map(|((tuss, sigtap), repeated)| json!({"tuss": tuss, "sigtap": sigtap, "rows_left_out": repeated.left_out, "differs": repeated.differs})).collect::<Vec<_>>(),
             "tuss_outside_ocl": links.tuss_outside_ocl,
             "sigtap_outside_package": links.sigtap_outside_package,
         },
@@ -2385,6 +2399,32 @@ mod build_tests {
     }
 
     #[test]
+    fn a_repeated_pair_says_whether_the_left_out_row_differs_in_grade_or_situation() {
+        let mut inputs = inputs();
+        inputs.mapped = vec![
+            // Same grade and situation: nothing is lost.
+            row("40301222", "0202010732", "1", "Validado pelo MS"),
+            row("40301222", "0202010732", "1", "Validado pelo MS"),
+            // The second row would have validated the link.
+            row("40316424", "0202060217", "2", ""),
+            row("40316424", "0202060217", "2", "Validado pelo MS"),
+            // Only the grade differs, on the third row.
+            row("40808130", "0204060044", "3", ""),
+            row("40808130", "0204060044", "3", ""),
+            row("40808130", "0204060044", "4", ""),
+        ];
+        let built = build(&concepts(), &categories(), &inputs).unwrap();
+        assert_eq!(
+            built.report["mapping"]["repeated_pairs"],
+            json!([
+                {"tuss": "40301222", "sigtap": "0202010732", "rows_left_out": 1, "differs": false},
+                {"tuss": "40316424", "sigtap": "0202060217", "rows_left_out": 1, "differs": true},
+                {"tuss": "40808130", "sigtap": "0204060044", "rows_left_out": 2, "differs": true}
+            ])
+        );
+    }
+
+    #[test]
     fn the_repeated_pair_keeps_the_first_and_the_report_says_what_did_not_enter() {
         let built = built();
         let link = &doc(&built, "40808130")["sigtap"];
@@ -2395,7 +2435,7 @@ mod build_tests {
         assert_eq!(mapping["mapped_rows"], 9);
         assert_eq!(
             mapping["repeated_pairs"],
-            json!([{"tuss": "40808130", "sigtap": "0204060044", "rows_left_out": 1}])
+            json!([{"tuss": "40808130", "sigtap": "0204060044", "rows_left_out": 1, "differs": true}])
         );
         assert_eq!(mapping["tuss_outside_ocl"], json!(["40999999"]));
         assert_eq!(mapping["sigtap_outside_package"], json!(["0999999999"]));
