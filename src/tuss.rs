@@ -104,7 +104,8 @@ impl<'a> Ocl<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Concept {
     pub code: String,
-    /// The name of the OCL without the spaces at the ends.
+    /// The name of the OCL with the spaces at the ends cut and the repeated
+    /// ones inside collapsed into one (as the CID-10 catalog does).
     pub display: String,
     pub valid_from: String,
     /// `None` when the OCL says `-`: no end.
@@ -344,6 +345,12 @@ impl Requests<'_, '_> {
     }
 }
 
+/// Collapses runs of whitespace into one space and trims the ends. Each
+/// catalog keeps its own copy: the catalogs do not know one another (ADR 0001).
+fn collapse_spaces(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// `date` is `YYYY-MM-DD` and a real day.
 fn is_iso_date(date: &str) -> bool {
     date.len() == 10 && NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
@@ -397,13 +404,13 @@ fn parse_concepts(
         if !is_iso_date(&extras.fim_implantacao) {
             return Err(refuse("tem fim de implantação fora do formato AAAA-MM-DD"));
         }
-        let display = concept.display_name.trim();
+        let display = collapse_spaces(&concept.display_name);
         if display.is_empty() {
             return Err(refuse("não tem nome"));
         }
         concepts.push(Concept {
             code: concept.id.clone(),
-            display: display.to_string(),
+            display,
             valid_from: extras.inicio_vigencia.clone(),
             valid_until: (extras.fim_vigencia != "-").then(|| extras.fim_vigencia.clone()),
             implementation_until: extras.fim_implantacao.clone(),
@@ -1233,7 +1240,7 @@ mod tests {
         assert_eq!(concepts.len(), 60);
         assert_eq!(concepts[0].code, "40000000");
         assert_eq!(concepts[59].code, "40000059");
-        // The name loses the spaces at the ends and nothing else.
+        // The name loses the spaces at the ends (and the repeated ones inside).
         assert_eq!(concepts[0].display, "Procedimento 40000000");
         assert_eq!(concepts[0].valid_from, "2009-02-13");
         assert_eq!(concepts[0].valid_until, None);
@@ -1247,6 +1254,21 @@ mod tests {
                 "/concepts/tuss-22?page=3"
             ]
         );
+    }
+
+    #[test]
+    fn repeated_spaces_in_the_name_are_collapsed_like_in_the_cid10() {
+        let mut concepts: Vec<Value> = ids(2).iter().map(|id| concept(id)).collect();
+        concepts[0]["display_name"] =
+            json!("  Parto  de  alto   risco,\u{a0} atendido\tem ambulatório ");
+        concepts[1]["display_name"] = json!("Nome já limpo");
+        let server = serve(ocl_answers(concepts, 2));
+        let concepts = fetch_from(&server).unwrap();
+        assert_eq!(
+            concepts[0].display,
+            "Parto de alto risco, atendido em ambulatório"
+        );
+        assert_eq!(concepts[1].display, "Nome já limpo");
     }
 
     #[test]
