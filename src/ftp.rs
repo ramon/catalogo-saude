@@ -354,7 +354,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The real FTP server of the DATASUS: `cargo test -- --ignored the_real_sim_file`.
+    /// The real FTP server of the DATASUS: `cargo test -- --ignored --exact
+    /// ftp::tests::the_real_sim_file_downloads_within_its_limit`.
     #[test]
     #[ignore = "needs the network (ftp.datasus.gov.br, port 21, passive mode)"]
     fn the_real_sim_file_downloads_within_its_limit() {

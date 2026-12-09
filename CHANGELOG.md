@@ -19,7 +19,7 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   `valid_until`, `implementation_until`, `area` (`medical`, `other_professionals`
   ou `dental`), `category` (o grupo pelo prefixo do código, 35 categorias com
   nomes do projeto, genéricos de especialidade, aprovados em 2026-12-08; alguns
-  coincidem com cabeçalhos de grupo da CBHPM e alguns com nomes públicos dos grupos da ANS, tuss-63),
+  coincidem com cabeçalhos de grupo da CBHPM e alguns com nomes públicos dos grupos (tabela tuss-63 da ANS),
   `exam` (marca por
   subgrupo: 2.809 exames, com a odontologia toda como exame, provisoriamente) e
   `sigtap`: a lista, vazia quando não há, dos vínculos "Mapeado" da planilha da
