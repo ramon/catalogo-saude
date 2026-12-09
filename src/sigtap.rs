@@ -71,10 +71,21 @@ pub(crate) fn tuss_inputs(
     ans_bytes: &[u8],
 ) -> Result<TussInputs, Box<dyn std::error::Error>> {
     let tables = read_tables(bytes, &ARCHIVE, &SIGTAP_TABLES)?;
-    let groups = index(&tables, "tb_grupo", "CO_GRUPO");
-    let subgroups = composite_index(&tables, "tb_sub_grupo", &["CO_GRUPO", "CO_SUB_GRUPO"]);
+    Ok(TussInputs {
+        procedures: procedure_index(&tables)?,
+        mapped: read_ans_rows(ans_bytes)?,
+    })
+}
+
+/// Every procedure of the package by code, of every group, with the group,
+/// subgroup and form it sits in. The first row of a code stays. Both paths
+/// that feed the TUSS 22 catalog (the isolated run and the full collection)
+/// build the index here, so they cannot disagree (ADR 0001, decision 5).
+fn procedure_index(tables: &Tables) -> Result<ProcedureIndex, Box<dyn std::error::Error>> {
+    let groups = index(tables, "tb_grupo", "CO_GRUPO");
+    let subgroups = composite_index(tables, "tb_sub_grupo", &["CO_GRUPO", "CO_SUB_GRUPO"]);
     let organizations = composite_index(
-        &tables,
+        tables,
         "tb_forma_organizacao",
         &["CO_GRUPO", "CO_SUB_GRUPO", "CO_FORMA_ORGANIZACAO"],
     );
@@ -89,10 +100,7 @@ pub(crate) fn tuss_inputs(
             .entry(code)
             .or_insert_with(|| hierarchy.procedure(row));
     }
-    Ok(TussInputs {
-        procedures,
-        mapped: read_ans_rows(ans_bytes)?,
-    })
+    Ok(procedures)
 }
 
 /// The batches of the `sigtap` catalog with explicit limits, for the tests.
@@ -244,7 +252,7 @@ fn normalize_sigtap_and_inputs_with(
     let mut health_codes = BTreeSet::new();
     let mut all_codes = BTreeSet::new();
     let mut health_procs = Vec::new();
-    let mut procedure_index = ProcedureIndex::new();
+    let procedures = procedure_index(&tables)?;
     for p in &all {
         let code = get(p, "CO_PROCEDIMENTO");
         if code.is_empty() {
@@ -257,9 +265,6 @@ fn normalize_sigtap_and_inputs_with(
         let org = place.organization.clone();
         let subgroup_row = place.subgroup_row;
         let organization_row = place.organization_row;
-        procedure_index
-            .entry(code.clone())
-            .or_insert_with(|| place.procedure(p));
         all_codes.insert(code.clone());
         if matches!(group_code, "03" | "04") {
             health_codes.insert(code.clone());
@@ -376,10 +381,7 @@ fn normalize_sigtap_and_inputs_with(
     );
     Ok((
         (procs, catalog_mappings, cids, links, health_procs),
-        TussInputs {
-            procedures: procedure_index,
-            mapped,
-        },
+        TussInputs { procedures, mapped },
     ))
 }
 
@@ -1107,6 +1109,30 @@ mod tests {
             (visit.form.code.as_str(), visit.form.name.as_str()),
             ("030101", "")
         );
+    }
+
+    #[test]
+    fn the_isolated_run_and_the_full_collection_read_the_same_inputs() {
+        let bytes = hierarchy_package(&[
+            "0202010732Albumina                       ",
+            "0301010072Consulta medica                ",
+            "0202010732Repetido                       ",
+        ]);
+        let ans = mapping_workbook(&[[
+            Cell::Number(40301222.0),
+            Cell::Text("Albumina - pesquisa"),
+            Cell::Number(202010732.0),
+            Cell::Text("Mapeado"),
+            Cell::Text("1"),
+            Cell::Empty,
+        ]]);
+        let isolated = tuss_inputs(&bytes, &ans).unwrap();
+        let (_, collected) =
+            normalize_sigtap_and_inputs_with(&bytes, &ans, &ARCHIVE, &SIGTAP_TABLES).unwrap();
+        assert_eq!(isolated.procedures, collected.procedures);
+        assert_eq!(isolated.mapped, collected.mapped);
+        // The first row of a code stays, in both.
+        assert_eq!(isolated.procedures["0202010732"].name, "Albumina");
     }
 
     #[test]
