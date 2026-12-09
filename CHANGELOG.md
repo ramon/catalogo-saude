@@ -18,7 +18,9 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   fonte viva em HTTPS. Cada documento traz `code`, `display`, `valid_from`,
   `valid_until`, `implementation_until`, `area` (`medical`, `other_professionals`
   ou `dental`), `category` (o grupo pelo prefixo do código, 35 categorias com
-  nomes do projeto aprovados em 2026-12-08, não os da CBHPM), `exam` (marca por
+  nomes do projeto, genéricos de especialidade, aprovados em 2026-12-08; alguns
+  coincidem com cabeçalhos de grupo da CBHPM e seis com nomes dos grupos da ANS),
+  `exam` (marca por
   subgrupo: 2.809 exames, com a odontologia toda como exame, provisoriamente) e
   `sigtap`: a lista, vazia quando não há, dos vínculos "Mapeado" da planilha da
   ANS de 2017 com um SIGTAP do pacote **de qualquer grupo** (3.068 códigos com
@@ -29,7 +31,10 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   fora do conhecido, recusa só o catálogo `tuss`. Referência nova:
   `references/tuss_categories.json` (formato do ADR 0002). Tetos novos em
   `src/source_limits.rs`: `ans_tuss22` 8 MiB, `OCL_PAGE_LIMIT` 256 KiB e
-  `OCL_MAX_PAGES` 300. Licença: o site da ANS declara o seu conteúdo sob
+  `OCL_MAX_PAGES` 300 (teto de contagem, com a folga de 1,26× declarada no ADR
+  0005). O nome sai com as pontas aparadas e os espaços repetidos colapsados; o
+  relatório marca com `differs` o par repetido cuja linha deixada de fora tem
+  grau ou situação diferentes. Licença: o site da ANS declara o seu conteúdo sob
   CC BY-ND 3.0, e o README ("TUSS 22") pede a citação da fonte.
 - Catálogo `cid10` (`--catalog cid10`, etapa `[11/11]`, ADR 0010): 14.465
   códigos da CID-10 (2.065 categorias e 12.400 subcategorias) em

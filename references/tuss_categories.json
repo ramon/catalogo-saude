@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "sources": [
-    {"id": "adr-0011", "kind": "primary", "title": "ADR 0011 do catálogo-saude: os nomes das categorias são do projeto, inferidos dos termos de cada grupo e aprovados pelo humano em 2026-12-08; não são nomes da CBHPM", "url": "docs/adr/0011-catalogo-tuss22-primario.md", "accessed_at": "2026-12-08"},
-    {"id": "cbhpm-2016", "kind": "secondary", "title": "CBHPM 2016, 212 páginas: só a estrutura dos códigos (grupos e subgrupos); nenhum nome de cabeçalho é copiado", "url": "https://cbr.org.br/wp-content/uploads/2017/08/CBHPM-2016.pdf", "accessed_at": "2026-12-08", "cites": "AMB, Classificação Brasileira Hierarquizada de Procedimentos Médicos"},
-    {"id": "ocl-tuss-63", "kind": "primary", "title": "OCL da ANS, tabela tuss-63 (grupos de procedimentos): só a correspondência com os subgrupos orientou o que é exame; nenhum nome é copiado", "url": "https://consulta-ocl.apps.sa-1a.mendixcloud.com/rest/oclservice/ANS/concepts/tuss-63", "accessed_at": "2026-12-08"}
+    {"id": "adr-0011", "kind": "primary", "title": "ADR 0011 do catálogo-saude: os nomes das categorias são do projeto, genéricos de especialidade, inferidos dos termos de cada grupo e aprovados pelo humano em 2026-12-08; alguns coincidem com cabeçalhos de grupo da CBHPM e seis também são nomes públicos dos grupos da ANS (tuss-63), coincidência aceita pelo humano", "url": "docs/adr/0011-catalogo-tuss22-primario.md", "accessed_at": "2026-12-08"},
+    {"id": "cbhpm-2016", "kind": "secondary", "title": "CBHPM 2016, 212 páginas: só a estrutura dos códigos (grupos e subgrupos como prefixos); nenhum nome de subgrupo é copiado, e alguns nomes de categoria do projeto coincidem com cabeçalhos de grupo (ADR 0011, decisão 5)", "url": "https://cbr.org.br/wp-content/uploads/2017/08/CBHPM-2016.pdf", "accessed_at": "2026-12-08", "cites": "AMB, Classificação Brasileira Hierarquizada de Procedimentos Médicos"},
+    {"id": "ocl-tuss-63", "kind": "primary", "title": "OCL da ANS, tabela tuss-63 (grupos de procedimentos): só a correspondência com os subgrupos orientou o que é exame; a tabela não é copiada", "url": "https://consulta-ocl.apps.sa-1a.mendixcloud.com/rest/oclservice/ANS/concepts/tuss-63", "accessed_at": "2026-12-08"}
   ],
   "areas": [
     {"code": "medical", "display": "Médica", "digits": ["1", "2", "3", "4"]},
