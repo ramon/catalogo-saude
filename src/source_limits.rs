@@ -165,11 +165,24 @@ const DOWNLOAD_LIMITS: &[(&str, u64, Option<Reference>)] = &[
     ("cid10_sim", 48 * MIB, None),
     // 306 KB: the CID-10 of 2008 in CSV
     ("cid10_datasus_2008", 2 * MIB, None),
+    // 1,17 MB: the 239 pages of the TUSS 22 of the OCL of the ANS, joined and
+    // preserved as one JSON document (2026-12-08). Each page is held to
+    // `OCL_PAGE_LIMIT` and the number of pages to `OCL_MAX_PAGES`.
+    ("ans_tuss22", 8 * MIB, None),
     // 0,37 MB (the page of the Portaria is parsed as HTML, so it is held to a
     // small size) and 20 KB
     ("portaria_344", 2 * MIB, None),
     ("cannabis", 16 * MIB, None),
 ];
+
+/// Bytes allowed for one page of the TUSS 22 in the OCL of the ANS (25 concepts
+/// each). Measured: 6.678 bytes the largest of the 239 (2026-12-08). Limit:
+/// 256 KiB.
+pub const OCL_PAGE_LIMIT: u64 = 256 * KIB;
+
+/// Pages of the TUSS 22 the program asks for: 239 on 2026-12-08 (5.969 concepts,
+/// 25 each). Limit: 300, which is 7.500 concepts.
+pub const OCL_MAX_PAGES: u64 = 300;
 
 /// Bytes allowed for the page of the CMED where the link of the PMC list is
 /// found. Measured: 467.203 bytes (2026-12-04). Limit: 4 MiB, which is 9 times
@@ -1341,12 +1354,13 @@ mod tests {
             include_str!("main.rs"),
             include_str!("dcb.rs"),
             include_str!("mapa.rs"),
+            include_str!("tuss.rs"),
         ] {
             for capture in pattern.captures_iter(source) {
                 names.insert(capture[1].to_string());
             }
         }
-        assert_eq!(names.len(), 11, "{names:?}");
+        assert_eq!(names.len(), 12, "{names:?}");
         for name in &names {
             assert!(
                 DOWNLOAD_LIMITS.iter().any(|(known, _, _)| known == name),

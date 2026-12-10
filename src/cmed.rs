@@ -1020,7 +1020,9 @@ mod tests {
     }
 
     /// What the real list of the CMED measures against the limits: run with
-    /// `CATALOGO_CMED_PMC=<xlsx> cargo test -- --ignored --nocapture pmc_list`.
+    /// `CATALOGO_CMED_PMC=<xlsx> cargo test --release -- --ignored --nocapture --exact
+    /// cmed::tests::pmc_list_is_within_its_limits_and_hash` (`--exact`, because the
+    /// test of the saved CMED page in `downloads` also has `pmc_list` in its name).
     #[test]
     #[ignore = "needs the real list: CATALOGO_CMED_PMC=<path to lista_pmc_*.xlsx>"]
     fn pmc_list_is_within_its_limits_and_hash() {
