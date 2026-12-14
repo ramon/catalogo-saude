@@ -928,27 +928,27 @@ fn build_with(projection: &Projection, limits: Limits) -> Result<Built, Box<dyn 
         groups.push(rendered);
     }
 
-    // Registrations with rows on both sides of the exclusion.
-    let in_groups_registrations = members
-        .values()
-        .flat_map(|group| group.rows.iter().map(|row| registration(row)))
-        .collect::<BTreeSet<_>>();
-    let split = excluded
+    // Registrations with rows on both sides of the exclusion, each counted once
+    // over an index of the rows by registration.
+    let mut rows_in_groups: BTreeMap<&str, usize> = BTreeMap::new();
+    for group in members.values() {
+        for row in &group.rows {
+            *rows_in_groups.entry(registration(row)).or_default() += 1;
+        }
+    }
+    let mut excluded_rows: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in &excluded {
+        *excluded_rows.entry(registration(item.row)).or_default() += 1;
+    }
+    let split_items = excluded_rows
         .iter()
-        .map(|item| registration(item.row))
-        .filter(|id| in_groups_registrations.contains(id))
-        .collect::<BTreeSet<_>>();
-    let split_items = split
-        .iter()
-        .map(|id| {
-            json!({
-                "regulatory_identifier": id,
-                "excluded_rows": excluded.iter().filter(|item| registration(item.row) == *id).count(),
-                "rows_in_groups": members
-                    .values()
-                    .flat_map(|group| group.rows.iter())
-                    .filter(|row| registration(row) == *id)
-                    .count(),
+        .filter_map(|(id, excluded_rows)| {
+            rows_in_groups.get(id).map(|rows_in_groups| {
+                json!({
+                    "regulatory_identifier": id,
+                    "excluded_rows": excluded_rows,
+                    "rows_in_groups": rows_in_groups,
+                })
             })
         })
         .collect::<Vec<_>>();
@@ -1628,6 +1628,32 @@ mod tests {
         // Without a split the report says none.
         let none = build_rows(vec![product("R2", "Y")]);
         assert_eq!(none.report["split_registrations"]["registrations"], 0);
+    }
+
+    #[test]
+    fn every_split_registration_is_counted_with_its_own_rows() {
+        let out = |id: &str, name: &str| with_species(product(id, name), &["NAO SE APLICA"]);
+        let kept = |id: &str, name: &str| with_species(product(id, name), &["CAO"]);
+        let built = build_rows(vec![
+            out("R3", "C"),
+            out("R3", "C2"),
+            kept("R3", "C3"),
+            out("R1", "A"),
+            kept("R1", "A"),
+            kept("R1", "A2"),
+            out("R2", "B"),
+            kept("R4", "D"),
+        ]);
+        assert_eq!(
+            built.report["split_registrations"],
+            json!({
+                "registrations": 2,
+                "items": [
+                    {"regulatory_identifier": "R1", "excluded_rows": 1, "rows_in_groups": 2},
+                    {"regulatory_identifier": "R3", "excluded_rows": 2, "rows_in_groups": 1},
+                ],
+            })
+        );
     }
 
     #[test]
