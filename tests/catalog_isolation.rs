@@ -280,6 +280,111 @@ fn position(logs: &str, text: &str) -> usize {
         .unwrap_or_else(|| panic!("`{text}` not logged: {logs}"))
 }
 
+/// The name of the MAPA source in the control, the manifest and `sources/`.
+const MAPA_SOURCE: &str = "mapa_veterinary_pharmaceutical_products";
+
+/// How many exports of the MAPA the run saved in `sources/`.
+fn mapa_exports(fixture: &Fixture) -> usize {
+    fs::read_dir(fixture.0.join("sources"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{MAPA_SOURCE}-"))
+        })
+        .count()
+}
+
+/// How many lines the MAPA collection logged.
+fn mapa_log_lines(logs: &str) -> usize {
+    logs.lines()
+        .filter(|line| line.starts_with("MAPA:"))
+        .count()
+}
+
+/// The MAPA is the one source these tests cannot serve offline, so nothing here
+/// depends on it answering: each case checks both branches. At most one
+/// export is made, whoever asks for it.
+fn assert_one_mapa_export(fixture: &Fixture, logs: &str) {
+    assert!(mapa_log_lines(logs) <= 1, "{logs}");
+    assert!(mapa_exports(fixture) <= 1, "{logs}");
+    let control = read_json(&fixture.0.join("download-control.json"));
+    let entries = control["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["name"] == MAPA_SOURCE)
+        .count();
+    assert!(entries <= 1, "{logs}");
+}
+
+/// The veterinary catalog after a full collection: one export of the MAPA feeds
+/// both catalogs, and a failed MAPA fails the new stage without a new attempt.
+fn assert_veterinary_of_a_full_run(fixture: &Fixture, manifest: &Value, logs: &str) {
+    assert_one_mapa_export(fixture, logs);
+    let new_catalog = fixture.0.join("clinical-veterinary-medicines");
+    if manifest["catalog_errors"].get("mapa_veterinary").is_some() {
+        let error = manifest["catalog_errors"]["clinical_veterinary_medicines"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            error.contains("etapa mapa_veterinary falhou"),
+            "{error} {logs}"
+        );
+        assert!(
+            manifest["counts"]
+                .get("clinical_veterinary_medicines")
+                .is_none()
+        );
+        assert!(!new_catalog.exists());
+        assert!(
+            !fixture
+                .0
+                .join("clinical-veterinary-medicines-report.json")
+                .exists()
+        );
+        assert!(!fixture.0.join("mapa-veterinary").exists());
+    } else {
+        assert!(
+            manifest["counts"]["mapa_veterinary_products"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            fixture
+                .0
+                .join("mapa-veterinary/products/batch-000001.json")
+                .is_file()
+        );
+        assert!(
+            manifest["catalog_errors"]
+                .get("clinical_veterinary_medicines")
+                .is_none(),
+            "{logs}"
+        );
+        assert!(
+            manifest["counts"]["clinical_veterinary_medicines"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(new_catalog.join("batch-000001.json").is_file());
+        let report = read_json(&fixture.0.join("clinical-veterinary-medicines-report.json"));
+        assert_eq!(report["catalog"], "clinical_veterinary_medicines");
+        assert_eq!(
+            logs.lines()
+                .filter(|line| line.starts_with("MAPA:"))
+                .count(),
+            1
+        );
+        assert_eq!(mapa_exports(fixture), 1);
+    }
+}
+
 fn assert_isolation(corrupt: Option<&str>) {
     let fixture = fixture(corrupt);
     let output = run(&fixture, &[]);
@@ -472,18 +577,18 @@ fn assert_isolation(corrupt: Option<&str>) {
         .collect();
     assert_eq!(
         stages,
-        (1..=12).map(|stage| (stage, 12)).collect::<Vec<_>>(),
+        (1..=13).map(|stage| (stage, 13)).collect::<Vec<_>>(),
         "Stages must run in order of their dependencies"
     );
     assert!(
-        position(&logs, "[1/12] Portaria 344") < position(&logs, "[2/12] Medicamentos")
-            && position(&logs, "[2/12] Medicamentos") < position(&logs, "[3/12] Denominações")
-            && position(&logs, "[3/12] Denominações")
-                < position(&logs, "[4/12] Medicamentos clínicos")
-            && position(&logs, "[4/12] Medicamentos clínicos")
-                < position(&logs, "[5/12] Medicamentos notificados")
-            && position(&logs, "[5/12] Medicamentos notificados")
-                < position(&logs, "[6/12] Cosméticos")
+        position(&logs, "[1/13] Portaria 344") < position(&logs, "[2/13] Medicamentos")
+            && position(&logs, "[2/13] Medicamentos") < position(&logs, "[3/13] Denominações")
+            && position(&logs, "[3/13] Denominações")
+                < position(&logs, "[4/13] Medicamentos clínicos")
+            && position(&logs, "[4/13] Medicamentos clínicos")
+                < position(&logs, "[5/13] Medicamentos notificados")
+            && position(&logs, "[5/13] Medicamentos notificados")
+                < position(&logs, "[6/13] Cosméticos")
     );
     let cosmetics_stage = position(&logs, "Cosméticos");
     let sigtap_stage = position(&logs, "SIGTAP, TUSS e CID-10");
@@ -491,12 +596,23 @@ fn assert_isolation(corrupt: Option<&str>) {
         cosmetics_stage < sigtap_stage,
         "Later stages must run after the cosmetics failure"
     );
+    // The veterinary medicines follow the MAPA stage they are grouped from.
     assert!(
-        position(&logs, "[10/12] Biomarcadores") > sigtap_stage,
+        position(&logs, "[9/13] Produtos farmacêuticos veterinários") > sigtap_stage
+            && position(&logs, "[10/13] Medicamentos veterinários")
+                > position(&logs, "[9/13] Produtos farmacêuticos veterinários")
+    );
+    assert!(
+        position(&logs, "[11/13] Biomarcadores") > sigtap_stage,
         "The last stages must run after the failed ones"
     );
-    assert!(position(&logs, "[11/12] CID-10") > position(&logs, "[10/12] Biomarcadores"));
-    assert!(position(&logs, "[12/12] TUSS 22") > position(&logs, "[11/12] CID-10"));
+    assert!(
+        position(&logs, "[11/13] Biomarcadores")
+            > position(&logs, "[10/13] Medicamentos veterinários")
+    );
+    assert!(position(&logs, "[12/13] CID-10") > position(&logs, "[11/13] Biomarcadores"));
+    assert!(position(&logs, "[13/13] TUSS 22") > position(&logs, "[12/13] CID-10"));
+    assert_veterinary_of_a_full_run(&fixture, &manifest, &logs);
     // Each source is obtained once and shared in memory by its consumers.
     let mut shared = vec!["portaria_344", "dcb"];
     if corrupt != Some("medicines_pmc") {
@@ -1261,4 +1377,92 @@ fn a_missing_categories_file_fails_only_the_tuss_catalog() {
     let error = manifest["catalog_errors"]["tuss"].as_str().unwrap();
     assert!(error.contains("Categorias da TUSS 22"), "{error}");
     assert!(!fixture.0.join("tuss").exists());
+}
+
+#[test]
+fn the_isolated_veterinary_catalog_loads_the_mapa_once_without_writing_the_old_one() {
+    let fixture = fixture(None);
+    let output = run(&fixture, &["--catalog", "clinical_veterinary_medicines"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
+    assert_one_mapa_export(&fixture, &logs);
+    // The old catalog is not written, and no other catalog is touched.
+    assert!(!fixture.0.join("mapa-veterinary").exists(), "{logs}");
+    assert!(!fixture.0.join("medicines").exists());
+    assert!(logs.contains("[10/13] Medicamentos veterinários"), "{logs}");
+    if output.status.success() {
+        assert!(
+            manifest["counts"]["clinical_veterinary_medicines"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            fixture
+                .0
+                .join("clinical-veterinary-medicines/batch-000001.json")
+                .is_file()
+        );
+        assert!(
+            fixture
+                .0
+                .join("clinical-veterinary-medicines-report.json")
+                .is_file()
+        );
+        assert!(manifest["counts"].get("mapa_veterinary_products").is_none());
+        assert_eq!(mapa_exports(&fixture), 1);
+        assert_eq!(mapa_log_lines(&logs), 1);
+    } else {
+        // The MAPA did not answer: the error is its own, and nothing was written.
+        let error = manifest["catalog_errors"]["clinical_veterinary_medicines"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!error.is_empty(), "{logs}");
+        assert!(!fixture.0.join("clinical-veterinary-medicines").exists());
+        assert!(
+            !fixture
+                .0
+                .join("clinical-veterinary-medicines-report.json")
+                .exists()
+        );
+        assert!(
+            manifest["counts"]
+                .get("clinical_veterinary_medicines")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn the_isolated_old_mapa_catalog_does_not_write_the_veterinary_one() {
+    let fixture = fixture(None);
+    let output = run(&fixture, &["--catalog", "mapa_veterinary"]);
+    let logs = String::from_utf8_lossy(&output.stderr);
+    let manifest = manifest_of(&fixture, &logs);
+    assert_one_mapa_export(&fixture, &logs);
+    assert!(
+        !fixture.0.join("clinical-veterinary-medicines").exists(),
+        "{logs}"
+    );
+    assert!(
+        !fixture
+            .0
+            .join("clinical-veterinary-medicines-report.json")
+            .exists()
+    );
+    assert!(
+        manifest["counts"]
+            .get("clinical_veterinary_medicines")
+            .is_none()
+    );
+    if output.status.success() {
+        assert!(
+            fixture
+                .0
+                .join("mapa-veterinary/products/batch-000001.json")
+                .is_file()
+        );
+    } else {
+        assert!(manifest["catalog_errors"]["mapa_veterinary"].is_string());
+    }
 }

@@ -90,6 +90,8 @@ enum Catalog {
     Cid10,
     #[value(name = "tuss")]
     Tuss,
+    #[value(name = "clinical_veterinary_medicines")]
+    ClinicalVeterinaryMedicines,
 }
 
 impl Catalog {
@@ -107,6 +109,7 @@ impl Catalog {
             Self::ClinicalNotifiedMedicines => "clinical_notified_medicines",
             Self::Cid10 => "cid10",
             Self::Tuss => "tuss",
+            Self::ClinicalVeterinaryMedicines => "clinical_veterinary_medicines",
         }
     }
 }
@@ -434,12 +437,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dcb_rows: StageData<Vec<Value>> = StageData::NotRun;
     // Kept only by a full collection, for the TUSS 22 stage (ADR 0001, 0011).
     let mut sigtap_inputs: StageData<TussInputs> = StageData::NotRun;
+    // Kept only by a full collection, for the veterinary medicines stage (ADR 0001, 0012).
+    let mut veterinary_inputs: StageData<clinical_veterinary::Projection> = StageData::NotRun;
     run_catalog(
         Catalog::Portaria344,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[1/12] Portaria 344: obtenção e gravação das listas");
+            eprintln!("[1/13] Portaria 344: obtenção e gravação das listas");
             let rows = load_portaria_rows(
                 &client,
                 args.reuse_sources,
@@ -476,7 +481,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Referências locais: {}",
                 project_root.join("references").display()
             );
-            eprintln!("[2/12] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
+            eprintln!("[2/13] Medicamentos: obtenção e cruzamento da consulta e da lista PMC");
             // The dependency is checked before any download of its own.
             let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
                 eprintln!("Portaria 344: obtenção das listas para classificação dos medicamentos");
@@ -536,7 +541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clinical_inputs = StageData::Failed(error.clone());
     }
     run_catalog(Catalog::Dcb, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[3/12] Denominações Comuns Brasileiras da Farmacopeia");
+        eprintln!("[3/13] Denominações Comuns Brasileiras da Farmacopeia");
         let project_root = reference_root()?;
         let legend = dcb::load_classification_legend(&project_root)?;
         let lists = require_or_load(&mut portaria, Catalog::Portaria344, || {
@@ -591,7 +596,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[4/12] Medicamentos clínicos: agrupamento por substância DCB e forma");
+            eprintln!("[4/13] Medicamentos clínicos: agrupamento por substância DCB e forma");
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
             let rules = clinical::load_rules(&project_root).map_err(|error| {
@@ -678,7 +683,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut manifest,
         |manifest| {
             eprintln!(
-                "[5/12] Medicamentos notificados: agrupamento por produto notificado e forma"
+                "[5/13] Medicamentos notificados: agrupamento por produto notificado e forma"
             );
             let project_root = reference_root()?;
             // Local rules first: nothing is downloaded when they are unusable.
@@ -754,7 +759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[6/12] Cosméticos");
+            eprintln!("[6/13] Cosméticos");
             let cosmetics = fetch_file(
                 &client,
                 "cosmetics",
@@ -772,7 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cannabis, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[7/12] Produtos de cannabis");
+        eprintln!("[7/13] Produtos de cannabis");
         let cannabis = fetch(
             &client,
             "cannabis",
@@ -801,7 +806,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     });
     run_catalog(Catalog::Sigtap, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[8/12] SIGTAP, TUSS e CID-10");
+        eprintln!("[8/13] SIGTAP, TUSS e CID-10");
         let (sigtap, ans) = fetch_sigtap_sources(
             &client,
             args.reuse_sources,
@@ -874,7 +879,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[9/12] Produtos farmacêuticos veterinários do MAPA");
+            eprintln!("[9/13] Produtos farmacêuticos veterinários do MAPA");
             let phase_started = Instant::now();
             let rows = mapa::collect(
                 &client,
@@ -883,6 +888,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 manifest,
                 &mut download_control,
             )?;
+            // Only a full collection feeds the veterinary medicines stage; the
+            // rows are projected before `write_batches` takes them.
+            let projected = args
+                .catalog
+                .is_none()
+                .then(|| clinical_veterinary::project(&rows));
             manifest.counts.insert(
                 "mapa_veterinary_products".into(),
                 write_batches(
@@ -897,15 +908,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "collect_normalize_and_write.mapa_veterinary",
                 phase_started,
             );
+            // Published last: the data is available only if the stage succeeded.
+            if let Some(projected) = projected {
+                veterinary_inputs = StageData::Ready(projected);
+            }
             Ok(())
         },
     );
+    if let Some(error) = manifest.catalog_errors.get(Catalog::MapaVeterinary.name()) {
+        veterinary_inputs = StageData::Failed(error.clone());
+    }
+    run_catalog(
+        Catalog::ClinicalVeterinaryMedicines,
+        args.catalog,
+        &mut manifest,
+        |manifest| {
+            eprintln!("[10/13] Medicamentos veterinários: agrupamento por princípio ativo e forma");
+            let inputs = require_or_load(&mut veterinary_inputs, Catalog::MapaVeterinary, || {
+                eprintln!("Medicamentos veterinários: obtenção do MAPA para o agrupamento");
+                mapa::collect(
+                    &client,
+                    &cookie_jar,
+                    &args.output,
+                    manifest,
+                    &mut download_control,
+                )
+                .map(|rows| clinical_veterinary::project(&rows))
+            })
+            .map_err(|error| {
+                format!("Produtos do MAPA indisponíveis para os medicamentos veterinários: {error}")
+            })?;
+            let phase_started = Instant::now();
+            let built = clinical_veterinary::build(inputs)?;
+            eprintln!("{}", built.log_line());
+            manifest.counts.insert(
+                "clinical_veterinary_medicines".into(),
+                write_batches(
+                    &args.output,
+                    "clinical-veterinary-medicines",
+                    built.groups,
+                    args.batch_size,
+                )?,
+            );
+            // Written only when the catalog was built, so a refusal leaves no report.
+            write_atomic(
+                &args.output.join(clinical_veterinary::REPORT_FILE),
+                &serde_json::to_vec_pretty(&built.report)?,
+            )?;
+            record_phase(
+                manifest,
+                "normalize_and_write.clinical_veterinary_medicines",
+                phase_started,
+            );
+            Ok(())
+        },
+    );
+    // The veterinary medicines are the last consumer of the MAPA rows (ADR 0001).
+    drop(veterinary_inputs);
     run_catalog(
         Catalog::Biomarkers,
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[10/12] Biomarcadores e faixas de referência");
+            eprintln!("[11/13] Biomarcadores e faixas de referência");
             let project_root = reference_root()?;
             let phase_started = Instant::now();
             let (definitions, sources) = biomarkers::collect(&project_root)?;
@@ -927,7 +992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     run_catalog(Catalog::Cid10, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[11/12] CID-10 (SIM 2019 + DATASUS 2008)");
+        eprintln!("[12/13] CID-10 (SIM 2019 + DATASUS 2008)");
         let sim = fetch(
             &client,
             "cid10_sim",
@@ -954,7 +1019,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     });
     run_catalog(Catalog::Tuss, args.catalog, &mut manifest, |manifest| {
-        eprintln!("[12/12] TUSS 22 e SIGTAP");
+        eprintln!("[13/13] TUSS 22 e SIGTAP");
         let project_root = reference_root()?;
         // Local rules first: nothing is downloaded when they are unusable.
         let categories = tuss::load_categories(&project_root)
