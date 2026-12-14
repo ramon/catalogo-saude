@@ -6,6 +6,8 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
 ### Adicionado
 
 - Catálogo `clinical_veterinary_medicines` (`--catalog clinical_veterinary_medicines`,
@@ -547,12 +549,14 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   de linha e de parágrafo (U+2028, U+2029), além dos de controle. Listas de
   aviso mostram no máximo 10 itens (`N valores, primeiros 10: …`). A mensagem de falha de cada catálogo (log e `catalog_errors` do manifesto) passa pelo mesmo escape, sem truncar, e o `download_url` do SIGTAP é usado na forma interpretada pela `Url`.
 
-## [0.5.1] - 2026-10-31
+## [0.7.0] - 2026-11-12
 
-### Corrigido
+### Adicionado
 
-- Descobre automaticamente o ZIP SIGTAP mais recente no diretório de tabelas
-  do repositório RenatoKR/SIGTAP.
+- Catálogo de procedimentos de saúde SIGTAP dos grupos 03 e 04 em
+  `sigtap/health-procedures/`, preservando o catálogo diagnóstico do grupo 02.
+- Vínculos detalhados entre SIGTAP e TUSS para os procedimentos dos grupos 02,
+  03 e 04, com nome TUSS, situação e grau de equivalência publicados pela ANS.
 
 ## [0.6.0] - 2026-11-07
 
@@ -564,14 +568,12 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   licença do catálogo de origem e do conteúdo LOINC.
 - Opção `--catalog biomarkers` para gerar definições e fontes em lotes JSON.
 
-## [0.7.0] - 2026-11-12
+## [0.5.1] - 2026-10-31
 
-### Adicionado
+### Corrigido
 
-- Catálogo de procedimentos de saúde SIGTAP dos grupos 03 e 04 em
-  `sigtap/health-procedures/`, preservando o catálogo diagnóstico do grupo 02.
-- Vínculos detalhados entre SIGTAP e TUSS para os procedimentos dos grupos 02,
-  03 e 04, com nome TUSS, situação e grau de equivalência publicados pela ANS.
+- Descobre automaticamente o ZIP SIGTAP mais recente no diretório de tabelas
+  do repositório RenatoKR/SIGTAP.
 
 ## [0.5.0] - 2026-10-19
 
@@ -677,17 +679,15 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
   Anvisa.
 - Binário para Linux x86_64 com GNU libc.
 
-[0.5.0]: https://github.com/ramon/catalogo-saude/compare/v0.4.0...v0.5.0
-[Unreleased]: https://github.com/ramon/catalogo-saude/compare/v0.7.0...HEAD
-
-[0.5.1]: https://github.com/ramon/catalogo-saude/compare/v0.5.0...v0.5.1
-[0.6.0]: https://github.com/ramon/catalogo-saude/compare/v0.5.1...v0.6.0
+[Unreleased]: https://github.com/ramon/catalogo-saude/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/ramon/catalogo-saude/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ramon/catalogo-saude/compare/v0.6.0...v0.7.0
-[0.3.0]: https://github.com/ramon/catalogo-saude/compare/v0.2.2...v0.3.0
+[0.6.0]: https://github.com/ramon/catalogo-saude/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/ramon/catalogo-saude/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/ramon/catalogo-saude/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ramon/catalogo-saude/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/ramon/catalogo-saude/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/ramon/catalogo-saude/compare/v0.2.1...v0.2.2
-[0.1.0]: https://github.com/ramon/catalogo-saude/releases/tag/v0.1.0
-
-[0.2.0]: https://github.com/ramon/catalogo-saude/compare/v0.1.0...v0.2.0
-
 [0.2.1]: https://github.com/ramon/catalogo-saude/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/ramon/catalogo-saude/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/ramon/catalogo-saude/releases/tag/v0.1.0
