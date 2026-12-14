@@ -157,19 +157,26 @@ pub fn collect(
         manifest,
         download_control,
     )?;
-    let raw_rows = read_xlsx(&bytes)?;
-    if raw_rows.is_empty() {
-        return Err(
-            "O XLSX de produtos farmacêuticos veterinários do MAPA não contém registros".into(),
-        );
-    }
-    let rows = normalize_products(raw_rows)?;
+    let rows = products_from_xlsx(&bytes)?;
     eprintln!(
         "MAPA: {} registros em {:.3}s",
         rows.len(),
         started.elapsed().as_secs_f64()
     );
     Ok(rows)
+}
+
+/// The products of the export in the format of `mapa_veterinary`: the one place
+/// that reads the XLSX, so that every consumer of the export sees the same rows.
+/// The bytes are already saved when this runs.
+pub(crate) fn products_from_xlsx(bytes: &[u8]) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let raw_rows = read_xlsx(bytes)?;
+    if raw_rows.is_empty() {
+        return Err(
+            "O XLSX de produtos farmacêuticos veterinários do MAPA não contém registros".into(),
+        );
+    }
+    normalize_products(raw_rows)
 }
 
 fn normalize_products(rows: Vec<Value>) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
@@ -1177,10 +1184,50 @@ mod tests {
 
     #[test]
     fn the_old_catalog_keeps_its_bytes() {
-        let rows = normalize_products(read_xlsx(&synthetic::bytes()).unwrap()).unwrap();
+        let rows = products_from_xlsx(&synthetic::bytes()).unwrap();
         let produced = serde_json::to_vec_pretty(&rows).unwrap();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN);
         let golden = std::fs::read(&path).unwrap();
         assert!(produced == golden, "the bytes of mapa_veterinary changed");
+    }
+
+    /// The real export of a preserved run must give the batches of that run, byte
+    /// for byte. Run with `MAPA_XLSX=<run>/sources/<export>.xlsx
+    /// MAPA_EXPECTED_DIR=<run>/mapa-veterinary/products cargo test --locked
+    /// mapa::tests::the_real_export_gives_the_batches_of_the_preserved_run --
+    /// --ignored`.
+    #[test]
+    #[ignore = "needs a preserved run: MAPA_XLSX and MAPA_EXPECTED_DIR"]
+    fn the_real_export_gives_the_batches_of_the_preserved_run() {
+        let xlsx = std::env::var("MAPA_XLSX").expect("MAPA_XLSX");
+        let expected = std::path::PathBuf::from(
+            std::env::var("MAPA_EXPECTED_DIR").expect("MAPA_EXPECTED_DIR"),
+        );
+        let rows = products_from_xlsx(&std::fs::read(&xlsx).unwrap()).unwrap();
+        let root = std::env::temp_dir().join(format!("catalogo-mapa-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        crate::output::write_batches(&root, "products", rows, 1000).unwrap();
+        let batches = |dir: &std::path::Path| {
+            let mut names = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("batch-") && name.ends_with(".json"))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let names = batches(&expected);
+        assert!(!names.is_empty());
+        assert_eq!(batches(&root.join("products")), names);
+        for name in &names {
+            let produced = std::fs::read(root.join("products").join(name)).unwrap();
+            let preserved = std::fs::read(expected.join(name)).unwrap();
+            assert!(
+                produced == preserved,
+                "{name} differs from the preserved run"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        eprintln!("{} batches, byte for byte", names.len());
     }
 }
