@@ -730,6 +730,278 @@ fn data_value(value: &Data) -> Value {
     }
 }
 
+/// A synthetic export of the MAPA panel with every column of the real one, for
+/// the tests of this module and of the catalog that is grouped from it.
+#[cfg(test)]
+pub(crate) mod synthetic {
+    use crate::minimal_xlsx::{Cell, workbook};
+
+    /// The columns of the real export, in its order.
+    pub(crate) const COLUMNS: [&str; 34] = [
+        "Nome do Produto",
+        "Forma Farmacêutica",
+        "Apresentação do Produto",
+        "Registro do Produto",
+        "Situação do registro",
+        "DT Concessão Registro",
+        "DT Vencimento Registro",
+        "DT Renovação do Registro do Produto",
+        "Registro Anterior",
+        "DT Concessão do Registro Anterior",
+        "DT Validade do Registro Anterior do Produto",
+        "IFA´s",
+        "Insumos Homeopáticos",
+        "Característica Adicional",
+        "Classe Farmacêutica",
+        "Espécie Animal",
+        "Registro do Estabelecimento",
+        "Nome  do Estabelecimento",
+        "CPF/CNPJ",
+        "Classificação do estabelecimento",
+        "UF",
+        "Grupo Atividade",
+        "Validade do Produto",
+        "Via Administração",
+        "Modo de Uso",
+        "Advertência",
+        "Grupo Matéria Prima",
+        "Origem",
+        "Nome Fabricante",
+        "País de Produção",
+        "Importador",
+        "Indicação",
+        "CS_GRUPO_CONTROLE",
+        "ST_INSUMO_CONTROLADO_PRODUTO",
+    ];
+
+    /// One product: the columns it fills, by name. The others stay empty.
+    pub(crate) type Product = [(&'static str, &'static str)];
+
+    /// The workbook of the products, with the header of the real export.
+    pub(crate) fn export(products: &[&Product]) -> Vec<u8> {
+        let header: Vec<Cell> = COLUMNS.iter().map(|name| Cell::Text(name)).collect();
+        let rows: Vec<Vec<Cell>> = products
+            .iter()
+            .map(|product| {
+                COLUMNS
+                    .iter()
+                    .map(|name| {
+                        product
+                            .iter()
+                            .find(|(column, _)| column == name)
+                            .map_or(Cell::Empty, |(_, value)| Cell::Text(value))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut sheet: Vec<&[Cell]> = vec![&header];
+        sheet.extend(rows.iter().map(Vec::as_slice));
+        workbook(&[("Planilha1", &sheet)])
+    }
+
+    const IVERMAX: &Product = &[
+        ("Nome do Produto", "IVERMAX 1%"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        (
+            "Apresentação do Produto",
+            "FRASCO(S) COM 50 ML, FRASCO(S) COM 500 ML",
+        ),
+        ("Registro do Produto", "SP0000001-1"),
+        ("Situação do registro", "Ativo"),
+        ("DT Concessão Registro", "44000"),
+        ("DT Vencimento Registro", "47000"),
+        ("Registro Anterior", "SP-OLD-1"),
+        ("IFA´s", "IVERMECTINA"),
+        ("Característica Adicional", "NÃO CONTROLADO"),
+        ("Classe Farmacêutica", "ANTIPARASITARIO"),
+        ("Espécie Animal", "BOVINO, CAO"),
+        ("Registro do Estabelecimento", "SP-0001"),
+        ("Nome  do Estabelecimento", "LABORATÓRIO ÁGUIA LTDA"),
+        ("CPF/CNPJ", "12345678000190"),
+        ("Classificação do estabelecimento", "FABRICANTE"),
+        ("Grupo Atividade", "FABRICAR, IMPORTAR"),
+        ("Validade do Produto", "24"),
+        ("Via Administração", "SUBCUTANEA"),
+        ("Modo de Uso", "Aplicar 1 mL a cada 50 kg"),
+        ("Advertência", "Nao usar em animais em lactacao"),
+        ("Origem", "NACIONAL"),
+        ("Nome Fabricante", "ÁGUIA"),
+        ("Indicação", "Endoparasitas e ectoparasitas"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// The same active ingredient and form as `IVERMAX`: the same group.
+    const IVERSOL: &Product = &[
+        ("Nome do Produto", "IVERSOL"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        ("Apresentação do Produto", "FRASCO(S) COM 100 ML"),
+        ("Registro do Produto", "SP0000002-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "IVERMECTINA"),
+        ("Característica Adicional", "NÃO CONTROLADO"),
+        ("Classe Farmacêutica", "ANTIPARASITARIO"),
+        ("Espécie Animal", "OVINO"),
+        ("Nome  do Estabelecimento", "VETERINÁRIA DO SUL SA"),
+        ("CPF/CNPJ", "98765432000110"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    const ANESTESIL: &Product = &[
+        ("Nome do Produto", "ANESTESIL"),
+        ("Forma Farmacêutica", "INJETÁVEL"),
+        ("Apresentação do Produto", "FRASCO-AMPOLA COM 10 ML"),
+        ("Registro do Produto", "SP0000003-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "CLORIDRATO DE XILAZINA, CLORIDRATO DE CETAMINA"),
+        ("Característica Adicional", "CONTROLADO"),
+        ("Classe Farmacêutica", "ANESTESICO"),
+        ("Espécie Animal", "CAO, GATO"),
+        ("Nome  do Estabelecimento", "ANESTÉSICOS VET LTDA"),
+        ("CPF/CNPJ", "11222333000144"),
+        ("Via Administração", "INTRAMUSCULAR"),
+        ("CS_GRUPO_CONTROLE", "C1,B"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "S,N"),
+    ];
+
+    /// Active, but without a registration number (`-`).
+    const WITHOUT_REGISTRATION: &Product = &[
+        ("Nome do Produto", "PRODUTO ANTIGO"),
+        ("Forma Farmacêutica", "PÓ"),
+        ("Registro do Produto", "-"),
+        ("Situação do registro", "Ativo"),
+        ("Registro Anterior", "SP-OLD-9"),
+        ("IFA´s", "ALBENDAZOL"),
+        ("Espécie Animal", "BOVINO"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "-"),
+    ];
+
+    const CANCELLED: &Product = &[
+        ("Nome do Produto", "PRODUTO CANCELADO"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        ("Registro do Produto", "SP0000005-1"),
+        ("Situação do registro", "Cancelado"),
+        ("IFA´s", "IVERMECTINA"),
+        ("Espécie Animal", "BOVINO"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// Without an active ingredient: grouped by the name and the form.
+    const SHAMPOO: &Product = &[
+        ("Nome do Produto", "SHAMPOO PET"),
+        ("Forma Farmacêutica", "SHAMPOO"),
+        ("Apresentação do Produto", "FRASCO COM 200 ML"),
+        ("Registro do Produto", "SP0000006-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "-"),
+        ("Característica Adicional", "PESTICIDAS"),
+        ("Classe Farmacêutica", "PESTICIDA"),
+        ("Espécie Animal", "CAO"),
+        ("Nome  do Estabelecimento", "PET CARE LTDA"),
+        ("CPF/CNPJ", "55666777000188"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "-"),
+    ];
+
+    /// A disinfectant with no species: not applied in the animal.
+    const DISINFECTANT: &Product = &[
+        ("Nome do Produto", "DESINFETANTE DE GALPAO"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        ("Registro do Produto", "SP0000007-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "GLUTARALDEIDO"),
+        ("Classe Farmacêutica", "DESINFETANTE"),
+        ("Espécie Animal", "-"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// Only "does not apply" as the species.
+    const NOT_APPLICABLE: &Product = &[
+        ("Nome do Produto", "SANITIZANTE"),
+        ("Forma Farmacêutica", "PÓ"),
+        ("Registro do Produto", "SP0000008-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "MONOPERSULFATO DE POTASSIO"),
+        ("Classe Farmacêutica", "ANTISSEPTICO"),
+        ("Espécie Animal", "NAO SE APLICA"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// Two rows of the same registration, in the same group, with other species.
+    const TWO_ROWS_A: &Product = &[
+        ("Nome do Produto", "PODOCUR"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        ("Apresentação do Produto", "FRASCO COM 1 L"),
+        ("Registro do Produto", "SP0000009-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "FORMALDEIDO"),
+        ("Classe Farmacêutica", "ANTISSEPTICO"),
+        ("Espécie Animal", "BOVINO"),
+        ("Nome  do Estabelecimento", "CASCOS LTDA"),
+        ("CPF/CNPJ", "22333444000155"),
+        ("Importador", "IMPORTADORA A"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    const TWO_ROWS_B: &Product = &[
+        ("Nome do Produto", "PODOCUR"),
+        ("Forma Farmacêutica", "SOLUÇAO"),
+        ("Apresentação do Produto", "FRASCO COM 1 L"),
+        ("Registro do Produto", "SP0000009-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "FORMALDEIDO"),
+        ("Classe Farmacêutica", "ANTISSEPTICO"),
+        ("Espécie Animal", "OVINO"),
+        ("Nome  do Estabelecimento", "CASCOS LTDA"),
+        ("CPF/CNPJ", "22333444000155"),
+        ("Importador", "IMPORTADORA B"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// A holder that is a person (a CPF of 11 digits).
+    const INDIVIDUAL: &Product = &[
+        ("Nome do Produto", "VERMIFUGO CASEIRO"),
+        ("Forma Farmacêutica", "COMPRIMIDO"),
+        ("Registro do Produto", "SP0000010-1"),
+        ("Situação do registro", "Ativo"),
+        ("IFA´s", "PRAZIQUANTEL"),
+        ("Espécie Animal", "CAO"),
+        ("Nome  do Estabelecimento", "JOSE DA SILVA"),
+        ("CPF/CNPJ", "12345678901"),
+        ("CS_GRUPO_CONTROLE", "-"),
+        ("ST_INSUMO_CONTROLADO_PRODUTO", "N"),
+    ];
+
+    /// The products of the synthetic export.
+    pub(crate) fn products() -> Vec<&'static Product> {
+        vec![
+            IVERMAX,
+            IVERSOL,
+            ANESTESIL,
+            WITHOUT_REGISTRATION,
+            CANCELLED,
+            SHAMPOO,
+            DISINFECTANT,
+            NOT_APPLICABLE,
+            TWO_ROWS_A,
+            TWO_ROWS_B,
+            INDIVIDUAL,
+        ]
+    }
+
+    /// The export with every product above.
+    pub(crate) fn bytes() -> Vec<u8> {
+        export(&products())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +1168,19 @@ mod tests {
             assert_eq!(rows[0]["veterinary_details"]["control_groups"], json!([]));
             assert_eq!(rows[0]["mapa_controlled_substance_lists"], json!([]));
         }
+    }
+
+    /// The golden file of the old catalog: what the export of `synthetic` becomes
+    /// in `mapa_veterinary`. It was written with the code before `mapa_veterinary`
+    /// had a second consumer and is never rewritten (the catalog stays as it is).
+    const GOLDEN: &str = "tests/fixtures/mapa/products.json";
+
+    #[test]
+    fn the_old_catalog_keeps_its_bytes() {
+        let rows = normalize_products(read_xlsx(&synthetic::bytes()).unwrap()).unwrap();
+        let produced = serde_json::to_vec_pretty(&rows).unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN);
+        let golden = std::fs::read(&path).unwrap();
+        assert!(produced == golden, "the bytes of mapa_veterinary changed");
     }
 }
