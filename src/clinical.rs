@@ -1131,7 +1131,7 @@ impl std::io::Write for CountingWriter {
 /// batch), and the comma and line break that end it. A batch adds 2 more bytes of
 /// brackets, which the cap does not count. A JSON string never holds a raw line
 /// break, so the line breaks are the layout.
-fn written_size(group: &Value) -> usize {
+pub(crate) fn written_size(group: &Value) -> usize {
     let mut counter = CountingWriter::default();
     serde_json::to_writer_pretty(&mut counter, group).expect("a counter does not fail");
     counter.bytes + 2 * (counter.lines + 1) + 2

@@ -1,0 +1,748 @@
+[
+  {
+    "active_ingredients": [
+      "IVERMECTINA"
+    ],
+    "directions": "Aplicar 1 mL a cada 50 kg",
+    "fractional_dispensing": [],
+    "indications": "Endoparasitas e ectoparasitas",
+    "manufacturer": "LABORATÓRIO ÁGUIA LTDA",
+    "manufacturer_cnpj": "12345678000190",
+    "mapa_controlled_substance_lists": [],
+    "name": "IVERMAX 1%",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "IVERMECTINA",
+        "concentration": null,
+        "description": "FRASCO(S) COM 50 ML",
+        "ean": null,
+        "expanded_description": "FRASCO(S) COM 50 ML",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SOLUÇAO",
+        "registration_number": "SP0000001-1"
+      },
+      {
+        "active_ingredient": "IVERMECTINA",
+        "concentration": null,
+        "description": "FRASCO(S) COM 500 ML",
+        "ean": null,
+        "expanded_description": "FRASCO(S) COM 500 ML",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SOLUÇAO",
+        "registration_number": "SP0000001-1"
+      }
+    ],
+    "product_type": "FABRICANTE",
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000001-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000001-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANTIPARASITARIO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": "NÃO CONTROLADO",
+      "administration_route": "SUBCUTANEA",
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [
+        "FABRICAR",
+        "IMPORTAR"
+      ],
+      "establishment_registration": "SP-0001",
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": "ÁGUIA",
+      "origin": "NACIONAL",
+      "previous_registration": "SP-OLD-1",
+      "previous_registration_granted_date": null,
+      "product_validity_months": "24",
+      "raw_material_groups": [],
+      "raw_regulatory_category": "FABRICANTE",
+      "registration_expiry_date": "2028-09-04",
+      "registration_granted_date": "2020-06-18",
+      "registration_holder": "LABORATÓRIO ÁGUIA LTDA",
+      "species": [
+        "BOVINO",
+        "CAO"
+      ],
+      "warnings": "Nao usar em animais em lactacao"
+    }
+  },
+  {
+    "active_ingredients": [
+      "IVERMECTINA"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "VETERINÁRIA DO SUL SA",
+    "manufacturer_cnpj": "98765432000110",
+    "mapa_controlled_substance_lists": [],
+    "name": "IVERSOL",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "IVERMECTINA",
+        "concentration": null,
+        "description": "FRASCO(S) COM 100 ML",
+        "ean": null,
+        "expanded_description": "FRASCO(S) COM 100 ML",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SOLUÇAO",
+        "registration_number": "SP0000002-1"
+      }
+    ],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000002-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000002-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANTIPARASITARIO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": "NÃO CONTROLADO",
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "VETERINÁRIA DO SUL SA",
+      "species": [
+        "OVINO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "CLORIDRATO DE XILAZINA",
+      "CLORIDRATO DE CETAMINA"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "ANESTÉSICOS VET LTDA",
+    "manufacturer_cnpj": "11222333000144",
+    "mapa_controlled_substance_lists": [],
+    "name": "ANESTESIL",
+    "physical_forms": [
+      "INJETÁVEL"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "CLORIDRATO DE XILAZINA, CLORIDRATO DE CETAMINA",
+        "concentration": null,
+        "description": "FRASCO-AMPOLA COM 10 ML",
+        "ean": null,
+        "expanded_description": "FRASCO-AMPOLA COM 10 ML",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "INJETÁVEL",
+        "registration_number": "SP0000003-1"
+      }
+    ],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000003-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000003-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANESTESICO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": "CONTROLADO",
+      "administration_route": "INTRAMUSCULAR",
+      "control_groups": [
+        "B",
+        "C1"
+      ],
+      "controlled_ingredient_flags": [
+        "S",
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": true,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "ANESTÉSICOS VET LTDA",
+      "species": [
+        "CAO",
+        "GATO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "ALBENDAZOL"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": null,
+    "manufacturer_cnpj": null,
+    "mapa_controlled_substance_lists": [],
+    "name": "PRODUTO ANTIGO",
+    "physical_forms": [
+      "PÓ"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "-",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:-",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": null,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": "SP-OLD-9",
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": null,
+      "species": [
+        "BOVINO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "IVERMECTINA"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": null,
+    "manufacturer_cnpj": null,
+    "mapa_controlled_substance_lists": [],
+    "name": "PRODUTO CANCELADO",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000005-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Cancelado",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000005-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": null,
+      "species": [
+        "BOVINO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "PET CARE LTDA",
+    "manufacturer_cnpj": "55666777000188",
+    "mapa_controlled_substance_lists": [],
+    "name": "SHAMPOO PET",
+    "physical_forms": [
+      "SHAMPOO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "",
+        "concentration": null,
+        "description": "FRASCO COM 200 ML",
+        "ean": null,
+        "expanded_description": "FRASCO COM 200 ML",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SHAMPOO",
+        "registration_number": "SP0000006-1"
+      }
+    ],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000006-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000006-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "PESTICIDA"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": "PESTICIDAS",
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": null,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "PET CARE LTDA",
+      "species": [
+        "CAO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "GLUTARALDEIDO"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": null,
+    "manufacturer_cnpj": null,
+    "mapa_controlled_substance_lists": [],
+    "name": "DESINFETANTE DE GALPAO",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000007-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000007-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "DESINFETANTE"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": null,
+      "species": [],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "MONOPERSULFATO DE POTASSIO"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": null,
+    "manufacturer_cnpj": null,
+    "mapa_controlled_substance_lists": [],
+    "name": "SANITIZANTE",
+    "physical_forms": [
+      "PÓ"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000008-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000008-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANTISSEPTICO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": null,
+      "species": [
+        "NAO SE APLICA"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "FORMALDEIDO"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "CASCOS LTDA",
+    "manufacturer_cnpj": "22333444000155",
+    "mapa_controlled_substance_lists": [],
+    "name": "PODOCUR",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "FORMALDEIDO",
+        "concentration": null,
+        "description": "FRASCO COM 1 L",
+        "ean": null,
+        "expanded_description": "FRASCO COM 1 L",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SOLUÇAO",
+        "registration_number": "SP0000009-1"
+      }
+    ],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000009-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000009-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANTISSEPTICO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": "IMPORTADORA A",
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "CASCOS LTDA",
+      "species": [
+        "BOVINO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "FORMALDEIDO"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "CASCOS LTDA",
+    "manufacturer_cnpj": "22333444000155",
+    "mapa_controlled_substance_lists": [],
+    "name": "PODOCUR",
+    "physical_forms": [
+      "SOLUÇAO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [
+      {
+        "active_ingredient": "FORMALDEIDO",
+        "concentration": null,
+        "description": "FRASCO COM 1 L",
+        "ean": null,
+        "expanded_description": "FRASCO COM 1 L",
+        "ggrem": null,
+        "hospital_restricted": null,
+        "maximum_price": null,
+        "physical_form": "SOLUÇAO",
+        "registration_number": "SP0000009-1"
+      }
+    ],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000009-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000009-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [
+      "ANTISSEPTICO"
+    ],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": "IMPORTADORA B",
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "CASCOS LTDA",
+      "species": [
+        "OVINO"
+      ],
+      "warnings": null
+    }
+  },
+  {
+    "active_ingredients": [
+      "PRAZIQUANTEL"
+    ],
+    "directions": null,
+    "fractional_dispensing": [],
+    "indications": null,
+    "manufacturer": "JOSE DA SILVA",
+    "manufacturer_cnpj": "12345678901",
+    "mapa_controlled_substance_lists": [],
+    "name": "VERMIFUGO CASEIRO",
+    "physical_forms": [
+      "COMPRIMIDO"
+    ],
+    "portaria_344_lists": [],
+    "presentations": [],
+    "product_type": null,
+    "reference": null,
+    "regulatory_category": null,
+    "regulatory_identifier": "SP0000010-1",
+    "regulatory_restriction_types": [],
+    "regulatory_restrictions": [],
+    "regulatory_status": "Ativo",
+    "sncr_prescription_types": [],
+    "source_identifier": "mapa_veterinary:SP0000010-1",
+    "synonyms": [],
+    "tarja": [],
+    "therapeutic_classes": [],
+    "veterinary_details": {
+      "additional_characteristic": null,
+      "administration_route": null,
+      "control_groups": [],
+      "controlled_ingredient_flags": [
+        "N"
+      ],
+      "country_of_production": null,
+      "establishment_activities": [],
+      "establishment_registration": null,
+      "homeopathic_inputs": null,
+      "importer": null,
+      "importer_address": null,
+      "is_controlled": false,
+      "manufacturer_name": null,
+      "origin": null,
+      "previous_registration": null,
+      "previous_registration_granted_date": null,
+      "product_validity_months": null,
+      "raw_material_groups": [],
+      "raw_regulatory_category": null,
+      "registration_expiry_date": null,
+      "registration_granted_date": null,
+      "registration_holder": "JOSE DA SILVA",
+      "species": [
+        "CAO"
+      ],
+      "warnings": null
+    }
+  }
+]

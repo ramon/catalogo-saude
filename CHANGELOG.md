@@ -8,6 +8,25 @@ e as versões seguem [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ### Adicionado
 
+- Catálogo `clinical_veterinary_medicines` (`--catalog clinical_veterinary_medicines`,
+  etapa `[10/13]`, ADR 0012): os produtos veterinários ativos do MAPA no formato de
+  grupo dos medicamentos clínicos, em `clinical-veterinary-medicines/batch-*.json`,
+  com `counts.clinical_veterinary_medicines` e o relatório
+  `clinical-veterinary-medicines-report.json`. Um grupo por texto do princípio ativo
+  do MAPA e forma (ou por nome do produto e forma, sem princípio ativo), com
+  marcas por registro, bloco `veterinary` (espécies, via, apresentações,
+  advertências, controle) e `prescription` pela Portaria MAPA 837/2025, Art. 3º
+  (controlado) ou sem tipo (não controlado e desconhecido). Em 2026-12-14: 1.504
+  grupos e 2.268 marcas (2.502 linhas ativas: 2.276 nos grupos, 129 sem registro e
+  97 não aplicadas no animal), 8,1 MB. Sai do `mapa_veterinary`, que não muda
+  (byte a byte): a coleta completa reusa as linhas da etapa MAPA, então há uma
+  exportação por execução. Campos sem dado na fonte (preço, EAN, GGREM,
+  concentração) ficam vazios, e os campos regulatórios humanos são omitidos.
+  O titular (`manufacturer` e `manufacturer_cnpj`) sai só quando o documento é um
+  CNPJ de 14 dígitos: CPF, documento mascarado ou ausente deixam o titular vazio,
+  para não publicar pessoa física (ADR 0012). Produtos sem espécie-alvo animal
+  (instalação, "não se aplica", desinfetantes sem espécie) vão ao relatório.
+  Os rótulos das etapas da coleta completa passam de `/12` a `/13`.
 - Catálogo `tuss` (`--catalog tuss`, etapa `[12/12]`, ADR 0011): um documento por
   código da TUSS 22 (5.969 em 2026-12-08), cruzado com o SIGTAP, em
   `tuss/procedures/batch-*.json`, com `counts.tuss_procedures` e o relatório
