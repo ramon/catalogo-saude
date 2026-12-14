@@ -334,6 +334,36 @@ struct Counters {
     control_character_fields: BTreeMap<String, usize>,
     individual_holder: usize,
     invalid_holder_document: usize,
+    missing_holder_document: usize,
+}
+
+/// Why a holder has no CNPJ to publish.
+enum NoCnpj {
+    /// 11 digits: a CPF.
+    Individual,
+    /// Anything else that is written in the field.
+    Invalid,
+    /// Nothing is written (an empty cell, a dash, or a number cell, which the
+    /// export reader does not keep as text).
+    Missing,
+}
+
+/// The 14 digits of a CNPJ, whether the document is written with its mask
+/// (`.`, `-`, `/` and spaces) or not.
+fn holder_cnpj(document: Option<&str>) -> Result<String, NoCnpj> {
+    let Some(document) = document else {
+        return Err(NoCnpj::Missing);
+    };
+    let digits = document
+        .chars()
+        .filter(|c| !matches!(c, '.' | '-' | '/') && !c.is_whitespace())
+        .collect::<String>();
+    match digits.len() {
+        14 if digits.chars().all(|c| c.is_ascii_digit()) => Ok(digits),
+        11 if digits.chars().all(|c| c.is_ascii_digit()) => Err(NoCnpj::Individual),
+        0 => Err(NoCnpj::Missing),
+        _ => Err(NoCnpj::Invalid),
+    }
 }
 
 /// The values of the rows, in order of appearance and without repeating.
@@ -465,22 +495,23 @@ fn brand(rows: &[&Value], counters: &mut Counters) -> Brand {
             .map(|row| row["veterinary_details"]["is_controlled"].as_bool()),
     );
 
-    // The holder: a person (a CPF) is not published, with no name and no number.
-    let document = text(first, "manufacturer_cnpj");
-    let digits = document.filter(|text| text.chars().all(|c| c.is_ascii_digit()));
-    let (manufacturer, cnpj) = match (document, digits.map(str::len)) {
-        (_, Some(14)) => (
+    // The holder: only a company is published. Whatever is not a CNPJ of 14
+    // digits may be a person (a CPF, written with a mask or not, or a number
+    // that lost its zeros), and then the names of the holder and of the factory
+    // and the number stay out; only the count is kept.
+    let (manufacturer, cnpj, factory) = match holder_cnpj(text(first, "manufacturer_cnpj")) {
+        Ok(cnpj) => (
             text(first, "manufacturer").map(str::to_string),
-            document.map(str::to_string),
+            Some(cnpj),
+            detail(first, "manufacturer_name").map(str::to_string),
         ),
-        (None, _) => (text(first, "manufacturer").map(str::to_string), None),
-        (Some(_), Some(11)) => {
-            counters.individual_holder += 1;
-            (None, None)
-        }
-        (Some(_), _) => {
-            counters.invalid_holder_document += 1;
-            (text(first, "manufacturer").map(str::to_string), None)
+        Err(kind) => {
+            match kind {
+                NoCnpj::Individual => counters.individual_holder += 1,
+                NoCnpj::Invalid => counters.invalid_holder_document += 1,
+                NoCnpj::Missing => counters.missing_holder_document += 1,
+            }
+            (None, None, None)
         }
     };
 
@@ -502,7 +533,7 @@ fn brand(rows: &[&Value], counters: &mut Counters) -> Brand {
             "indications": text(first, "indications"),
             "directions": text(first, "directions"),
             "warnings": detail(first, "warnings"),
-            "manufacturer_name": detail(first, "manufacturer_name"),
+            "manufacturer_name": factory,
             "origin": detail(first, "origin"),
             "product_type": text(first, "product_type"),
             "is_controlled": controlled,
@@ -1142,6 +1173,7 @@ fn report(
         },
         "individual_holder": counters.individual_holder,
         "invalid_holder_document": counters.invalid_holder_document,
+        "missing_holder_document": counters.missing_holder_document,
         "split_registrations": {
             "registrations": split_items.len(),
             "items": split_items,
@@ -1895,30 +1927,125 @@ mod tests {
         );
     }
 
+    /// A product whose holder has this document, with a name and a factory.
+    fn with_holder_document(id: &str, name: &str, document: Value) -> Value {
+        let mut row = product(id, name);
+        row["manufacturer"] = json!("JOSE DA SILVA");
+        row["manufacturer_cnpj"] = document;
+        row["veterinary_details"]["manufacturer_name"] = json!("FABRICA DO JOSE");
+        row
+    }
+
     #[test]
-    fn a_holder_that_is_a_person_is_published_without_name_and_number() {
-        let mut person = product("R1", "A");
-        person["manufacturer"] = json!("JOSE DA SILVA");
-        person["manufacturer_cnpj"] = json!("12345678901");
-        let mut odd = product("R2", "B");
-        odd["manufacturer_cnpj"] = json!("123");
-        let mut none = product("R3", "C");
-        none["manufacturer_cnpj"] = Value::Null;
-        let built = build_rows(vec![person, odd, none]);
-        let brands = built.groups[0]["brands"].as_array().unwrap();
-        assert_eq!(brands[0]["manufacturer"], Value::Null);
-        assert_eq!(brands[0]["manufacturer_cnpj"], Value::Null);
-        assert_eq!(brands[1]["manufacturer"], "LAB A");
-        assert_eq!(brands[1]["manufacturer_cnpj"], Value::Null);
-        assert_eq!(brands[2]["manufacturer_cnpj"], Value::Null);
-        assert_eq!(built.report["individual_holder"], 1);
-        assert_eq!(built.report["invalid_holder_document"], 1);
+    fn a_holder_without_a_valid_cnpj_is_published_without_name_and_number() {
+        // Anything that is not 14 digits may be a person: a CPF as it is
+        // written, with its mask, with the zeros a number lost, or missing.
+        let documents = [
+            ("plain CPF", json!("12345678901")),
+            ("CPF with its mask", json!("123.456.789-01")),
+            ("CPF with spaces", json!(" 123 456 789 01 ")),
+            ("CPF without its leading zero", json!("2345678901")),
+            ("13 digits", json!("1234567890123")),
+            ("15 digits", json!("123456789012345")),
+            ("letters", json!("12345678XYZ")),
+            ("missing", Value::Null),
+        ];
+        for (label, document) in documents {
+            let built = build_rows(vec![with_holder_document("R1", "A", document)]);
+            let brand = &built.groups[0]["brands"][0];
+            assert_eq!(brand["manufacturer"], Value::Null, "{label}");
+            assert_eq!(brand["manufacturer_cnpj"], Value::Null, "{label}");
+            assert_eq!(
+                brand["veterinary"]["manufacturer_name"],
+                Value::Null,
+                "{label}"
+            );
+            assert_eq!(
+                built.groups[0]["summary"]["manufacturers"],
+                json!([]),
+                "{label}"
+            );
+            let report = built.report.to_string();
+            assert!(!report.contains("JOSE"), "{label}");
+            assert!(!report.contains("FABRICA"), "{label}");
+            assert!(!report.contains("2345678901"), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_report_counts_each_kind_of_holder_without_a_cnpj() {
+        let built = build_rows(vec![
+            with_holder_document("R1", "A", json!("12345678901")),
+            with_holder_document("R2", "B", json!("123.456.789-01")),
+            with_holder_document("R3", "C", json!("123")),
+            with_holder_document("R4", "D", json!("1234567890123")),
+            with_holder_document("R5", "E", Value::Null),
+            product("R6", "F"),
+        ]);
+        // 11 digits, whatever the mask; another size; no document at all.
+        assert_eq!(built.report["individual_holder"], 2);
+        assert_eq!(built.report["invalid_holder_document"], 2);
+        assert_eq!(built.report["missing_holder_document"], 1);
+        let holders = built
+            .groups
+            .iter()
+            .flat_map(|group| group["brands"].as_array().unwrap())
+            .filter(|brand| brand["manufacturer"] == "LAB A")
+            .count();
+        assert_eq!(holders, 1);
+    }
+
+    #[test]
+    fn a_document_in_a_number_cell_leaves_the_holder_out_like_a_missing_one() {
+        // The export reader keeps only the text of a cell, and the old catalog
+        // must not change, so a number cell reaches the grouping as no document.
+        use crate::minimal_xlsx::{Cell, workbook};
+        let header: Vec<Cell> = synthetic::COLUMNS
+            .iter()
+            .map(|name| Cell::Text(name))
+            .collect();
+        let row: Vec<Cell> = synthetic::COLUMNS
+            .iter()
+            .map(|name| match *name {
+                "Nome do Produto" => Cell::Text("PRODUTO DO JOSE"),
+                "Registro do Produto" => Cell::Text("SP0000020-1"),
+                "Situação do registro" => Cell::Text("Ativo"),
+                "IFA´s" => Cell::Text("PRAZIQUANTEL"),
+                "Forma Farmacêutica" => Cell::Text("COMPRIMIDO"),
+                "Classe Farmacêutica" => Cell::Text("ANTIPARASITARIO"),
+                "Espécie Animal" => Cell::Text("CAO"),
+                "Nome  do Estabelecimento" => Cell::Text("JOSE DA SILVA"),
+                "Nome Fabricante" => Cell::Text("FABRICA DO JOSE"),
+                "CPF/CNPJ" => Cell::Number(12345678901.0),
+                "CS_GRUPO_CONTROLE" => Cell::Text("-"),
+                "ST_INSUMO_CONTROLADO_PRODUTO" => Cell::Text("N"),
+                _ => Cell::Empty,
+            })
+            .collect();
+        let bytes = workbook(&[("Planilha1", &[&header, &row])]);
+        let built = build_rows(products_from_xlsx(&bytes).unwrap());
+        let brand = &built.groups[0]["brands"][0];
+        assert_eq!(brand["manufacturer"], Value::Null);
+        assert_eq!(brand["manufacturer_cnpj"], Value::Null);
+        assert_eq!(brand["veterinary"]["manufacturer_name"], Value::Null);
+        assert_eq!(built.report["missing_holder_document"], 1);
         assert!(!built.report.to_string().contains("JOSE"));
-        assert!(!built.report.to_string().contains("12345678901"));
-        assert_eq!(
-            built.groups[0]["summary"]["manufacturers"],
-            json!(["LAB A"])
-        );
+    }
+
+    #[test]
+    fn a_cnpj_with_its_mask_is_published_as_its_14_digits() {
+        let built = build_rows(vec![with_holder_document(
+            "R1",
+            "A",
+            json!("12.345.678/0001-90"),
+        )]);
+        let brand = &built.groups[0]["brands"][0];
+        assert_eq!(brand["manufacturer"], "JOSE DA SILVA");
+        assert_eq!(brand["manufacturer_cnpj"], "12345678000190");
+        assert_eq!(brand["veterinary"]["manufacturer_name"], "FABRICA DO JOSE");
+        assert_eq!(built.report["individual_holder"], 0);
+        assert_eq!(built.report["invalid_holder_document"], 0);
+        assert_eq!(built.report["missing_holder_document"], 0);
     }
 
     #[test]
@@ -2189,6 +2316,10 @@ mod tests {
         assert_eq!(report["split_registrations"]["registrations"], 0);
         assert_eq!(report["control_characters"]["brands"], 12);
         assert_eq!(report["individual_holder"], 0);
+        assert_eq!(report["invalid_holder_document"], 0);
+        // The active products with a registration and no document in the export
+        // (HALQUINOL and RINGER COM LACTATO), counted from the preserved batches.
+        assert_eq!(report["missing_holder_document"], 2);
         // No spelling the rule does not know: a new one would show up here.
         let values = &report["excluded"]["source_values"];
         for (field, known) in [
