@@ -39,13 +39,14 @@ const UNKNOWN_FORM: &str = "NAO INFORMADA";
 const MIN_GROUPED_ROWS: usize = 1_000;
 
 /// The real output of the catalog in 2026-12-14, in the bytes the cap counts
-/// (`written_size`): measured by the real execution (ADR 0012).
-const REAL_OUTPUT_BYTES: usize = 5_600_000;
+/// (`written_size`, ADR 0012): 1,504 groups of 2,268 brands, 8.1 MB in 2 batches.
+const REAL_OUTPUT_BYTES: usize = 8_138_075;
 
 /// Largest output of the catalog, counted group by group while the groups are
 /// built. Each row goes to exactly one group, so the output is linear in the
-/// input, which ADR 0005 already bounds; this is the last net.
-const MAX_OUTPUT_BYTES: usize = 8 * REAL_OUTPUT_BYTES;
+/// input, which ADR 0005 already bounds; this is the last net, with 4.9 times of
+/// room over the real output.
+const MAX_OUTPUT_BYTES: usize = 40_000_000;
 
 const _: () = assert!(MAX_OUTPUT_BYTES >= 4 * REAL_OUTPUT_BYTES);
 const _: () = assert!(MAX_OUTPUT_BYTES <= 8 * REAL_OUTPUT_BYTES);
@@ -2122,5 +2123,114 @@ mod tests {
         let person = &built.groups[3]["brands"][0];
         assert_eq!(person["manufacturer"], Value::Null);
         assert_eq!(person["manufacturer_cnpj"], Value::Null);
+    }
+
+    /// The real export of a preserved run, through the real code. Run with
+    /// `MAPA_XLSX=<run>/sources/<export>.xlsx cargo test --locked --release
+    /// clinical_veterinary::tests::the_preserved_export -- --ignored
+    /// --nocapture`; `VET_OUT_DIR=<dir>` also writes the batches and the report
+    /// there, as the run does.
+    #[test]
+    #[ignore = "needs a preserved export: MAPA_XLSX"]
+    fn the_preserved_export_gives_the_numbers_of_the_plan() {
+        let xlsx = std::env::var("MAPA_XLSX").expect("MAPA_XLSX");
+        let rows = products_from_xlsx(&std::fs::read(xlsx).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let built = build(&project(&rows)).unwrap();
+        eprintln!("build: {:.3}s", started.elapsed().as_secs_f64());
+        eprintln!("{}", built.log_line());
+        let report = &built.report;
+        assert_eq!(
+            report["rows"],
+            json!({
+                "read": 2795,
+                "active": 2502,
+                "in_groups": 2276,
+                "without_registration": 129,
+                "excluded": 97,
+                "without_grouping_text": 0,
+            })
+        );
+        assert_eq!(
+            report["by_status"],
+            json!({"Cancelado": 220, "Suspenso": 73})
+        );
+        assert_eq!(report["groups"]["total"], 1504);
+        assert_eq!(report["groups"]["by_active_ingredients"], 1172);
+        assert_eq!(report["groups"]["by_product_name"], 332);
+        assert_eq!(report["groups"]["brands"], 2268);
+        assert_eq!(report["groups"]["registrations_in_several_groups"], 2);
+        assert_eq!(
+            report["groups"]["largest"],
+            json!({"key": "veterinario:ifa:IVERMECTINA|SOLUCAO", "brands": 24})
+        );
+        assert_eq!(report["groups"]["output_bytes"], REAL_OUTPUT_BYTES);
+        assert_eq!(
+            report["excluded"]["by_reason"],
+            json!({"disinfectant_without_species": 14, "no_target_species": 83})
+        );
+        assert_eq!(
+            report["excluded"]["by_category"],
+            json!({"antiseptic": 0, "disinfectant": 66, "pesticide": 13})
+        );
+        assert_eq!(
+            report["excluded"]["kept_with_category"],
+            json!({
+                "rows": 234,
+                "by_category": {
+                    "antiseptic": {"with_species": 61, "without_species": 6},
+                    "disinfectant": {"with_species": 20, "without_species": 0},
+                    "pesticide": {"with_species": 138, "without_species": 12},
+                },
+            })
+        );
+        assert_eq!(report["merged_rows"]["brands"], 8);
+        assert_eq!(report["split_registrations"]["registrations"], 0);
+        assert_eq!(report["control_characters"]["brands"], 12);
+        assert_eq!(report["individual_holder"], 0);
+        // No spelling the rule does not know: a new one would show up here.
+        let values = &report["excluded"]["source_values"];
+        for (field, known) in [
+            (
+                "therapeutic_classes",
+                ["DESINFETANTE", "ANTISSEPTICO", "PESTICIDA"],
+            ),
+            ("additional_characteristic", ["PESTICIDAS", "", ""]),
+            ("species", ["NAO SE APLICA", "INSTALACAO AVIARIOS", ""]),
+        ] {
+            let stem = known[0].chars().take(6).collect::<String>();
+            for value in values[field].as_object().unwrap().keys() {
+                let like = value.starts_with(&stem)
+                    || value.starts_with("INSTALACAO")
+                    || value.contains("PESTICID")
+                    || value.contains("ANTISSEPTIC");
+                assert!(!like || known.contains(&value.as_str()), "{field}: {value}");
+            }
+        }
+        eprintln!("{}", serde_json::to_string(&report["rows"]).unwrap());
+        eprintln!("{}", serde_json::to_string(&report["by_status"]).unwrap());
+        eprintln!("{}", serde_json::to_string(&report["groups"]).unwrap());
+        let excluded = &report["excluded"];
+        eprintln!("by_reason {}", excluded["by_reason"]);
+        eprintln!("by_category {}", excluded["by_category"]);
+        eprintln!("kept {}", excluded["kept_with_category"]);
+        eprintln!("source_values {}", excluded["source_values"]);
+        eprintln!("merged {}", report["merged_rows"]["brands"]);
+        eprintln!("split {}", report["split_registrations"]["registrations"]);
+        eprintln!("control {}", report["control_characters"]);
+        eprintln!(
+            "holders {} {}",
+            report["individual_holder"], report["invalid_holder_document"]
+        );
+        if let Some(dir) = std::env::var_os("VET_OUT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            crate::output::write_batches(&dir, "clinical-veterinary-medicines", built.groups, 1000)
+                .unwrap();
+            std::fs::write(
+                dir.join(REPORT_FILE),
+                serde_json::to_vec_pretty(&built.report).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }
