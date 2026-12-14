@@ -340,7 +340,7 @@ struct Counters {
 fn union<'a>(rows: &[&'a Value], values: impl Fn(&'a Value) -> Vec<&'a str>) -> Vec<&'a str> {
     let mut seen = BTreeSet::new();
     rows.iter()
-        .flat_map(|row| values(*row))
+        .flat_map(|row| values(row))
         .filter(|value| seen.insert(*value))
         .collect()
 }
@@ -819,7 +819,7 @@ fn build_with(projection: &Projection, limits: Limits) -> Result<Built, Box<dyn 
         with_registration.push(*row);
         if let Some(reason) = exclusion(row) {
             excluded.push(Excluded {
-                row: *row,
+                row,
                 reason,
                 categories: categories(row),
             });
@@ -1344,7 +1344,8 @@ mod tests {
 
     #[test]
     fn the_rule_leaves_out_only_what_is_not_applied_in_the_animal() {
-        let cases: [(&str, &[&str], &[&str], Option<&str>); 22] = [
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str], Option<&'a str>);
+        let cases: [Case; 22] = [
             (
                 "only does not apply",
                 &["NAO SE APLICA"],
