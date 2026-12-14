@@ -199,6 +199,52 @@ fn require_or_load<T>(
     }
 }
 
+/// Body of the `[10/13]` stage: the MAPA rows (from the `[9/13]` stage, or loaded
+/// once by `load` when it did not run), the groups, the batches and the report.
+/// `load` and `build` are parameters so that the tests drive the whole stage
+/// without the network and with a small export.
+fn run_clinical_veterinary_stage(
+    inputs: &mut StageData<clinical_veterinary::Projection>,
+    load: impl FnOnce(&mut Manifest) -> Result<Vec<Value>, Box<dyn Error>>,
+    build: impl FnOnce(
+        &clinical_veterinary::Projection,
+    ) -> Result<clinical_veterinary::Built, Box<dyn Error>>,
+    output: &Path,
+    batch_size: usize,
+    manifest: &mut Manifest,
+) -> Result<(), Box<dyn Error>> {
+    eprintln!("[10/13] Medicamentos veterinários: agrupamento por princípio ativo e forma");
+    let projection = require_or_load(inputs, Catalog::MapaVeterinary, || {
+        load(manifest).map(|rows| clinical_veterinary::project(&rows))
+    })
+    .map_err(|error| {
+        format!("Produtos do MAPA indisponíveis para os medicamentos veterinários: {error}")
+    })?;
+    let phase_started = Instant::now();
+    let built = build(projection)?;
+    eprintln!("{}", built.log_line());
+    manifest.counts.insert(
+        "clinical_veterinary_medicines".into(),
+        write_batches(
+            output,
+            "clinical-veterinary-medicines",
+            built.groups,
+            batch_size,
+        )?,
+    );
+    // Written only when the catalog was built, so a refusal leaves no report.
+    write_atomic(
+        &output.join(clinical_veterinary::REPORT_FILE),
+        &serde_json::to_vec_pretty(&built.report)?,
+    )?;
+    record_phase(
+        manifest,
+        "normalize_and_write.clinical_veterinary_medicines",
+        phase_started,
+    );
+    Ok(())
+}
+
 /// The only place that obtains and normalizes the Portaria 344 source.
 fn load_portaria_rows(
     client: &reqwest::blocking::Client,
@@ -923,44 +969,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.catalog,
         &mut manifest,
         |manifest| {
-            eprintln!("[10/13] Medicamentos veterinários: agrupamento por princípio ativo e forma");
-            let inputs = require_or_load(&mut veterinary_inputs, Catalog::MapaVeterinary, || {
-                eprintln!("Medicamentos veterinários: obtenção do MAPA para o agrupamento");
-                mapa::collect(
-                    &client,
-                    &cookie_jar,
-                    &args.output,
-                    manifest,
-                    &mut download_control,
-                )
-                .map(|rows| clinical_veterinary::project(&rows))
-            })
-            .map_err(|error| {
-                format!("Produtos do MAPA indisponíveis para os medicamentos veterinários: {error}")
-            })?;
-            let phase_started = Instant::now();
-            let built = clinical_veterinary::build(inputs)?;
-            eprintln!("{}", built.log_line());
-            manifest.counts.insert(
-                "clinical_veterinary_medicines".into(),
-                write_batches(
-                    &args.output,
-                    "clinical-veterinary-medicines",
-                    built.groups,
-                    args.batch_size,
-                )?,
-            );
-            // Written only when the catalog was built, so a refusal leaves no report.
-            write_atomic(
-                &args.output.join(clinical_veterinary::REPORT_FILE),
-                &serde_json::to_vec_pretty(&built.report)?,
-            )?;
-            record_phase(
+            run_clinical_veterinary_stage(
+                &mut veterinary_inputs,
+                |manifest| {
+                    eprintln!("Medicamentos veterinários: obtenção do MAPA para o agrupamento");
+                    mapa::collect(
+                        &client,
+                        &cookie_jar,
+                        &args.output,
+                        manifest,
+                        &mut download_control,
+                    )
+                },
+                clinical_veterinary::build,
+                &args.output,
+                args.batch_size,
                 manifest,
-                "normalize_and_write.clinical_veterinary_medicines",
-                phase_started,
-            );
-            Ok(())
+            )
         },
     );
     // The veterinary medicines are the last consumer of the MAPA rows (ADR 0001).
@@ -1313,5 +1338,185 @@ mod tests {
         assert!(!output.join("download-control.json").exists());
         assert!(manifest.sources.contains_key("medicines_pmc"));
         fs::remove_dir_all(&output).unwrap();
+    }
+
+    fn empty_manifest() -> Manifest {
+        Manifest {
+            schema_version: 1,
+            generated_at: String::new(),
+            sources: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            timings_ms: BTreeMap::new(),
+            total_elapsed_ms: 0,
+            catalog_errors: BTreeMap::new(),
+        }
+    }
+
+    /// The `[10/13]` stage with the synthetic export of the MAPA, without the
+    /// floor of rows of the real one.
+    fn run_veterinary_stage(
+        state: &mut StageData<clinical_veterinary::Projection>,
+        load: impl FnOnce(&mut Manifest) -> Result<Vec<Value>, Box<dyn Error>>,
+        output: &Path,
+        manifest: &mut Manifest,
+    ) -> Result<(), Box<dyn Error>> {
+        run_clinical_veterinary_stage(
+            state,
+            load,
+            clinical_veterinary::build_without_floor,
+            output,
+            1000,
+            manifest,
+        )
+    }
+
+    fn synthetic_rows(_: &mut Manifest) -> Result<Vec<Value>, Box<dyn Error>> {
+        mapa::products_from_xlsx(&mapa::synthetic::bytes())
+    }
+
+    fn assert_veterinary_catalog_written(output: &Path, manifest: &Manifest) {
+        assert_eq!(manifest.counts["clinical_veterinary_medicines"], 5);
+        let batch: Vec<Value> = serde_json::from_slice(
+            &fs::read(output.join("clinical-veterinary-medicines/batch-000001.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 5);
+        assert!(
+            batch
+                .iter()
+                .all(|group| group["catalog"] == "clinical_veterinary_medicines")
+        );
+        let report: Value = serde_json::from_slice(
+            &fs::read(output.join(clinical_veterinary::REPORT_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["catalog"], "clinical_veterinary_medicines");
+        assert_eq!(report["rows"]["in_groups"], 7);
+        assert!(
+            manifest
+                .timings_ms
+                .contains_key("normalize_and_write.clinical_veterinary_medicines")
+        );
+        // The old catalog is the business of the MAPA stage.
+        assert!(!output.join("mapa-veterinary").exists());
+    }
+
+    #[test]
+    fn the_veterinary_stage_loads_the_export_once_when_the_mapa_stage_did_not_run() {
+        let output = scratch("vet-not-run");
+        let mut manifest = empty_manifest();
+        let mut state = StageData::NotRun;
+        let mut loads = 0;
+        run_veterinary_stage(
+            &mut state,
+            |manifest| {
+                loads += 1;
+                synthetic_rows(manifest)
+            },
+            &output,
+            &mut manifest,
+        )
+        .unwrap();
+        assert_eq!(loads, 1);
+        assert_veterinary_catalog_written(&output, &manifest);
+        // The rows stay for whoever asks next, and the stage never loads them again.
+        assert!(matches!(state, StageData::Ready(_)));
+        run_veterinary_stage(
+            &mut state,
+            |_| panic!("the rows were already loaded"),
+            &output,
+            &mut manifest,
+        )
+        .unwrap();
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn the_veterinary_stage_uses_the_rows_of_the_mapa_stage_without_loading() {
+        let output = scratch("vet-ready");
+        let mut manifest = empty_manifest();
+        let rows = synthetic_rows(&mut manifest).unwrap();
+        let mut state = StageData::Ready(clinical_veterinary::project(&rows));
+        run_veterinary_stage(
+            &mut state,
+            |_| panic!("the MAPA stage already published the rows"),
+            &output,
+            &mut manifest,
+        )
+        .unwrap();
+        assert_veterinary_catalog_written(&output, &manifest);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn the_veterinary_stage_fails_with_the_mapa_stage_and_writes_nothing() {
+        let output = scratch("vet-failed");
+        let mut manifest = empty_manifest();
+        let mut state = StageData::Failed("download interrompido".into());
+        let error = run_veterinary_stage(
+            &mut state,
+            |_| panic!("a failed producer must not be retried"),
+            &output,
+            &mut manifest,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("etapa mapa_veterinary falhou: download interrompido"),
+            "{error}"
+        );
+        assert!(
+            error.starts_with("Produtos do MAPA indisponíveis"),
+            "{error}"
+        );
+        assert_nothing_written(&output, &manifest);
+        // A load that fails is the same error, once.
+        let mut state = StageData::NotRun;
+        let error = run_veterinary_stage(
+            &mut state,
+            |_| Err("sem rede".into()),
+            &output,
+            &mut manifest,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sem rede"), "{error}");
+        assert!(matches!(state, StageData::Failed(_)));
+        assert_nothing_written(&output, &manifest);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn a_refused_veterinary_catalog_leaves_no_batch_and_no_report() {
+        // The real `build` refuses the small synthetic export (floor of rows).
+        let output = scratch("vet-refused");
+        let mut manifest = empty_manifest();
+        let mut state = StageData::NotRun;
+        let error = run_clinical_veterinary_stage(
+            &mut state,
+            synthetic_rows,
+            clinical_veterinary::build,
+            &output,
+            1000,
+            &mut manifest,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Medicamentos veterinários recusados"),
+            "{error}"
+        );
+        assert_nothing_written(&output, &manifest);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    fn assert_nothing_written(output: &Path, manifest: &Manifest) {
+        assert!(!output.join("clinical-veterinary-medicines").exists());
+        assert!(!output.join(clinical_veterinary::REPORT_FILE).exists());
+        assert!(
+            !manifest
+                .counts
+                .contains_key("clinical_veterinary_medicines")
+        );
     }
 }

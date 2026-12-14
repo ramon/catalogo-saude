@@ -819,6 +819,19 @@ fn rule_json() -> Value {
     })
 }
 
+/// `build` without the floor of rows and the cap, to drive the stage of `main`
+/// with a small export.
+#[cfg(test)]
+pub(crate) fn build_without_floor(projection: &Projection) -> Result<Built, Box<dyn Error>> {
+    build_with(
+        projection,
+        Limits {
+            min_grouped_rows: 1,
+            max_output: usize::MAX,
+        },
+    )
+}
+
 /// Builds the groups and the report from the rows of the export.
 pub(crate) fn build(projection: &Projection) -> Result<Built, Box<dyn Error>> {
     build_with(projection, LIMITS)

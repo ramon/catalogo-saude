@@ -306,7 +306,9 @@ fn mapa_log_lines(logs: &str) -> usize {
 }
 
 /// The MAPA is the one source these tests cannot serve offline, so nothing here
-/// depends on it answering: each case checks both branches. At most one
+/// depends on it answering: each case checks both branches. The success path of
+/// the veterinary stage is also tested without the network, and always, by the
+/// unit tests of `run_clinical_veterinary_stage` in `src/main.rs`. At most one
 /// export is made, whoever asks for it.
 fn assert_one_mapa_export(fixture: &Fixture, logs: &str) {
     assert!(mapa_log_lines(logs) <= 1, "{logs}");
