@@ -34,10 +34,10 @@ Para gerar somente um catálogo, use `--catalog` com um dos valores `medicines`,
 
 Na coleta completa, as etapas seguem as dependências entre os catálogos: `[1/13]` Portaria 344, `[2/13]` Medicamentos, `[3/13]` DCB, `[4/13]` Medicamentos clínicos, `[5/13]` Medicamentos notificados, `[6/13]` Cosméticos, `[7/13]` Cannabis, `[8/13]` SIGTAP, TUSS e CID-10, `[9/13]` MAPA, `[10/13]` Medicamentos veterinários (reutiliza as linhas da etapa 9: se o MAPA falhar, `clinical_veterinary_medicines` também falha, sem nova tentativa), `[11/13]` Biomarcadores, `[12/13]` CID-10 e `[13/13]` TUSS 22 e SIGTAP (depende da etapa 8: se o SIGTAP falhar, o `tuss` também falha, sem nova tentativa).
 
-Também é possível baixar o executável da [versão v0.7.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.7.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.7.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
+Também é possível baixar o executável da [versão v0.8.0](https://github.com/ramon/catalogo-saude/releases/tag/v0.8.0), publicada para Linux x86_64 com GNU libc. O pacote `catalogo-saude-v0.8.0-x86_64-unknown-linux-gnu.tar.gz` inclui o executável e as referências necessárias. Depois de extrair o pacote:
 
 ```sh
-./catalogo-saude-release-v0.7.0/catalogo-saude --output ./runs/minha-coleta
+./catalogo-saude-release-v0.8.0/catalogo-saude --output ./runs/minha-coleta
 ```
 
 O executável recebe as mesmas opções da CLI, por exemplo `--output` e `--batch-size`. Mantenha a pasta `references/` incluída no pacote junto ao executável; ela permite executar a coleta fora do repositório. As referências do pacote têm prioridade sobre as da pasta atual.
